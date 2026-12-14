@@ -67,7 +67,7 @@ Versions need different Java versions:
 |---|---|---|---|
 | 1.8.9 | `lunar` | Zulu 17 | OptiFine artifact on the class path |
 | 1.21.11 | `fabric` | Zulu 21 | |
-| 26.2 | `fabric` | Zulu 25 | Its flags add `-XX:+UseZGC -XX:+AlwaysPreTouch`. AlwaysPreTouch commits the whole heap at start, which the RAM guardian must expect. |
+| 26.2 | `fabric` | Zulu 25 | Its flags add `-XX:+UseZGC -XX:+AlwaysPreTouch`. AlwaysPreTouch touches the heap that is committed at start (`-Xms`, or the JVM default when no `-Xms` is given), not the whole `-Xmx`. The guardian must not assume either amount: it reads what is really committed. |
 
 **Open (F6):** the version list. `GET /launcher/metadata` now returns `versions: []`, and the official launcher logs a separate "Lunar versions metadata" fetch. Until that endpoint is found, offer the versions installed in `%LC%\profiles` and let the user type a version id.
 
@@ -87,4 +87,4 @@ Versions need different Java versions:
 
 ## Memory at the main menu
 
-About 3.5 GB private bytes per 1.21.11 client with `-Xmx2048m`, so the off-heap part is about 1.5 GB at idle. The guardian's thresholds (Xmx + 3 / + 6 / + 8 GB) leave room for that.
+About 3.5 GB private bytes per 1.21.11 client with `-Xmx2048m` at the main menu. This number alone does not split heap from off-heap memory, because the heap is not necessarily fully committed. Subtracting `-Xmx` would understate the off-heap part. To measure off-heap growth, the guardian needs the committed heap size, for example from a diagnostic instance without `-XX:+DisableAttachMechanism` (`jcmd <pid> GC.heap_info`). The guardian's thresholds (Xmx + 3 / + 6 / + 8 GB) compare total private bytes with `-Xmx`, which is the safe upper bound for the heap.
