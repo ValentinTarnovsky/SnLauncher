@@ -1,12 +1,17 @@
 //! Puts the `snl` CLI on the user's PATH: the installer and the portable zip ship `snl.exe`
 //! next to the app; on start the app copies it to `%APPDATA%\SnLauncher\bin` (a folder that
-//! does not move when the app does) and adds that folder to the user PATH once.
+//! does not move when the app does) and adds that folder to the user PATH once. The
+//! uninstaller runs the app with `--uninstall-cli` to undo both.
 
 use std::path::Path;
 
 /// Copies `snl.exe` from next to the app to `<app_dir>\bin` when it is new or changed, and
 /// makes sure that folder is on the user PATH. Best effort: the app works without it.
 pub fn ensure(app_dir: &Path) {
+    // A relative folder would resolve differently from every working directory.
+    if !app_dir.is_absolute() {
+        return;
+    }
     let Ok(exe) = std::env::current_exe() else {
         return;
     };
@@ -32,10 +37,48 @@ pub fn ensure(app_dir: &Path) {
     let _ = user_path::add(&bin);
 }
 
+/// Undoes `ensure` for an uninstall, only when this installation is the one `snl` uses
+/// (`app-path.txt` names this executable, or nothing): another installation keeps its CLI.
+pub fn remove(app_dir: &Path) {
+    if !app_dir.is_absolute() {
+        return;
+    }
+    let app_path = app_dir.join(snl_protocol::APP_PATH_FILE);
+    let ours = match (std::fs::read_to_string(&app_path), std::env::current_exe()) {
+        (Ok(recorded), Ok(exe)) => {
+            let recorded = recorded.trim();
+            recorded.eq_ignore_ascii_case(&exe.to_string_lossy()) || !Path::new(recorded).exists()
+        }
+        (Err(_), _) => true,
+        (Ok(_), Err(_)) => false,
+    };
+    if !ours {
+        return;
+    }
+    let bin = app_dir.join("bin");
+    let _ = user_path::remove(&bin);
+    let _ = std::fs::remove_file(bin.join("snl.exe"));
+    let _ = std::fs::remove_dir(&bin);
+    let _ = std::fs::remove_file(app_path);
+}
+
+fn norm(s: &str) -> String {
+    s.trim().trim_end_matches('\\').to_lowercase()
+}
+
+/// `old` without any entry equal to `dir`, or `None` when it has none.
+pub fn path_without(old: &str, dir: &str) -> Option<String> {
+    let want = norm(dir);
+    let kept: Vec<&str> = old.split(';').filter(|e| norm(e) != want).collect();
+    if kept.len() == old.split(';').count() {
+        return None;
+    }
+    Some(kept.join(";"))
+}
+
 /// `old` with `dir` appended, or `None` when `dir` is already one of its entries (compared
 /// case-insensitively, ignoring a trailing backslash).
 pub fn path_with(old: &str, dir: &str) -> Option<String> {
-    let norm = |s: &str| s.trim().trim_end_matches('\\').to_lowercase();
     let want = norm(dir);
     if old.split(';').any(|e| norm(e) == want) {
         return None;
@@ -50,6 +93,7 @@ pub fn path_with(old: &str, dir: &str) -> Option<String> {
 
 mod user_path {
     use std::path::Path;
+    use windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND;
     use windows_sys::Win32::System::Registry::{
         HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_EXPAND_SZ, REG_SZ,
         RegCloseKey, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
@@ -80,8 +124,28 @@ mod user_path {
         Ok(())
     }
 
+    /// Takes `dir` out of `HKCU\Environment\Path`, keeping every other entry.
+    pub fn remove(dir: &Path) -> std::io::Result<()> {
+        if remove_from("Path", dir)? {
+            broadcast();
+        }
+        Ok(())
+    }
+
     /// Appends `dir` to the list in `HKCU\Environment\<value>`; `true` when it changed.
     pub(super) fn add_to(value: &str, dir: &Path) -> std::io::Result<bool> {
+        update(value, |old| super::path_with(old, &dir.to_string_lossy()))
+    }
+
+    pub(super) fn remove_from(value: &str, dir: &Path) -> std::io::Result<bool> {
+        update(value, |old| {
+            super::path_without(old, &dir.to_string_lossy())
+        })
+    }
+
+    /// Rewrites `HKCU\Environment\<value>` with `change(old)` when it returns `Some`. A value
+    /// that cannot be read is never written: only a missing one counts as empty.
+    fn update(value: &str, change: impl FnOnce(&str) -> Option<String>) -> std::io::Result<bool> {
         let mut key: HKEY = std::ptr::null_mut();
         let sub = wide("Environment");
         // SAFETY: valid strings and out pointer.
@@ -129,14 +193,16 @@ mod user_path {
             }
             let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
             String::from_utf16_lossy(&buf[..n])
-        } else {
+        } else if rc == ERROR_FILE_NOT_FOUND {
             kind = REG_EXPAND_SZ;
             String::new()
+        } else {
+            return Err(std::io::Error::from_raw_os_error(rc as i32));
         };
         if kind != REG_SZ && kind != REG_EXPAND_SZ {
             return Ok(false); // something unusual: leave it alone
         }
-        let Some(new) = super::path_with(&old, &dir.to_string_lossy()) else {
+        let Some(new) = change(&old) else {
             return Ok(false);
         };
         let data = wide(&new);
@@ -215,8 +281,25 @@ mod tests {
             user_path::read(&name).as_deref(),
             Some(r"C:\snl-test\bin;C:\snl-test\other")
         );
+        assert!(user_path::remove_from(&name, dir).unwrap());
+        assert!(!user_path::remove_from(&name, dir).unwrap(), "already gone");
+        assert_eq!(
+            user_path::read(&name).as_deref(),
+            Some(r"C:\snl-test\other")
+        );
         user_path::delete(&name);
         assert_eq!(user_path::read(&name), None);
+    }
+
+    #[test]
+    fn removes_only_that_entry() {
+        let dir = r"C:\x\bin";
+        assert_eq!(
+            path_without(r"C:\a;C:\X\BIN\;C:\b", dir).as_deref(),
+            Some(r"C:\a;C:\b")
+        );
+        assert_eq!(path_without(r"C:\a;C:\b", dir), None);
+        assert_eq!(path_without(dir, dir).as_deref(), Some(""));
     }
 
     #[test]

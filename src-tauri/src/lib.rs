@@ -23,12 +23,7 @@ pub fn run() {
     use tauri::Manager;
     let app_dir = snl_protocol::app_data_dir()
         .unwrap_or_else(|| std::path::PathBuf::from(snl_protocol::APP_DIR_NAME));
-    // Installed or portable builds ship snl.exe next to the app: put it on the PATH. Never
-    // from a development build, which must not touch the user's PATH.
-    if !cfg!(debug_assertions) {
-        let dir = app_dir.clone();
-        std::thread::spawn(move || cli_install::ensure(&dir));
-    }
+    let cli_dir = app_dir.clone();
     let service = std::sync::Arc::new(service::Service::new(app_dir));
     let ctl_service = service.clone();
     let runtime_file = std::sync::Arc::new(std::sync::Mutex::new(None::<std::path::PathBuf>));
@@ -45,6 +40,12 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .manage(service)
         .setup(move |app| {
+            // Packaged builds (installer, portable zip) ship snl.exe next to the app: put it on
+            // the PATH. Here, after the single-instance check, so a second launcher that is
+            // about to exit never swaps it. Never from `tauri dev` or a plain cargo build.
+            if !tauri::is_dev() {
+                std::thread::spawn(move || cli_install::ensure(&cli_dir));
+            }
             // Without the pipe the app still works; only `snl` cannot reach it.
             match ctl::start(app.handle().clone(), ctl_service) {
                 Ok(path) => *runtime_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(path),
@@ -74,4 +75,12 @@ pub fn run() {
             ctl::stop(path);
         }
     });
+}
+
+/// Run by the uninstaller (`snlauncher.exe --uninstall-cli`): takes `snl` off the PATH when
+/// this installation put it there.
+pub fn uninstall_cli() {
+    if let Some(dir) = snl_protocol::app_data_dir() {
+        cli_install::remove(&dir);
+    }
 }

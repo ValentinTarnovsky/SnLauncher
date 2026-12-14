@@ -20,16 +20,36 @@ permissions:
 env:
   TAG: ${{ github.event.inputs.tag || github.ref_name }}
 
+# One run per tag at a time; a second one waits instead of racing the first.
+concurrency:
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
 jobs:
   build:
     name: Windows build
     # Pinned like CI: a newer image is a deliberate bump, not a silent one.
     runs-on: windows-2022
+    defaults:
+      run:
+        # bash stops at the first failing command (PowerShell would carry on).
+        shell: bash
     steps:
       - name: Checkout
         uses: actions/checkout@v6
         with:
-          ref: ${{ env.TAG }}
+          ref: refs/tags/${{ env.TAG }}
+
+      # A published release is never rebuilt in place: its assets would change under users.
+      - name: Refuse a published release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          draft=$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json isDraft -q .isDraft 2>/dev/null || echo none)
+          if [ "$draft" = "false" ]; then
+            echo "$TAG is already published; release a new version instead."
+            exit 1
+          fi
 
       - name: Setup Node
         uses: actions/setup-node@v6
@@ -49,22 +69,23 @@ jobs:
         run: npm ci
 
       - name: Check the tag matches the version
-        shell: bash
         run: |
           version=$(node -p "require('./package.json').version")
           conf=$(node -p "require('./src-tauri/tauri.conf.json').version")
           [ "$TAG" = "v$version" ] && [ "$conf" = "$version" ] || { echo "Tag $TAG, package.json $version, tauri.conf.json $conf"; exit 1; }
 
-      - name: Tests
-        run: |
-          npm run typecheck
-          npm test
-          cargo test --workspace
+      - name: Type-check
+        run: npm run typecheck
+
+      - name: Frontend tests
+        run: npm test
+
+      - name: Rust tests
+        run: cargo test --workspace
 
       # snl.exe ships next to the app as a Tauri sidecar (tauri.release.conf.json); the app
       # copies it to %APPDATA%\SnLauncher\bin and puts that folder on the user PATH.
       - name: Build snl
-        shell: bash
         run: |
           cargo build --release -p snl
           mkdir -p src-tauri/binaries
@@ -74,7 +95,6 @@ jobs:
         run: npx tauri build --config src-tauri/tauri.release.conf.json
 
       - name: Collect artifacts
-        shell: bash
         run: |
           version=$(node -p "require('./package.json').version")
           mkdir -p out/portable
@@ -110,7 +130,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v6
         with:
-          ref: ${{ env.TAG }}
+          ref: refs/tags/${{ env.TAG }}
 
       - name: Verify release assets
         env:
