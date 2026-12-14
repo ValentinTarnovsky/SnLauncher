@@ -34,6 +34,10 @@ const PROFILE_SEED: &[&str] = &[
 /// Makes `data` ready for a launch of a version whose profile folder is `major`:
 /// junctions in place, settings copied once, `accounts.json` refreshed from Lunar's file
 /// (fresher tokens win) and its active account set to `account_id` when given.
+///
+/// Without `account_id` the instance keeps its own active account, the one last chosen for it
+/// or inside its game, on purpose: an isolated instance does not follow account changes made
+/// in Lunar. Only an account Lunar no longer has falls back to Lunar's active one.
 pub fn prepare(
     lunar_root: &Path,
     data: &Path,

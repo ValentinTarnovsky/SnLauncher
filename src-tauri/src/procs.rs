@@ -143,11 +143,15 @@ pub fn scan_instance(id: &str) -> Scan {
     let Ok(mut sys) = System::new() else {
         return Scan::Unsure;
     };
-    sys.refresh_processes_specifics(
+    // Zero means Windows could not take the process snapshot: no list proves nothing.
+    if sys.refresh_processes_specifics(
         ProcessesToUpdate::All,
         true,
         ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always),
-    );
+    ) == 0
+    {
+        return Scan::Unsure;
+    }
     let mut unsure = false;
     for p in sys.processes().values() {
         let name = p.name().to_string_lossy().to_lowercase();

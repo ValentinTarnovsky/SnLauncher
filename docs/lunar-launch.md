@@ -94,6 +94,7 @@ Every file is checked by **SHA-1**. The API's `size` field is not reliable (`ul-
 - **SnLauncher's policy:** it never writes Lunar's `accounts.json`.
   - A client that uses Lunar's active account keeps the official launcher's IPC (no `--ipcPort`). Refreshing the account that is already active changes nothing else.
   - An isolated instance that starts with another account gets `--ipcPort` pointing at a port nobody listens on, so the official launcher can never switch Lunar's active account behind the user's back. If that account's token expired, the user refreshes it once in Lunar Client.
+  - An isolated instance keeps its own active account between launches (the one picked for it, or switched to inside its game). It does not follow later changes of Lunar's active account; only an account removed from Lunar falls back to Lunar's active one.
 
 ## Several clients and isolation
 
