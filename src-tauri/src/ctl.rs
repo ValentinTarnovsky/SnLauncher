@@ -72,20 +72,22 @@ async fn serve(
     svc: Arc<Service>,
 ) {
     loop {
-        if server.connect().await.is_ok() {
-            let (token, app, svc) = (token.clone(), app.clone(), svc.clone());
-            let conn = server;
-            tauri::async_runtime::spawn(async move {
-                let _ = handle(conn, &token, app, svc).await;
-            });
-        }
-        // The next instance for the next client.
-        server = loop {
+        let connected = server.connect().await.is_ok();
+        // The next instance exists before this client is served, so the pipe name never
+        // disappears between clients (a client would take that for a closed app).
+        let next = loop {
             match create(&pipe, false) {
                 Ok(s) => break s,
                 Err(_) => tokio::time::sleep(std::time::Duration::from_secs(1)).await,
             }
         };
+        let conn = std::mem::replace(&mut server, next);
+        if connected {
+            let (token, app, svc) = (token.clone(), app.clone(), svc.clone());
+            tauri::async_runtime::spawn(async move {
+                let _ = handle(conn, &token, app, svc).await;
+            });
+        }
     }
 }
 
@@ -199,17 +201,34 @@ async fn resolve(svc: &Arc<Service>, params: &serde_json::Value) -> Result<Strin
     let list = tauri::async_runtime::spawn_blocking(move || crate::instances::list(s.app_dir()))
         .await
         .map_err(|e| e.to_string())?;
-    list.iter()
-        .find(|i| i.id == wanted)
-        .or_else(|| list.iter().find(|i| i.name.to_lowercase() == wanted))
-        .map(|i| i.id.clone())
-        .ok_or_else(|| {
-            let names: Vec<&str> = list.iter().map(|i| i.id.as_str()).collect();
-            format!(
+    pick(&list, &wanted)
+}
+
+/// An id wins; a name counts only when exactly one instance has it, so a stop never hits
+/// the wrong client.
+fn pick(list: &[crate::instances::Instance], wanted: &str) -> Result<String, String> {
+    if let Some(i) = list.iter().find(|i| i.id == wanted) {
+        return Ok(i.id.clone());
+    }
+    let named: Vec<&str> = list
+        .iter()
+        .filter(|i| i.name.to_lowercase() == wanted)
+        .map(|i| i.id.as_str())
+        .collect();
+    match named.as_slice() {
+        [one] => Ok((*one).to_string()),
+        [] => {
+            let ids: Vec<&str> = list.iter().map(|i| i.id.as_str()).collect();
+            Err(format!(
                 "No existe la instancia {wanted}. Instancias: {}.",
-                names.join(", ")
-            )
-        })
+                ids.join(", ")
+            ))
+        }
+        many => Err(format!(
+            "Hay varias instancias llamadas {wanted}: usá su id ({}).",
+            many.join(", ")
+        )),
+    }
 }
 
 async fn send<W: AsyncWriteExt + Unpin>(w: &mut W, r: &Response) -> io::Result<()> {
@@ -327,6 +346,31 @@ fn current_user_sid() -> io::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_must_be_unambiguous() {
+        let inst = |id: &str, name: &str| crate::instances::Instance {
+            id: id.into(),
+            name: name.into(),
+            version: "1.21.11".into(),
+            ram_mb: 4096,
+            isolated: false,
+            account: None,
+            width: 1280,
+            height: 720,
+            created_at: 0,
+        };
+        let list = [
+            inst("test-gens", "Test Gens"),
+            inst("test-gens-2", "Test Gens"),
+            inst("principal", "Principal"),
+        ];
+        assert_eq!(pick(&list, "principal").unwrap(), "principal");
+        assert_eq!(pick(&list, "test-gens-2").unwrap(), "test-gens-2");
+        let err = pick(&list, "test gens").unwrap_err();
+        assert!(err.contains("test-gens, test-gens-2"), "{err}");
+        assert!(pick(&list, "nope").is_err());
+    }
 
     #[test]
     fn tokens_compare_by_value() {

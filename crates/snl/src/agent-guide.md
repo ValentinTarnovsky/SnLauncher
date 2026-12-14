@@ -17,7 +17,7 @@ Add `--json` to any command for one JSON value on stdout.
 | `snl launch <instance>` | Starts an instance, by id or by name. Downloads what is missing first (one progress line per stage on stderr). Returns when the game **process** has started, not when it reaches the menu (that takes 20 to 60 s more). |
 | `snl stop <instance>` | Asks the client to close like its window's X button: Minecraft saves and exits on its own within seconds. |
 | `snl stop <instance> --force` | Ends the process at once. Use it when `stop` reports no window (a client stuck while closing, common in 1.8.9) or when the client did not close after about 20 s. |
-| `snl help --agent` | This guide. |
+| `snl help --agent` | This guide (`--json`: `{"help": "..."}`). |
 
 ## Exit codes
 
@@ -37,6 +37,7 @@ Add `--json` to any command for one JSON value on stdout.
 
 - An instance runs one client at a time; launching an open one fails with a message. To run
   several clients, use several instances.
+- Prefer ids over names: a name that several instances share is rejected with their ids.
 - `isolated: true` means the instance has its own folder (options, servers, mods, account);
   `false` uses Lunar's own folders, mods and active account.
 - A launch can fail because a Minecraft session expired. The message says what to do (usually:

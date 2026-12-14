@@ -79,6 +79,7 @@ export type StopOutcome = "closing" | "no_window" | "refused" | "killed" | "not_
 
 export interface LaunchProgress {
   instance_id: string;
+  attempt: string;
   stage: string;
   done: number;
   total: number;
@@ -86,6 +87,7 @@ export interface LaunchProgress {
 
 export interface LaunchFinished {
   instance_id: string;
+  attempt: string;
   error: UiError | null;
 }
 

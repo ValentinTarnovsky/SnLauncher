@@ -5,6 +5,7 @@ use serde_json::Value;
 use snl_protocol::{APP_PATH_FILE, RUNTIME_FILE, Request, Response, RuntimeFile, app_data_dir};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
+use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -107,17 +108,54 @@ fn connect(dir: &Path) -> Result<(File, RuntimeFile), String> {
 }
 
 fn start_app(dir: &Path) -> Result<(), String> {
-    use std::os::windows::process::CommandExt;
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
-    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
     let exe = std::fs::read_to_string(dir.join(APP_PATH_FILE))
         .ok()
         .map(|s| PathBuf::from(s.trim()))
         .filter(|p| p.is_file())
         .ok_or("SnLauncher no está abierto y no sé dónde está instalado. Abrilo una vez a mano.")?;
-    std::process::Command::new(exe)
-        .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
-        .spawn()
-        .map(|_| ())
-        .map_err(|e| format!("No pude abrir SnLauncher: {e}"))
+    spawn_detached(&exe).map_err(|e| format!("No pude abrir SnLauncher: {e}"))
+}
+
+/// Starts `exe` with no handle inherited from `snl`. `std::process::Command` lets a child
+/// inherit every inheritable handle, so an app started from `snl status --json | ...` would
+/// keep the caller's pipe open and the caller would wait for it until the app closed.
+fn spawn_detached(exe: &Path) -> std::io::Result<()> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        CREATE_NEW_PROCESS_GROUP, CreateProcessW, DETACHED_PROCESS, PROCESS_INFORMATION,
+        STARTUPINFOW,
+    };
+    let app: Vec<u16> = exe.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut cmd: Vec<u16> = format!("\"{}\"", exe.display())
+        .encode_utf16()
+        .chain(Some(0))
+        .collect();
+    // SAFETY: zeroed POD structs with their size set.
+    let mut si: STARTUPINFOW = unsafe { std::mem::zeroed() };
+    si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+    let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: NUL-terminated strings, valid structs; bInheritHandles = FALSE.
+    let ok = unsafe {
+        CreateProcessW(
+            app.as_ptr(),
+            cmd.as_mut_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+            DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP,
+            std::ptr::null(),
+            std::ptr::null(),
+            &si,
+            &mut pi,
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: handles returned by CreateProcessW, closed once.
+    unsafe {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+    Ok(())
 }

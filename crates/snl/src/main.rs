@@ -31,7 +31,12 @@ fn main() -> ExitCode {
 
     let (method, params) = match words.as_slice() {
         ["help"] | [] => {
-            println!("{}", if agent { AGENT_GUIDE } else { USAGE });
+            let text = if agent { AGENT_GUIDE } else { USAGE };
+            if json_out {
+                println!("{}", json!({ "help": text }));
+            } else {
+                println!("{text}");
+            }
             return ExitCode::SUCCESS;
         }
         ["status"] | ["instances"] | ["versions"] => ("status", Value::Null),

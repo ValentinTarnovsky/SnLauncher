@@ -15,6 +15,7 @@ path = "src/main.rs"
 [dependencies]
 serde_json = { workspace = true }
 snl-protocol = { workspace = true }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Threading"] }
 
 [lints]
 workspace = true

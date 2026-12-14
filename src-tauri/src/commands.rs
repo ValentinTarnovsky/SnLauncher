@@ -79,6 +79,8 @@ pub async fn delete_instance(svc: Svc<'_>, id: String, uid: String) -> Res<()> {
 #[derive(Debug, Clone, Serialize)]
 struct ProgressEvent {
     instance_id: String,
+    /// One id per launch attempt, so the window never mixes two attempts on one card.
+    attempt: String,
     stage: &'static str,
     done: usize,
     total: usize,
@@ -93,6 +95,7 @@ pub struct Launched {
 #[derive(Debug, Clone, Serialize)]
 struct FinishedEvent {
     instance_id: String,
+    attempt: String,
     error: Option<UiError>,
 }
 
@@ -107,11 +110,14 @@ pub(crate) async fn launch_with_events(
 ) -> Res<Started> {
     let ui = app.clone();
     let ev_id = id.clone();
+    let attempt = uuid::Uuid::new_v4().simple().to_string();
+    let ev_attempt = attempt.clone();
     let to_ui = throttled(move |p| {
         let _ = ui.emit(
             "launch-progress",
             ProgressEvent {
                 instance_id: ev_id.clone(),
+                attempt: ev_attempt.clone(),
                 stage: p.stage,
                 done: p.done,
                 total: p.total,
@@ -136,6 +142,7 @@ pub(crate) async fn launch_with_events(
         "launch-finished",
         FinishedEvent {
             instance_id: id,
+            attempt,
             error: result.as_ref().err().cloned(),
         },
     );
