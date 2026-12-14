@@ -14,7 +14,7 @@ impl Handle {
     fn open(pid: u32) -> Option<Self> {
         // SAFETY: plain Win32 call; a null handle means failure and is checked.
         let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
-        (!h.is_null()).then_some(Self(h))
+        if h.is_null() { None } else { Some(Self(h)) }
     }
 }
 

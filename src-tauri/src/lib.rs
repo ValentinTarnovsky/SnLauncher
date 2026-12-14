@@ -6,8 +6,10 @@ pub mod isolation;
 pub mod launch;
 pub mod lunar;
 pub mod natives;
+pub mod paths;
 pub mod procs;
 pub mod runner;
+pub mod signature;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {

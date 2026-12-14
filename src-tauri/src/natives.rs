@@ -3,6 +3,7 @@
 
 use crate::error::Result;
 use crate::lunar::api::{ArtifactKind, LaunchMeta};
+use crate::paths::join_under;
 use std::path::{Path, PathBuf};
 
 const DONE_MARKER: &str = ".snl-complete";
@@ -18,25 +19,51 @@ pub fn key(meta: &LaunchMeta) -> String {
 }
 
 /// Extracts every NATIVES zip of `meta` from `multiver` into `root/<key>` once, and returns
-/// that folder. A partial extraction (no marker) is redone from scratch.
+/// that folder. Extraction happens in a uniquely named staging folder that is renamed into
+/// place only when complete, so two launches at once never see or delete each other's work.
 pub fn ensure(meta: &LaunchMeta, multiver: &Path, root: &Path) -> Result<PathBuf> {
-    let dir = root.join(key(meta));
+    let key = key(meta);
+    let dir = root.join(&key);
     if dir.join(DONE_MARKER).is_file() {
         return Ok(dir);
     }
-    if dir.exists() {
-        std::fs::remove_dir_all(&dir)?;
+    std::fs::create_dir_all(root)?;
+    let staged = root.join(format!(
+        ".{key}.{}.snl-staging",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let result = extract_all(meta, multiver, &staged).and_then(|()| {
+        if dir.join(DONE_MARKER).is_file() {
+            return Ok(()); // another launch finished first
+        }
+        if dir.exists() {
+            // A folder without the marker is a leftover from an older, non-staged extraction.
+            std::fs::remove_dir_all(&dir)?;
+        }
+        match std::fs::rename(&staged, &dir) {
+            Ok(()) => Ok(()),
+            Err(_) if dir.join(DONE_MARKER).is_file() => Ok(()),
+            Err(e) => Err(e.into()),
+        }
+    });
+    if staged.exists() {
+        let _ = std::fs::remove_dir_all(&staged);
     }
-    std::fs::create_dir_all(&dir)?;
+    result.map(|()| dir)
+}
+
+fn extract_all(meta: &LaunchMeta, multiver: &Path, out_dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(out_dir)?;
     for a in meta.artifacts(ArtifactKind::Natives) {
-        let mut zip = zip::ZipArchive::new(std::fs::File::open(multiver.join(&a.name))?)?;
+        let zip_path = join_under(multiver, &a.name)?;
+        let mut zip = zip::ZipArchive::new(std::fs::File::open(zip_path)?)?;
         for i in 0..zip.len() {
             let mut entry = zip.by_index(i)?;
             // enclosed_name rejects absolute paths and `..` (zip slip).
             let Some(rel) = entry.enclosed_name() else {
                 continue;
             };
-            let out = dir.join(rel);
+            let out = out_dir.join(rel);
             if entry.is_dir() {
                 std::fs::create_dir_all(&out)?;
                 continue;
@@ -48,8 +75,8 @@ pub fn ensure(meta: &LaunchMeta, multiver: &Path, root: &Path) -> Result<PathBuf
             std::io::copy(&mut entry, &mut f)?;
         }
     }
-    std::fs::write(dir.join(DONE_MARKER), b"")?;
-    Ok(dir)
+    std::fs::write(out_dir.join(DONE_MARKER), b"")?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -86,5 +113,7 @@ mod tests {
         // Second call reuses the folder: removing the zip must not matter.
         std::fs::remove_file(mv.path().join("client-natives.zip")).unwrap();
         assert_eq!(ensure(&meta, mv.path(), root.path()).unwrap(), dir);
+        // No staging folders left behind.
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
     }
 }

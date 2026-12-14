@@ -176,9 +176,9 @@ pub(crate) mod tests {
         {"name":"client-natives.zip","sha1":"cc","url":"https://x/c","type":"NATIVES","size":30,"mtime":1},
         {"name":"hypixel/quickplay.json","sha1":"dd","url":"https://x/d","type":"EXTERNAL_FILE","size":40,"mtime":1},
         {"name":"future.bin","sha1":"ee","url":"https://x/e","type":"SOMETHING_NEW","size":1,"mtime":1}]},
-      "jre":{"download":{"url":"https://x/jre.zip","extension":"zip"},"folderChecksum":"jre123",
+      "jre":{"download":{"url":"https://x/jre.zip","extension":"zip"},"folderChecksum":"abc123",
         "executablePathInArchive":["zulu21","bin","javaw.exe"],"extraArguments":["-Xflag1","-Dlunar.webosr.url=file:index.html"]},
-      "ui":{"sourceSha1":"ui999","assets":{}},"textures":{"indexUrl":"https://x/t"},
+      "ui":{"sourceSha1":"def999","assets":{}},"textures":{"indexUrl":"https://x/t"},
       "baseModpack":{"version":"0.0.28","hash":"h","mrpackUrl":"https://x/m.mrpack"},"canaryToken":"c"}"#;
 
     #[test]
@@ -195,8 +195,8 @@ pub(crate) mod tests {
         assert_eq!(cp, ["common.jar", "lunar.jar"]);
         assert_eq!(m.artifacts(ArtifactKind::Natives).count(), 1);
         assert_eq!(m.artifacts(ArtifactKind::Other).count(), 1);
-        assert_eq!(m.jre.folder_checksum, "jre123");
-        assert_eq!(m.ui.source_sha1, "ui999");
+        assert_eq!(m.jre.folder_checksum, "abc123");
+        assert_eq!(m.ui.source_sha1, "def999");
         assert_eq!(m.base_modpack.unwrap().version, "0.0.28");
     }
 

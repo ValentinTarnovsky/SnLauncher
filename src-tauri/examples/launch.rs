@@ -30,7 +30,7 @@ async fn main() {
     if version == "remove" {
         // `launch -- remove <ID>`: deletes an isolated instance folder, junctions as links.
         let id = args.get(1).expect("instance id");
-        snlauncher_lib::isolation::remove(&ctx.instance_dir(id)).unwrap();
+        snlauncher_lib::isolation::remove(&ctx.instance_dir(id).unwrap()).unwrap();
         println!("removed {id}");
         return;
     }
@@ -55,6 +55,10 @@ async fn main() {
             );
             if args.iter().any(|a| a == "--show-command") {
                 println!("{}", s.command);
+            }
+            if let Some(g) = s.guard {
+                println!("watching Lunar's active account for 3 minutes...");
+                let _ = g.join();
             }
         }
         Err(e) => {

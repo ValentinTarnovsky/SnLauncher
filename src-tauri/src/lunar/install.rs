@@ -2,6 +2,7 @@
 
 use super::api::{ArtifactKind, LaunchMeta};
 use crate::error::{Error, Result};
+use crate::paths::{check_hex, join_under};
 use std::io::Read;
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
@@ -48,16 +49,17 @@ impl LunarInstall {
     pub fn profile_dir(&self, major: &str) -> PathBuf {
         self.root.join("profiles").join(major)
     }
-    pub fn ui_dir(&self, meta: &LaunchMeta) -> PathBuf {
-        self.root.join("ui").join(&meta.ui.source_sha1)
+    pub fn ui_dir(&self, meta: &LaunchMeta) -> Result<PathBuf> {
+        Ok(self.root.join("ui").join(check_hex(&meta.ui.source_sha1)?))
     }
 
-    pub fn java(&self, meta: &LaunchMeta) -> PathBuf {
-        let mut p = self.root.join("jre").join(&meta.jre.folder_checksum);
-        for part in &meta.jre.executable_path_in_archive {
-            p.push(part);
-        }
-        p
+    /// `jre/<folderChecksum>/<executablePathInArchive...>`, every part checked.
+    pub fn java(&self, meta: &LaunchMeta) -> Result<PathBuf> {
+        let root = self
+            .root
+            .join("jre")
+            .join(check_hex(&meta.jre.folder_checksum)?);
+        join_under(&root, &meta.jre.executable_path_in_archive.join("/"))
     }
 
     /// Lunar's installation id (sent to its API and passed to the game, like the official
@@ -81,10 +83,10 @@ impl LunarInstall {
             .filter(|a| !mv.join(&a.name).is_file())
             .map(|a| a.name.clone())
             .collect();
-        if !self.java(meta).is_file() {
+        if !self.java(meta).is_ok_and(|j| j.is_file()) {
             missing.push("Java de Lunar".into());
         }
-        if !self.ui_dir(meta).is_dir() {
+        if !self.ui_dir(meta).is_ok_and(|u| u.is_dir()) {
             missing.push("interfaz de Lunar".into());
         }
         missing

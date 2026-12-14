@@ -89,6 +89,19 @@ impl Accounts {
         v
     }
 
+    /// Token expiry of `local_id`, when the account exists.
+    pub fn expires_at(&self, local_id: &str) -> Option<String> {
+        self.doc["accounts"]
+            .get(local_id)?
+            .get("accessTokenExpiresAt")?
+            .as_str()
+            .map(str::to_string)
+    }
+
+    pub fn contains(&self, local_id: &str) -> bool {
+        self.doc["accounts"].get(local_id).is_some()
+    }
+
     /// Local id of the account whose Minecraft name is `name`.
     pub fn id_by_name(&self, name: &str) -> Option<String> {
         self.entries()

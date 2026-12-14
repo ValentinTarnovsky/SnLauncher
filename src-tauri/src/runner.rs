@@ -35,8 +35,12 @@ impl Ctx {
         })
     }
 
-    pub fn instance_dir(&self, instance_id: &str) -> PathBuf {
-        self.app_dir.join("instances").join(instance_id)
+    /// `instances/<id>`; the id must be a plain folder name (see `paths::valid_id`).
+    pub fn instance_dir(&self, instance_id: &str) -> Result<PathBuf> {
+        Ok(self
+            .app_dir
+            .join("instances")
+            .join(crate::paths::check_id(instance_id)?))
     }
 }
 
@@ -55,98 +59,135 @@ pub struct Request<'a> {
     pub on_progress: OnProgress,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct Started {
     pub pid: u32,
     pub created: u64,
     /// Command line with the token hidden.
     pub command: String,
     pub stdout_log: PathBuf,
+    /// Account the game starts with (the active one of the accounts file it reads).
     pub account: String,
+    /// Watcher that undoes an account switch made by the official launcher; `Some` only for
+    /// isolated instances whose account differs from Lunar's active one. A short-lived caller
+    /// (the CLI, the dev example) must join it; the app just keeps running.
+    pub guard: Option<std::thread::JoinHandle<()>>,
 }
+
+/// One preparation at a time inside this process: two launches needing the same new files
+/// would otherwise download, extract and link them at the same moment.
+static PREPARE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 pub async fn launch(ctx: &Ctx, req: &Request<'_>) -> Result<Started> {
     let li = &ctx.install;
+    let instance_id = req.instance_id;
     let loader =
         versions::loader(req.version).ok_or_else(|| Error::UnknownVersion(req.version.into()))?;
-    let fetched = api::fetch(
-        &ctx.http,
-        req.version,
-        loader.module(),
-        &li.installation_id(),
-        &ctx.app_dir.join("cache"),
-    )
-    .await?;
-    let meta = &fetched.meta;
-    download::ensure_version(
-        &ctx.http,
-        li,
-        meta,
-        &fetched.raw,
-        &ctx.app_dir.join("cache").join("sha1-cache.json"),
-        &req.on_progress,
-    )
-    .await?;
-
-    let missing = li.missing_files(meta);
-    if !missing.is_empty() {
-        return Err(Error::MissingFiles {
-            version: req.version.into(),
-            missing: missing.join(", "),
-        });
+    if req.account.is_some() && !req.isolated {
+        return Err(Error::Invalid(
+            "Para elegir una cuenta la instancia tiene que tener carpeta propia; en las carpetas de Lunar el juego usa la cuenta activa de Lunar.".into(),
+        ));
     }
-    let major = versions::profile_major(req.version);
-    let asset_index = li.asset_index(req.version)?;
-
     let lunar_accounts = Accounts::read(&li.accounts_path()).map_err(|_| Error::NoAccount)?;
-    let account_id = match (req.isolated, req.account) {
-        (true, Some(name)) => Some(
+    let account_id = match req.account {
+        Some(name) => Some(
             lunar_accounts
                 .id_by_name(name)
                 .ok_or_else(|| Error::Invalid(format!("Lunar no tiene la cuenta {name}.")))?,
         ),
-        _ => None,
+        None => None,
     };
-    let session = lunar_accounts
-        .session(account_id.as_deref())
-        .ok_or(Error::NoAccount)?;
+
+    let cache_dir = ctx.app_dir.join("cache");
+    let inst_dir = ctx.instance_dir(instance_id)?;
+    let major = versions::profile_major(req.version);
+
+    let prepared = {
+        let _lock = PREPARE.lock().await;
+        let fetched = api::fetch(
+            &ctx.http,
+            req.version,
+            loader.module(),
+            &li.installation_id(),
+            &cache_dir,
+        )
+        .await?;
+        let meta = fetched.meta;
+        download::ensure_version(
+            &ctx.http,
+            li,
+            &meta,
+            &fetched.raw,
+            &cache_dir,
+            &req.on_progress,
+        )
+        .await?;
+        let missing = li.missing_files(&meta);
+        if !missing.is_empty() {
+            return Err(Error::MissingFiles {
+                version: req.version.into(),
+                missing: missing.join(", "),
+            });
+        }
+        let natives_dir = natives::ensure(&meta, &li.multiver(), &ctx.app_dir.join("natives"))?;
+        let data_dir = if req.isolated {
+            let data = inst_dir.join("data");
+            isolation::prepare(&li.root, &data, &major, account_id.as_deref())?;
+            data
+        } else {
+            li.root.clone()
+        };
+        (meta, natives_dir, data_dir)
+    };
+    let (meta, natives_dir, data_dir) = prepared;
+    let asset_index = li.asset_index(req.version)?;
+
+    // The game logs in with the active account of the file in ITS data dir, so the session and
+    // the expiry check come from that file (the isolated copy may hold a fresher token).
+    let game_accounts = if req.isolated {
+        Accounts::read(&data_dir.join("settings").join("game").join("accounts.json"))?
+    } else {
+        lunar_accounts
+    };
+    let session = game_accounts.session(None).ok_or(Error::NoAccount)?;
     if accounts::is_expired(&session.expires_at, &accounts::iso_in(120))
         && !install::official_launcher_open()
     {
         return Err(Error::SessionExpired(session.name.clone()));
     }
 
-    let inst_dir = ctx.instance_dir(req.instance_id);
-    let (data_dir, mods_dir, logs_dir) = if req.isolated {
-        let data = inst_dir.join("data");
-        isolation::prepare(&li.root, &data, &major, account_id.as_deref())?;
-        let logs = data.join("profiles").join(&major).join("logs");
-        (data, inst_dir.join("mods"), logs)
+    // Logs: isolated instances in their profile, the others in the instance folder, so two
+    // clients never write the same latest.log.
+    let logs_dir = if req.isolated {
+        data_dir.join("profiles").join(&major).join("logs")
     } else {
-        let prof = li.profile_dir(&major);
-        (li.root.clone(), prof.join("mods"), prof.join("logs"))
+        inst_dir.join("logs").join("game")
     };
     std::fs::create_dir_all(&logs_dir)?;
     let log_config = inst_dir.join("log4j2.xml");
-    std::fs::create_dir_all(&inst_dir)?;
     std::fs::write(&log_config, launch::log4j_config(&logs_dir))?;
 
-    let natives_dir = natives::ensure(meta, &li.multiver(), &ctx.app_dir.join("natives"))?;
+    let mods_dir = if req.isolated {
+        inst_dir.join("mods")
+    } else {
+        li.profile_dir(&major).join("mods")
+    };
     let loader_version = match loader {
-        Loader::Fabric => Some(li.fabric_loader_version(req.version, &major)?),
+        Loader::Fabric => {
+            std::fs::create_dir_all(&mods_dir)?;
+            Some(li.fabric_loader_version(req.version, &major)?)
+        }
         Loader::OptiFine => None,
     };
-    if loader == Loader::Fabric {
-        std::fs::create_dir_all(&mods_dir)?;
-    }
 
-    let java = li.java(meta);
+    let java = li.java(&meta)?;
+    let ui_dir = li.ui_dir(&meta)?;
     let game_dir = minecraft_dir();
     let plan = launch::build(&Inputs {
         java: &java,
-        meta,
+        meta: &meta,
         version: req.version,
-        instance_id: req.instance_id,
+        instance_id,
         ram_mb: req.ram_mb,
         session: &session,
         installation_id: &li.installation_id(),
@@ -154,7 +195,7 @@ pub async fn launch(ctx: &Ctx, req: &Request<'_>) -> Result<Started> {
         game_dir: &game_dir,
         multiver: &li.multiver(),
         natives_dir: &natives_dir,
-        ui_dir: &li.ui_dir(meta),
+        ui_dir: &ui_dir,
         assets_dir: &li.assets_dir(),
         textures_dir: &li.textures_dir(),
         asset_index: &asset_index,
@@ -168,13 +209,22 @@ pub async fn launch(ctx: &Ctx, req: &Request<'_>) -> Result<Started> {
         height: req.height,
     });
 
-    // The official launcher makes a refreshed account active in Lunar's real file. Undo that
-    // for an isolated instance that starts with an account other than Lunar's active one.
-    if let (Some(id), Some(prev)) = (account_id.as_deref(), lunar_accounts.active_id())
-        && id != prev
-    {
-        guard_active_account(li.accounts_path(), id.to_string(), prev.to_string());
-    }
+    // When the official launcher refreshes this account's token it also makes it active in
+    // Lunar's real file (docs/lunar-launch.md). Watch for exactly that and undo it.
+    let real = Accounts::read(&li.accounts_path()).ok();
+    let guard = match (
+        req.isolated,
+        real.as_ref()
+            .and_then(|r| r.active_id().map(str::to_string)),
+    ) {
+        (true, Some(prev)) if prev != session.local_id => Some(guard_active_account(
+            li.accounts_path(),
+            session.local_id.clone(),
+            prev,
+            real.as_ref().and_then(|r| r.expires_at(&session.local_id)),
+        )),
+        _ => None,
+    };
 
     let stdout_log = inst_dir.join("logs").join("stdout.log");
     let pid = launch::spawn(&plan, &stdout_log)?;
@@ -185,6 +235,7 @@ pub async fn launch(ctx: &Ctx, req: &Request<'_>) -> Result<Started> {
         command: plan.display(&session.access_token),
         stdout_log,
         account: session.name,
+        guard,
     })
 }
 
@@ -196,30 +247,122 @@ pub fn minecraft_dir() -> PathBuf {
         .join(".minecraft")
 }
 
-/// Watches Lunar's `accounts.json` for three minutes; if it becomes `instance_account` active,
-/// puts `previous` back, touching nothing but that one value.
-fn guard_active_account(path: PathBuf, instance_account: String, previous: String) {
+/// For three minutes, watches Lunar's real `accounts.json`. Acts only on the signature of a
+/// refresh by the official launcher: `instance_account` got a new token AND became active.
+/// Then it puts `previous` back as active (only if that account still exists), rewriting just
+/// that value on the freshest text and only if the file did not change in between.
+fn guard_active_account(
+    path: PathBuf,
+    instance_account: String,
+    previous: String,
+    baseline_expiry: Option<String>,
+) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         for _ in 0..90 {
             std::thread::sleep(Duration::from_secs(2));
-            let Ok(text) = std::fs::read_to_string(&path) else {
-                continue;
-            };
-            let Ok(acc) = Accounts::parse(&text) else {
-                continue;
-            };
-            if acc.active_id() == Some(instance_account.as_str()) {
-                if let Ok(fixed) = accounts::replace_active_in_text(&text, &previous) {
-                    let _ = write_atomic(&path, &fixed);
-                }
+            if let Some(GuardStep::Done) = guard_step(
+                &path,
+                &instance_account,
+                &previous,
+                baseline_expiry.as_deref(),
+            ) {
                 return;
             }
         }
-    });
+    })
 }
 
-fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
-    let tmp = path.with_extension("json.snl-tmp");
-    std::fs::write(&tmp, text)?;
-    std::fs::rename(&tmp, path)
+#[derive(Debug, PartialEq, Eq)]
+enum GuardStep {
+    /// Nothing happened yet: keep watching.
+    Wait,
+    /// Restored, or a refresh happened that needs no fix: stop.
+    Done,
+}
+
+fn guard_step(
+    path: &Path,
+    instance_account: &str,
+    previous: &str,
+    baseline_expiry: Option<&str>,
+) -> Option<GuardStep> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let acc = Accounts::parse(&text).ok()?;
+    let refreshed = acc.expires_at(instance_account).as_deref() != baseline_expiry;
+    if !refreshed {
+        return Some(GuardStep::Wait);
+    }
+    if acc.active_id() != Some(instance_account) || !acc.contains(previous) {
+        return Some(GuardStep::Done);
+    }
+    let fixed = accounts::replace_active_in_text(&text, previous).ok()?;
+    // Compare and swap: if Lunar wrote again meanwhile, try on the next tick with fresh text.
+    if std::fs::read_to_string(path).ok()? != text {
+        return Some(GuardStep::Wait);
+    }
+    download::write_atomic(path, fixed.as_bytes()).ok()?;
+    Some(GuardStep::Done)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const REAL: &str = r#"{"activeAccountLocalId":"aaaa1111","accounts":{
+      "aaaa1111":{"accessToken":"a","accessTokenExpiresAt":"2030-01-01T00:00:00.000Z","minecraftProfile":{"id":"u1","name":"Alpha"}},
+      "bbbb2222":{"accessToken":"b","accessTokenExpiresAt":"2020-01-01T00:00:00.000Z","minecraftProfile":{"id":"u2","name":"Beta"}}}}"#;
+
+    fn file(text: &str) -> (tempfile::TempDir, PathBuf) {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("accounts.json");
+        std::fs::write(&p, text).unwrap();
+        (d, p)
+    }
+
+    #[test]
+    fn guard_ignores_a_plain_switch_without_refresh() {
+        let (_d, p) = file(&REAL.replace(
+            r#""activeAccountLocalId":"aaaa1111""#,
+            r#""activeAccountLocalId":"bbbb2222""#,
+        ));
+        let step = guard_step(&p, "bbbb2222", "aaaa1111", Some("2020-01-01T00:00:00.000Z"));
+        assert_eq!(step, Some(GuardStep::Wait));
+        assert!(
+            std::fs::read_to_string(&p)
+                .unwrap()
+                .contains(r#""activeAccountLocalId":"bbbb2222""#)
+        );
+    }
+
+    #[test]
+    fn guard_restores_after_a_refresh_switch() {
+        let refreshed = REAL
+            .replace(
+                r#""activeAccountLocalId":"aaaa1111""#,
+                r#""activeAccountLocalId":"bbbb2222""#,
+            )
+            .replace("2020-01-01T00:00:00.000Z", "2031-01-01T00:00:00.000Z");
+        let (_d, p) = file(&refreshed);
+        let step = guard_step(&p, "bbbb2222", "aaaa1111", Some("2020-01-01T00:00:00.000Z"));
+        assert_eq!(step, Some(GuardStep::Done));
+        let after = std::fs::read_to_string(&p).unwrap();
+        assert!(after.contains(r#""activeAccountLocalId":"aaaa1111""#));
+        assert!(
+            after.contains("2031-01-01T00:00:00.000Z"),
+            "the fresh token stays"
+        );
+    }
+
+    #[test]
+    fn guard_stops_when_refresh_kept_the_active_account() {
+        let (_d, p) = file(&REAL.replace("2020-01-01T00:00:00.000Z", "2031-01-01T00:00:00.000Z"));
+        assert_eq!(
+            guard_step(&p, "bbbb2222", "aaaa1111", Some("2020-01-01T00:00:00.000Z")),
+            Some(GuardStep::Done)
+        );
+        assert_eq!(
+            std::fs::read_to_string(&p).unwrap(),
+            REAL.replace("2020-01-01T00:00:00.000Z", "2031-01-01T00:00:00.000Z")
+        );
+    }
 }
