@@ -1,0 +1,20 @@
+[package]
+name = "snl"
+description = "Command-line control of SnLauncher, for people and agents"
+license-file = "../../LICENSE.md"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "snl"
+path = "src/main.rs"
+
+[dependencies]
+serde_json = { workspace = true }
+snl-protocol = { workspace = true }
+
+[lints]
+workspace = true

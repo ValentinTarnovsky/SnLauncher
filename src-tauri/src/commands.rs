@@ -1,7 +1,9 @@
 //! Tauri commands: thin wrappers over `Service`. Blocking work runs off the main thread so the
 //! window never freezes.
 
+use crate::download::{OnProgress, Progress};
 use crate::error::Error;
+use crate::runner::Started;
 use crate::service::{Service, StopOutcome, throttled};
 use serde::Serialize;
 use snl_protocol::{AppView, InstanceDraft, InstanceView};
@@ -12,10 +14,10 @@ type Svc<'a> = State<'a, Arc<Service>>;
 
 /// An error as the UI gets it: a stable `code` to react to (offer to open Lunar, for
 /// example) and the message to show.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct UiError {
-    code: &'static str,
-    message: String,
+    pub code: &'static str,
+    pub message: String,
 }
 
 impl From<Error> for UiError {
@@ -88,12 +90,25 @@ pub struct Launched {
     account: String,
 }
 
-#[tauri::command]
-pub async fn launch_instance(app: AppHandle, svc: Svc<'_>, id: String) -> Res<Launched> {
-    let s = svc.inner().clone();
+#[derive(Debug, Clone, Serialize)]
+struct FinishedEvent {
+    instance_id: String,
+    error: Option<UiError>,
+}
+
+/// Launches an instance for the UI or the CLI alike: progress and the end of the launch reach
+/// the window as events (so a launch started from `snl` shows on its card too), and `sink`
+/// gets every progress update unthrottled.
+pub(crate) async fn launch_with_events(
+    app: &AppHandle,
+    svc: Arc<Service>,
+    id: String,
+    sink: Option<Box<dyn Fn(Progress) + Send + Sync>>,
+) -> Res<Started> {
+    let ui = app.clone();
     let ev_id = id.clone();
-    let on = throttled(move |p| {
-        let _ = app.emit(
+    let to_ui = throttled(move |p| {
+        let _ = ui.emit(
             "launch-progress",
             ProgressEvent {
                 instance_id: ev_id.clone(),
@@ -103,13 +118,33 @@ pub async fn launch_instance(app: AppHandle, svc: Svc<'_>, id: String) -> Res<La
             },
         );
     });
+    let on: OnProgress = Arc::new(move |p: Progress| {
+        if let Some(sink) = &sink {
+            sink(p);
+        }
+        to_ui(p);
+    });
+    let launch_id = id.clone();
     // Preparing hashes and extracts files: give it a worker thread with its own runtime
     // instead of tying up the async workers.
-    let started = blocking(move || {
-        tauri::async_runtime::block_on(async move { s.launch(&id, on).await })
+    let result = blocking(move || {
+        tauri::async_runtime::block_on(async move { svc.launch(&launch_id, on).await })
             .map_err(UiError::from)
     })
-    .await?;
+    .await;
+    let _ = app.emit(
+        "launch-finished",
+        FinishedEvent {
+            instance_id: id,
+            error: result.as_ref().err().cloned(),
+        },
+    );
+    result
+}
+
+#[tauri::command]
+pub async fn launch_instance(app: AppHandle, svc: Svc<'_>, id: String) -> Res<Launched> {
+    let started = launch_with_events(&app, svc.inner().clone(), id, None).await?;
     Ok(Launched {
         pid: started.pid,
         account: started.account,

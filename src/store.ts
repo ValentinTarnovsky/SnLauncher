@@ -4,6 +4,7 @@ import {
   asUiError,
   type AppView,
   type InstanceDraft,
+  type LaunchFinished,
   type LaunchProgress,
   type UiError,
 } from "./lib/api";
@@ -36,6 +37,7 @@ interface Store {
   clearError: (id: string) => void;
   setError: (id: string, error: UiError) => void;
   onProgress: (p: LaunchProgress) => void;
+  onFinished: (f: LaunchFinished) => void;
 }
 
 const card = (s: Store, id: string): CardState => s.cards[id] ?? { phase: "idle" };
@@ -140,8 +142,16 @@ export const useStore = create<Store>((set, get) => {
 
     setError: (id, error) => patch(id, { error }),
 
+    // A launch started elsewhere (the `snl` CLI) shows its progress on the card too.
     onProgress: (p) => {
-      if (card(get(), p.instance_id).phase === "launching") patch(p.instance_id, { progress: p });
+      const c = card(get(), p.instance_id);
+      if (c.phase === "launching" || c.phase === "idle") patch(p.instance_id, { phase: "launching", progress: p });
+    },
+
+    onFinished: (f) => {
+      if (card(get(), f.instance_id).phase !== "launching") return;
+      patch(f.instance_id, { phase: "idle", progress: undefined, error: f.error ?? undefined });
+      void get().refresh();
     },
   };
 });

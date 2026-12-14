@@ -84,6 +84,11 @@ export interface LaunchProgress {
   total: number;
 }
 
+export interface LaunchFinished {
+  instance_id: string;
+  error: UiError | null;
+}
+
 /** Any thrown value as a UiError (Rust errors already are; anything else is wrapped). */
 export function asUiError(e: unknown): UiError {
   if (e && typeof e === "object" && "message" in e && "code" in e) return e as UiError;
@@ -105,4 +110,7 @@ export const api = {
   openInstanceFolder: (id: string) => invoke<void>("open_instance_folder", { id }),
   onLaunchProgress: (cb: (p: LaunchProgress) => void): Promise<UnlistenFn> =>
     listen<LaunchProgress>("launch-progress", (e) => cb(e.payload)),
+  /** Every launch ends with this, also the ones started from the `snl` CLI. */
+  onLaunchFinished: (cb: (f: LaunchFinished) => void): Promise<UnlistenFn> =>
+    listen<LaunchFinished>("launch-finished", (e) => cb(e.payload)),
 };
