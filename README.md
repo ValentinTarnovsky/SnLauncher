@@ -39,7 +39,8 @@ Requiere Node 22+, Rust estable (MSVC) y las Build Tools de Visual Studio con C+
 npm install
 npm run tauri dev     # app en modo desarrollo
 npm test              # tests del frontend
-cargo test --manifest-path src-tauri/Cargo.toml
+cargo test --workspace   # tests de Rust
+cargo run -p snlauncher --example launch -- 1.21.11   # abre un cliente sin la interfaz
 ```
 
 ## English summary

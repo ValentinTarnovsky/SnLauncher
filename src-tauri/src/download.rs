@@ -1,0 +1,855 @@
+//! Brings a version's files up to date in Lunar's own folders, the same files and layout the
+//! official launcher writes, so both launchers keep sharing them.
+//!
+//! Every file is checked by SHA-1 (the API's `size` is not reliable) and only what changed is
+//! downloaded. Checked hashes are cached by path, length and mtime so a launch does not re-hash
+//! hundreds of megabytes. Names from Lunar are joined with `paths::join_under`, temp files are
+//! unique per write, archives are extracted into a staging folder and moved into place only when
+//! complete, and the Java runtime is accepted only when Azul Systems signed it.
+
+use crate::error::{Error, Result};
+use crate::lunar::api::{ArtifactKind, LaunchMeta};
+use crate::lunar::install::LunarInstall;
+use crate::paths::join_under;
+use crate::signature;
+use crate::store::Store;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::UNIX_EPOCH;
+
+/// Parallel downloads at most.
+const PARALLEL: usize = 6;
+
+/// Hosts a Java runtime may come from (Lunar points at Azul's CDN, with its own cache as fallback).
+const JRE_HOSTS: &[&str] = &["cdn.azul.com", "jre-cache.lunarclientprod.com"];
+
+/// Progress for the UI: a stage label and counts.
+#[derive(Debug, Clone, Serialize)]
+pub struct Progress {
+    pub stage: &'static str,
+    pub done: usize,
+    pub total: usize,
+}
+
+pub type OnProgress = Arc<dyn Fn(Progress) + Send + Sync>;
+
+/// A file that must exist at `path` with `sha1`, downloadable from `url`.
+#[derive(Debug, Clone)]
+struct Wanted {
+    path: PathBuf,
+    sha1: String,
+    url: String,
+}
+
+/// SHA-1 cache: path -> (length, mtime in nanoseconds, sha1).
+#[derive(Default, Serialize, Deserialize)]
+pub struct HashCache {
+    entries: HashMap<String, (u64, u128, String)>,
+}
+
+impl HashCache {
+    pub fn load(path: &Path) -> Self {
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self, path: &Path) -> Result<()> {
+        write_atomic(path, serde_json::to_string(self)?.as_bytes())
+    }
+
+    /// SHA-1 of the file, from the cache when length and mtime did not change. `None` when the
+    /// file does not exist.
+    pub fn sha1_of(&mut self, file: &Path) -> Option<String> {
+        let (len, mtime) = stamp(file)?;
+        let key = file.display().to_string();
+        if let Some((l, mt, sha)) = self.entries.get(&key)
+            && *l == len
+            && *mt == mtime
+        {
+            return Some(sha.clone());
+        }
+        let sha = sha1_file(file).ok()?;
+        self.entries.insert(key, (len, mtime, sha.clone()));
+        Some(sha)
+    }
+
+    /// Records the SHA-1 of a file with the stamp it had when we verified it.
+    pub fn record_stamped(&mut self, file: &Path, sha1: &str, (len, mtime): (u64, u128)) {
+        self.entries
+            .insert(file.display().to_string(), (len, mtime, sha1.to_string()));
+    }
+
+    /// Records the SHA-1 of a file we just wrote ourselves (already verified).
+    pub fn record(&mut self, file: &Path, sha1: &str) {
+        if let Some((len, mtime)) = stamp(file) {
+            self.entries
+                .insert(file.display().to_string(), (len, mtime, sha1.to_string()));
+        }
+    }
+}
+
+/// Length and modification time (nanoseconds) of a file.
+fn stamp(file: &Path) -> Option<(u64, u128)> {
+    let meta = std::fs::metadata(file).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
+    Some((meta.len(), mtime))
+}
+
+pub fn sha1_file(file: &Path) -> std::io::Result<String> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(file)?;
+    let mut h = sha1_smol::Sha1::new();
+    let mut buf = vec![0u8; 1 << 16];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(h.digest().to_string())
+}
+
+/// Parses Lunar's index format: one `name sha1 size mtime` per line. Lines whose name could
+/// leave the target folder are dropped later by `join_under`.
+pub fn parse_index(text: &str) -> Vec<(String, String)> {
+    text.lines()
+        .filter_map(|l| {
+            let mut it = l.split(' ');
+            let name = it.next()?.trim();
+            let sha = it.next()?.trim();
+            (!name.is_empty() && sha.len() == 40 && sha.chars().all(|c| c.is_ascii_hexdigit()))
+                .then(|| (name.to_string(), sha.to_string()))
+        })
+        .collect()
+}
+
+/// Makes every file of `meta` present and current: artifacts, JRE, game UI and textures.
+/// `cache_dir` keeps the SHA-1 cache and the last UI and texture indexes, so a version that is
+/// complete on disk still starts without network.
+pub async fn ensure_version(
+    http: &reqwest::Client,
+    li: &LunarInstall,
+    meta: &LaunchMeta,
+    raw_meta: &serde_json::Value,
+    app_dir: &Path,
+    on: &OnProgress,
+) -> Result<PathBuf> {
+    let cache_dir = app_dir.join("cache");
+    let cache_file = cache_dir.join("sha1-cache.json");
+    let mut cache = HashCache::load(&cache_file);
+
+    // 1. Artifacts (class path, natives, external files) into the content-addressed store:
+    // linked from Lunar's own folder when it already has the right file, else downloaded.
+    let store = Store::new(app_dir);
+    let mv = li.multiver();
+    let mut wanted = Vec::new();
+    for a in meta
+        .launch_type_data
+        .artifacts
+        .iter()
+        .filter(|a| a.kind != ArtifactKind::Other)
+    {
+        let existing = join_under(&mv, &a.name)?;
+        if store.adopt(&mut cache, &existing, &a.sha1)? {
+            continue;
+        }
+        wanted.push(Wanted {
+            path: store.path_of(&a.sha1)?,
+            sha1: a.sha1.clone(),
+            url: a.url.clone(),
+        });
+    }
+    fetch_all(
+        http,
+        &mut cache,
+        wanted,
+        "Actualizando archivos del juego",
+        on,
+    )
+    .await?;
+    let build_dir = store.build_dir(&mut cache, &app_dir.join("builds"), meta)?;
+
+    // 2. Java.
+    let java = li.java(meta)?;
+    if java_ok(&java).is_err() {
+        on(Progress {
+            stage: "Descargando Java",
+            done: 0,
+            total: 1,
+        });
+        let dl = raw_meta
+            .pointer("/jre/download")
+            .ok_or_else(|| Error::Invalid("La API no dio el Java.".into()))?;
+        let urls = ["url", "fallbackUrl"]
+            .iter()
+            .filter_map(|k| dl.get(*k).and_then(|v| v.as_str()));
+        let mut last_err = Error::Invalid("Ninguna URL de Java es confiable.".into());
+        let mut bytes = None;
+        let jre_http = jre_client()?;
+        for url in urls.filter(|u| jre_host_ok(u)) {
+            match get_bytes(&jre_http, url).await {
+                Ok(b) => {
+                    bytes = Some(b);
+                    break;
+                }
+                Err(e) => last_err = e,
+            }
+        }
+        let bytes = bytes.ok_or(last_err)?;
+        let dest = java_root(li, meta)?;
+        let rel = java
+            .strip_prefix(&dest)
+            .map_err(|_| Error::Invalid("Ruta de Java inesperada.".into()))?
+            .to_path_buf();
+        install_archive(&bytes, &dest, |root| java_ok(&root.join(&rel)))?;
+    }
+
+    // 3. Game UI: source zip, then its assets. A UI folder counts as complete only with our
+    // marker, which lists every file of the source zip; one without it (made by the official
+    // launcher, or interrupted) is checked against the zip and replaced if anything is missing.
+    let ui_dir = li.ui_dir(meta)?;
+    if !ui_marked_complete(&ui_dir) {
+        on(Progress {
+            stage: "Verificando la interfaz de Lunar",
+            done: 0,
+            total: 1,
+        });
+        let url = raw_meta
+            .pointer("/ui/sourceUrl")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        let bytes = get_bytes(http, url).await?;
+        if sha1_bytes(&bytes) != meta.ui.source_sha1 {
+            return Err(Error::Invalid(
+                "La interfaz descargada no coincide con su sha1.".into(),
+            ));
+        }
+        let listing = zip_listing(&bytes)?;
+        install_archive(&bytes, &ui_dir, |dir| {
+            if files_match(dir, &listing) {
+                Ok(())
+            } else {
+                Err(Error::Invalid(
+                    "La interfaz está incompleta o dañada.".into(),
+                ))
+            }
+        })?;
+        let marker: String = listing
+            .iter()
+            .map(|(n, sha)| format!("{sha} {n}\n"))
+            .collect();
+        write_atomic(&ui_dir.join(UI_MARKER), marker.as_bytes())?;
+    }
+    if let Some(entries) = indexed(http, raw_meta, "ui/assets", &cache_dir, "ui-index").await? {
+        let assets = ui_dir.join("assets");
+        let wanted = to_wanted(&assets, entries)?;
+        fetch_all(http, &mut cache, wanted, "Actualizando la interfaz", on).await?;
+    }
+
+    // 4. Textures (cosmetics and the like). Cosmetic only: if they cannot be updated (offline,
+    // index unavailable or damaged) the game starts with the textures already on disk.
+    let textures = match indexed(http, raw_meta, "textures", &cache_dir, "textures-index").await {
+        Ok(Some(entries)) => match to_wanted(&li.textures_dir(), entries) {
+            Ok(wanted) => fetch_all(http, &mut cache, wanted, "Actualizando texturas", on).await,
+            Err(e) => Err(e),
+        },
+        Ok(None) => Ok(()),
+        Err(e) => Err(e),
+    };
+    if textures.is_err() {
+        on(Progress {
+            stage: "Texturas sin actualizar (se usan las que ya hay)",
+            done: 0,
+            total: 0,
+        });
+    }
+
+    cache.save(&cache_file)?;
+    Ok(build_dir)
+}
+
+/// A runtime is usable when javaw.exe, java.exe and the server jvm.dll are there and carry
+/// Azul Systems' signature (true of every JRE Lunar ships), and the class library
+/// (`lib/modules`) and `release` file an interrupted extraction would miss are present.
+fn java_ok(javaw: &Path) -> Result<()> {
+    let bad =
+        || Error::Invalid("El Java no está completo o no tiene la firma de Azul Systems.".into());
+    let bin = javaw.parent().ok_or_else(bad)?;
+    let home = bin.parent().ok_or_else(bad)?;
+    let signed = [
+        javaw.to_path_buf(),
+        bin.join("java.exe"),
+        bin.join("server").join("jvm.dll"),
+    ];
+    // Files an interrupted extraction could leave out while the signed binaries are there.
+    let needed = [
+        "jli.dll",
+        "java.dll",
+        "jimage.dll",
+        "zip.dll",
+        "net.dll",
+        "nio.dll",
+    ];
+    let layout = home.join("release").is_file()
+        && std::fs::metadata(home.join("lib").join("modules")).is_ok_and(|m| m.len() > 1_000_000)
+        && needed.iter().all(|d| bin.join(d).is_file());
+    if layout && signed.iter().all(|f| f.is_file() && signature::is_azul(f)) {
+        Ok(())
+    } else {
+        Err(bad())
+    }
+}
+
+const UI_MARKER: &str = ".snl-ui-complete";
+
+/// `true` when our marker is there and every file it lists has its recorded SHA-1.
+fn ui_marked_complete(dir: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(dir.join(UI_MARKER)) else {
+        return false;
+    };
+    let listing: Option<Vec<(String, String)>> = text
+        .lines()
+        .map(|l| {
+            l.split_once(' ')
+                .map(|(sha, n)| (n.to_string(), sha.to_string()))
+        })
+        .collect();
+    listing.is_some_and(|l| !l.is_empty() && files_match(dir, &l))
+}
+
+/// Every `(name, sha1)` exists under `dir` with that SHA-1.
+fn files_match(dir: &Path, listing: &[(String, String)]) -> bool {
+    listing.iter().all(|(name, sha)| {
+        join_under(dir, name)
+            .ok()
+            .and_then(|p| sha1_file(&p).ok())
+            .is_some_and(|got| got == *sha)
+    })
+}
+
+/// Names and SHA-1s of the files in a zip.
+fn zip_listing(bytes: &[u8]) -> Result<Vec<(String, String)>> {
+    use std::io::Read;
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes))?;
+    let mut out = Vec::new();
+    for i in 0..zip.len() {
+        let mut e = zip.by_index(i)?;
+        if !e.is_file() {
+            continue;
+        }
+        let Some(name) = e.enclosed_name() else {
+            continue;
+        };
+        let name = name.to_string_lossy().replace('\\', "/");
+        let mut buf = Vec::new();
+        e.read_to_end(&mut buf)?;
+        out.push((name, sha1_bytes(&buf)));
+    }
+    Ok(out)
+}
+
+fn java_root(li: &LunarInstall, meta: &LaunchMeta) -> Result<PathBuf> {
+    Ok(li
+        .root
+        .join("jre")
+        .join(crate::paths::check_hex(&meta.jre.folder_checksum)?))
+}
+
+/// A client for the Java download whose redirects must stay on HTTPS and on `JRE_HOSTS`.
+fn jre_client() -> Result<reqwest::Client> {
+    let policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() > 5 {
+            attempt.error("demasiadas redirecciones")
+        } else if jre_host_ok(attempt.url().as_str()) {
+            attempt.follow()
+        } else {
+            attempt.error("redirección a un host no permitido")
+        }
+    });
+    Ok(reqwest::Client::builder()
+        .user_agent(concat!("SnLauncher/", env!("CARGO_PKG_VERSION")))
+        .redirect(policy)
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .read_timeout(std::time::Duration::from_secs(60))
+        .build()?)
+}
+
+fn jre_host_ok(url: &str) -> bool {
+    url.strip_prefix("https://")
+        .and_then(|rest| rest.split('/').next())
+        .is_some_and(|host| JRE_HOSTS.contains(&host))
+}
+
+/// An index (`<key>/indexUrl` + `<key>/baseUrl`): live when the network answers, else the copy
+/// saved by the last successful launch. `None` when the API gives no index.
+async fn indexed(
+    http: &reqwest::Client,
+    raw: &serde_json::Value,
+    key: &str,
+    cache_dir: &Path,
+    name: &str,
+) -> Result<Option<(String, Vec<(String, String)>)>> {
+    let (Some(index_url), Some(base)) = (
+        raw.pointer(&format!("/{key}/indexUrl"))
+            .and_then(|v| v.as_str()),
+        raw.pointer(&format!("/{key}/baseUrl"))
+            .and_then(|v| v.as_str()),
+    ) else {
+        return Ok(None);
+    };
+    let want_sha = raw
+        .pointer(&format!("/{key}/indexSha1"))
+        .and_then(|v| v.as_str())
+        .map(str::to_lowercase);
+    let valid = |t: &str| {
+        want_sha
+            .as_deref()
+            .is_none_or(|w| sha1_bytes(t.as_bytes()) == w)
+    };
+    // One saved copy per expected checksum (or per URL when there is none), so a newer index
+    // published at the same URL never replaces the copy an older build still expects.
+    let url_key = match want_sha.as_deref() {
+        Some(w) if w.len() >= 16 => w[..16].to_string(),
+        _ => sha1_bytes(index_url.as_bytes())[..16].to_string(),
+    };
+    let saved = cache_dir.join(format!("{name}-{url_key}.txt"));
+    let text = match get_text(http, index_url).await {
+        Ok(t) if valid(&t) => {
+            write_atomic(&saved, t.as_bytes())?;
+            t
+        }
+        live => {
+            let cached = std::fs::read_to_string(&saved).ok().filter(|t| valid(t));
+            match (cached, live) {
+                (Some(t), _) => t,
+                (None, Err(e)) => return Err(e),
+                (None, Ok(_)) => {
+                    return Err(Error::Invalid(format!(
+                        "El índice {name} llegó dañado (sha1 distinto)."
+                    )));
+                }
+            }
+        }
+    };
+    Ok(Some((base.to_string(), parse_index(&text))))
+}
+
+fn to_wanted(dir: &Path, (base, entries): (String, Vec<(String, String)>)) -> Result<Vec<Wanted>> {
+    entries
+        .into_iter()
+        .map(|(name, sha)| {
+            Ok(Wanted {
+                path: join_under(dir, &name)?,
+                url: format!("{base}{sha}"),
+                sha1: sha,
+            })
+        })
+        .collect()
+}
+
+async fn fetch_all(
+    http: &reqwest::Client,
+    cache: &mut HashCache,
+    wanted: Vec<Wanted>,
+    stage: &'static str,
+    on: &OnProgress,
+) -> Result<()> {
+    let todo: Vec<Wanted> = wanted
+        .into_iter()
+        .filter(|w| cache.sha1_of(&w.path).as_deref() != Some(w.sha1.as_str()))
+        .collect();
+    let total = todo.len();
+    if total == 0 {
+        return Ok(());
+    }
+    on(Progress {
+        stage,
+        done: 0,
+        total,
+    });
+    let done = Arc::new(Mutex::new(0usize));
+    let sem = Arc::new(tokio::sync::Semaphore::new(PARALLEL));
+    let mut set = tokio::task::JoinSet::new();
+    for w in todo {
+        let (http, sem, done, on) = (http.clone(), sem.clone(), done.clone(), on.clone());
+        set.spawn(async move {
+            let _permit = sem.acquire_owned().await.expect("semaphore open");
+            let r = fetch_one(&http, &w).await;
+            let n = {
+                let mut d = done.lock().expect("not poisoned");
+                *d += 1;
+                *d
+            };
+            on(Progress {
+                stage,
+                done: n,
+                total,
+            });
+            r
+        });
+    }
+    let mut first_err = None;
+    while let Some(r) = set.join_next().await {
+        match r {
+            Ok(Ok((path, sha1, Some(st)))) => cache.record_stamped(&path, &sha1, st),
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => first_err = first_err.or(Some(e)),
+            Err(e) => {
+                first_err =
+                    first_err.or(Some(Error::Invalid(format!("Descarga interrumpida: {e}"))))
+            }
+        }
+    }
+    if let Some(e) = first_err {
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Downloads, verifies and writes one file; returns the path, SHA-1 and the file's stamp taken
+/// right after our own write, so the cache never pairs our checksum with someone else's file.
+async fn fetch_one(
+    http: &reqwest::Client,
+    w: &Wanted,
+) -> Result<(PathBuf, String, Option<(u64, u128)>)> {
+    let bytes = get_bytes(http, &w.url).await?;
+    if sha1_bytes(&bytes) != w.sha1 {
+        return Err(Error::Invalid(format!(
+            "{} llegó dañado (sha1 distinto).",
+            file_label(&w.path)
+        )));
+    }
+    let st = write_atomic_stamped(&w.path, &bytes)?;
+    Ok((w.path.clone(), w.sha1.clone(), st))
+}
+
+fn file_label(p: &Path) -> String {
+    p.file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default()
+}
+
+async fn get_bytes(http: &reqwest::Client, url: &str) -> Result<Vec<u8>> {
+    Ok(http
+        .get(url)
+        .send()
+        .await?
+        .error_for_status()?
+        .bytes()
+        .await?
+        .to_vec())
+}
+
+async fn get_text(http: &reqwest::Client, url: &str) -> Result<String> {
+    Ok(http
+        .get(url)
+        .send()
+        .await?
+        .error_for_status()?
+        .text()
+        .await?)
+}
+
+pub fn sha256_hex(b: &[u8]) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(b)
+        .iter()
+        .map(|x| format!("{x:02x}"))
+        .collect()
+}
+
+fn sha1_bytes(b: &[u8]) -> String {
+    sha1_smol::Sha1::from(b).digest().to_string()
+}
+
+/// Writes through a uniquely named temp file and a rename, so a reader never sees half a file
+/// and two writers never share a temp file.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    write_atomic_stamped(path, bytes).map(|_| ())
+}
+
+/// `write_atomic` that also returns the stamp of OUR file, read from the temp file before the
+/// rename (a rename keeps length and modification time), so it can never be another writer's.
+fn write_atomic_stamped(path: &Path, bytes: &[u8]) -> Result<Option<(u64, u128)>> {
+    let dir = path
+        .parent()
+        .ok_or_else(|| Error::Invalid("Ruta sin carpeta.".into()))?;
+    std::fs::create_dir_all(dir)?;
+    let tmp = dir.join(format!(
+        ".{}.{}.snl-part",
+        file_label(path),
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::write(&tmp, bytes)?;
+    let st = stamp(&tmp);
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    Ok(st)
+}
+
+/// Extracts `bytes` (a zip) into a staging folder next to `dest`, lets `check` validate it, and
+/// only then moves it to `dest`. An interrupted install leaves no half-filled `dest`. When
+/// `dest` already exists it is kept only if it passes `check` too; an incomplete one (left by
+/// an interrupted install, ours or the official launcher's) is replaced.
+fn install_archive(bytes: &[u8], dest: &Path, check: impl Fn(&Path) -> Result<()>) -> Result<()> {
+    let parent = dest
+        .parent()
+        .ok_or_else(|| Error::Invalid("Ruta sin carpeta.".into()))?;
+    std::fs::create_dir_all(parent)?;
+    let label = file_label(dest);
+    let staged = parent.join(format!(
+        ".{label}.{}.snl-staging",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let result = extract_zip(bytes, &staged)
+        .and_then(|()| check(&staged))
+        .and_then(|()| {
+            if dest.exists() {
+                if check(dest).is_ok() {
+                    // Someone else (another launch, the official launcher) finished first.
+                    std::fs::remove_dir_all(&staged)?;
+                    return Ok(());
+                }
+                let old = parent.join(format!(
+                    ".{label}.{}.snl-old",
+                    uuid::Uuid::new_v4().simple()
+                ));
+                std::fs::rename(dest, &old)?;
+                std::fs::rename(&staged, dest)?;
+                let _ = std::fs::remove_dir_all(&old);
+                Ok(())
+            } else {
+                std::fs::rename(&staged, dest).map_err(Error::from)
+            }
+        });
+    if staged.exists() {
+        let _ = std::fs::remove_dir_all(&staged);
+    }
+    result
+}
+
+fn extract_zip(bytes: &[u8], dest: &Path) -> Result<()> {
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes))?;
+    std::fs::create_dir_all(dest)?;
+    for i in 0..zip.len() {
+        let mut entry = zip.by_index(i)?;
+        let Some(rel) = entry.enclosed_name() else {
+            continue;
+        };
+        let out = dest.join(rel);
+        if entry.is_dir() {
+            std::fs::create_dir_all(&out)?;
+            continue;
+        }
+        if let Some(parent) = out.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut f = std::fs::File::create(&out)?;
+        std::io::copy(&mut entry, &mut f)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn ui_marker_detects_missing_files() {
+        let d = tempfile::tempdir().unwrap();
+        let ui = d.path().join("ui");
+        let bytes = zip_with(&[("index.html", b"<html>"), ("static/app.js", b"js")]);
+        let listing = zip_listing(&bytes).unwrap();
+        assert_eq!(listing.len(), 2);
+        install_archive(&bytes, &ui, |_| Ok(())).unwrap();
+        let marker: String = listing
+            .iter()
+            .map(|(n, sha)| format!("{sha} {n}\n"))
+            .collect();
+        std::fs::write(ui.join(UI_MARKER), marker).unwrap();
+        assert!(ui_marked_complete(&ui));
+        std::fs::write(ui.join("static").join("app.js"), b"JS").unwrap(); // same size, other bytes
+        assert!(!ui_marked_complete(&ui));
+        std::fs::remove_file(ui.join("static").join("app.js")).unwrap();
+        assert!(!ui_marked_complete(&ui));
+    }
+
+    #[test]
+    fn sha256_matches_a_known_value() {
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn index_parsing_skips_bad_lines() {
+        let text = "assets/a.png 0123456789012345678901234567890123456789 10 1\n\
+                    bad-line\n\
+                    b.ttf abc 1 1\n\
+                    c.ttf zz23456789012345678901234567890123456789 1 1\n";
+        assert_eq!(
+            parse_index(text),
+            vec![(
+                "assets/a.png".to_string(),
+                "0123456789012345678901234567890123456789".to_string()
+            )]
+        );
+    }
+
+    #[test]
+    fn index_entries_cannot_leave_their_folder() {
+        let d = tempfile::tempdir().unwrap();
+        let sha = "0123456789012345678901234567890123456789".to_string();
+        assert!(
+            to_wanted(
+                d.path(),
+                ("https://x/".into(), vec![("ok/a.png".into(), sha.clone())])
+            )
+            .is_ok()
+        );
+        for bad in ["../x", r"C:\Windows\x", "/etc/x", "a:b"] {
+            assert!(
+                to_wanted(
+                    d.path(),
+                    ("https://x/".into(), vec![(bad.into(), sha.clone())])
+                )
+                .is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn jre_only_from_known_https_hosts() {
+        assert!(jre_host_ok("https://cdn.azul.com/zulu/bin/zulu17.zip"));
+        assert!(jre_host_ok("https://jre-cache.lunarclientprod.com/a.zip"));
+        assert!(!jre_host_ok("http://cdn.azul.com/zulu/bin/zulu17.zip"));
+        assert!(!jre_host_ok("https://cdn.azul.com.evil.example/zulu.zip"));
+        assert!(!jre_host_ok("https://evil.example/cdn.azul.com/zulu.zip"));
+    }
+
+    #[test]
+    fn hash_cache_rehashes_only_after_a_change() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("x.bin");
+        std::fs::write(&f, b"hello").unwrap();
+        let mut c = HashCache::default();
+        let first = c.sha1_of(&f).unwrap();
+        assert_eq!(first, "aaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d");
+        assert_eq!(c.sha1_of(&f).unwrap(), first);
+        std::fs::write(&f, b"hello world").unwrap();
+        assert_eq!(
+            c.sha1_of(&f).unwrap(),
+            "2aae6c35c94fcfb415dbe95f408b9ce91ee846ed"
+        );
+        assert!(c.sha1_of(&d.path().join("missing")).is_none());
+
+        let saved = d.path().join("cache.json");
+        c.save(&saved).unwrap();
+        assert_eq!(
+            HashCache::load(&saved).sha1_of(&f).unwrap(),
+            "2aae6c35c94fcfb415dbe95f408b9ce91ee846ed"
+        );
+    }
+
+    #[test]
+    fn write_atomic_leaves_no_part_file() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("sub").join("a.jar");
+        write_atomic(&p, b"data").unwrap();
+        write_atomic(&p, b"data2").unwrap();
+        assert_eq!(std::fs::read(&p).unwrap(), b"data2");
+        assert_eq!(std::fs::read_dir(p.parent().unwrap()).unwrap().count(), 1);
+    }
+
+    fn zip_with(files: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut z = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        for (name, data) in files {
+            z.start_file(*name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            z.write_all(data).unwrap();
+        }
+        z.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn archive_lands_only_when_complete_and_valid() {
+        let d = tempfile::tempdir().unwrap();
+        let dest = d.path().join("ui").join("abc");
+        let bytes = zip_with(&[("index.html", b"<html>"), ("static/app.js", b"js")]);
+
+        let rejected = install_archive(&bytes, &dest, |_| Err(Error::Invalid("no".into())));
+        assert!(rejected.is_err());
+        assert!(!dest.exists());
+        assert_eq!(
+            std::fs::read_dir(d.path().join("ui")).unwrap().count(),
+            0,
+            "staging cleaned up"
+        );
+
+        install_archive(&bytes, &dest, |s| {
+            assert!(s.join("index.html").is_file());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            std::fs::read(dest.join("static").join("app.js")).unwrap(),
+            b"js"
+        );
+        assert_eq!(std::fs::read_dir(d.path().join("ui")).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn incomplete_destination_is_replaced_and_complete_one_kept() {
+        let d = tempfile::tempdir().unwrap();
+        let dest = d.path().join("ui").join("abc");
+        let check = |p: &Path| {
+            if p.join("index.html").is_file() {
+                Ok(())
+            } else {
+                Err(Error::Invalid("incompleta".into()))
+            }
+        };
+        std::fs::create_dir_all(dest.join("static")).unwrap(); // interrupted install: no index.html
+        install_archive(&zip_with(&[("index.html", b"new")]), &dest, check).unwrap();
+        assert_eq!(std::fs::read(dest.join("index.html")).unwrap(), b"new");
+
+        install_archive(&zip_with(&[("index.html", b"newer")]), &dest, check).unwrap();
+        assert_eq!(
+            std::fs::read(dest.join("index.html")).unwrap(),
+            b"new",
+            "complete one is kept"
+        );
+        assert_eq!(
+            std::fs::read_dir(d.path().join("ui")).unwrap().count(),
+            1,
+            "no leftovers"
+        );
+    }
+
+    #[test]
+    fn record_updates_the_cache_after_a_download() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("a.bin");
+        std::fs::write(&f, b"old").unwrap();
+        let mut c = HashCache::default();
+        c.sha1_of(&f).unwrap();
+        write_atomic(&f, b"new").unwrap();
+        c.record(&f, "manual-entry");
+        assert_eq!(c.sha1_of(&f).unwrap(), "manual-entry");
+    }
+}

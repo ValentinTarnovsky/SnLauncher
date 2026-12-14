@@ -1,0 +1,435 @@
+//! One launch, start to finish: version data, checks, account, isolation, command, process.
+//!
+//! Accounts: SnLauncher never writes Lunar's `accounts.json`. An instance that uses Lunar's
+//! active account talks to the official launcher (when open) to refresh it; refreshing the
+//! account that is already active changes nothing else. An isolated instance that starts with
+//! another account gets a dead IPC port, so the official launcher can never make that account
+//! active behind the user's back; if its token expired, the user refreshes it once in Lunar.
+
+use crate::download::{self, OnProgress};
+use crate::error::{Error, Result};
+use crate::isolation;
+use crate::launch::{self, FabricInputs, Inputs};
+use crate::lock::{FileLock, lock_path};
+use crate::lunar::accounts::{self, Accounts};
+use crate::lunar::api;
+use crate::lunar::install::{self, LunarInstall};
+use crate::lunar::versions::{self, Loader};
+use crate::natives;
+use crate::procs;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+/// Shared state for launches.
+pub struct Ctx {
+    pub install: LunarInstall,
+    /// `%APPDATA%\SnLauncher`.
+    pub app_dir: PathBuf,
+    pub http: reqwest::Client,
+}
+
+impl Ctx {
+    pub fn new(install: LunarInstall, app_dir: PathBuf) -> Result<Self> {
+        let http = reqwest::Client::builder()
+            .user_agent(concat!("SnLauncher/", env!("CARGO_PKG_VERSION")))
+            .connect_timeout(Duration::from_secs(15))
+            .read_timeout(Duration::from_secs(60))
+            .build()?;
+        Ok(Self {
+            install,
+            app_dir,
+            http,
+        })
+    }
+
+    /// `instances/<id>`; the id must be a plain folder name (see `paths::valid_id`).
+    pub fn instance_dir(&self, instance_id: &str) -> Result<PathBuf> {
+        Ok(self
+            .app_dir
+            .join("instances")
+            .join(crate::paths::check_id(instance_id)?))
+    }
+}
+
+pub struct Request<'a> {
+    pub instance_id: &'a str,
+    pub version: &'a str,
+    pub ram_mb: u32,
+    /// `true`: own data dir under the instance folder. `false`: Lunar's own folders.
+    pub isolated: bool,
+    /// Minecraft name to start with. Only isolated instances can pick one: in Lunar's own
+    /// folders the game always uses Lunar's active account.
+    pub account: Option<&'a str>,
+    pub width: u32,
+    pub height: u32,
+    /// Download progress, for the UI (stage label and counts).
+    pub on_progress: OnProgress,
+}
+
+#[derive(Debug, Clone)]
+pub struct Started {
+    pub pid: u32,
+    pub created: u64,
+    /// Command line with the token hidden.
+    pub command: String,
+    pub stdout_log: PathBuf,
+    /// Account the game starts with (the active one of the accounts file it reads).
+    pub account: String,
+}
+
+/// One preparation at a time inside this process; files shared with other processes are
+/// guarded by the per-build and per-natives file locks.
+static PREPARE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Holds an instance until dropped: a lock file shared by every SnLauncher process (app, CLI,
+/// dev tools), kept outside the instance folder so removing the folder never fights it.
+pub struct Claim {
+    _lock: FileLock,
+}
+
+impl Claim {
+    pub fn take(app_dir: &Path, id: &str, inst_dir: Option<&Path>) -> Result<Self> {
+        let lock = FileLock::try_acquire(&lock_path(app_dir, &format!("instance-{id}")))
+            .ok_or_else(|| {
+                Error::Invalid(format!("La instancia {id} ya se está abriendo o cerrando."))
+            })?;
+        match procs::scan_instance(id) {
+            procs::Scan::Found(pid, _) => {
+                return Err(Error::Invalid(format!(
+                    "La instancia {id} ya está abierta (proceso {pid})."
+                )));
+            }
+            procs::Scan::NotFound => {}
+            procs::Scan::Unsure => {
+                // Some Java process could not be read: fall back to the PID record.
+                if let Some(inst_dir) = inst_dir
+                    && recorded_alive(inst_dir)
+                {
+                    return Err(Error::Invalid(format!(
+                        "No puedo confirmar si la instancia {id} sigue abierta (un Java no se deja leer). Cerrala y volvé a intentar."
+                    )));
+                }
+            }
+        }
+        Ok(Self { _lock: lock })
+    }
+}
+
+const RUNNING_FILE: &str = "running.json";
+
+/// `true` unless the recorded client (PID + creation time) is certainly gone.
+fn recorded_alive(inst_dir: &Path) -> bool {
+    let text = match std::fs::read_to_string(inst_dir.join(RUNNING_FILE)) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
+        Err(_) => return true,
+    };
+    let parsed = serde_json::from_str::<serde_json::Value>(&text)
+        .ok()
+        .and_then(|v| {
+            Some((
+                u32::try_from(v.get("pid")?.as_u64()?).ok()?,
+                v.get("created")?.as_u64()?,
+            ))
+        });
+    match parsed {
+        Some((pid, created)) => procs::state(pid, created) != procs::State::Gone,
+        None => true,
+    }
+}
+
+/// The client this instance has open, found by its command-line marker.
+pub fn running_client(id: &str) -> Option<(u32, u64)> {
+    procs::find_instance(id)
+}
+
+/// Deletes an isolated instance's folder, refusing while a client of it is open or starting.
+pub fn remove_instance(ctx: &Ctx, id: &str) -> Result<()> {
+    let dir = ctx.instance_dir(id)?;
+    let _claim = Claim::take(&ctx.app_dir, id, Some(&dir))?;
+    isolation::remove(&dir)
+}
+
+pub async fn launch(ctx: &Ctx, req: &Request<'_>) -> Result<Started> {
+    let li = &ctx.install;
+    let instance_id = req.instance_id;
+    let loader =
+        versions::loader(req.version).ok_or_else(|| Error::UnknownVersion(req.version.into()))?;
+    if req.account.is_some() && !req.isolated {
+        return Err(Error::Invalid(
+            "Para elegir una cuenta la instancia tiene que tener carpeta propia; en las carpetas de Lunar el juego usa la cuenta activa de Lunar.".into(),
+        ));
+    }
+    let inst_dir = ctx.instance_dir(instance_id)?;
+    let _claim = Claim::take(&ctx.app_dir, instance_id, Some(&inst_dir))?;
+
+    let account_id = match req.account {
+        Some(name) => {
+            let lunar_accounts =
+                Accounts::read(&li.accounts_path()).map_err(|_| Error::NoAccount)?;
+            Some(
+                lunar_accounts
+                    .id_by_name(name)
+                    .ok_or_else(|| Error::Invalid(format!("Lunar no tiene la cuenta {name}.")))?,
+            )
+        }
+        None => None,
+    };
+
+    let cache_dir = ctx.app_dir.join("cache");
+    let major = versions::profile_major(req.version);
+    let installation_id = li.installation_id();
+
+    let (meta, natives_dir, data_dir, build_dir, fabric_loader, asset_index) = {
+        let _lock = PREPARE.lock().await;
+        let fetched = api::fetch(
+            &ctx.http,
+            req.version,
+            loader.module(),
+            &installation_id,
+            &cache_dir,
+        )
+        .await?;
+        let build_dir = download::ensure_version(
+            &ctx.http,
+            li,
+            &fetched.meta,
+            &fetched.raw,
+            &ctx.app_dir,
+            &req.on_progress,
+        )
+        .await?;
+        let missing = li.missing_files(&fetched.meta, &build_dir);
+        if !missing.is_empty() {
+            return Err(Error::MissingFiles {
+                version: req.version.into(),
+                missing: missing.join(", "),
+            });
+        }
+        let natives_dir = natives::ensure(&fetched.meta, &build_dir, &ctx.app_dir.join("natives"))?;
+        let fabric_loader = match loader {
+            Loader::Fabric => Some(fabric_loader(ctx, &fetched.meta, req.version, &major).await?),
+            Loader::OptiFine => None,
+        };
+        let asset_index = li.asset_index(req.version)?;
+        // Only now, with every file, the loader and the assets in place, does this answer
+        // become the offline fallback.
+        fetched.remember(req.version, &cache_dir)?;
+        let data_dir = if req.isolated {
+            let data = inst_dir.join("data");
+            isolation::prepare(&li.root, &data, &major, account_id.as_deref())?;
+            data
+        } else {
+            li.root.clone()
+        };
+        (
+            fetched.meta,
+            natives_dir,
+            data_dir,
+            build_dir,
+            fabric_loader,
+            asset_index,
+        )
+    };
+
+    // The game logs in with the active account of the file in ITS data dir, so the session and
+    // the expiry check come from that file, read now (after the wait above), not earlier.
+    let game_accounts =
+        Accounts::read(&data_dir.join("settings").join("game").join("accounts.json"))
+            .map_err(|_| Error::NoAccount)?;
+    let session = game_accounts.session(None).ok_or(Error::NoAccount)?;
+    if let Some(id) = account_id.as_deref()
+        && session.local_id != id
+    {
+        return Err(Error::Invalid(format!(
+            "No pude dejar elegida la cuenta {} para esta instancia.",
+            req.account.unwrap_or(id)
+        )));
+    }
+
+    // Is this Lunar's active account? Then the official launcher may refresh it (harmless).
+    // Otherwise keep the official launcher out with a dead IPC port.
+    let lunar_active = Accounts::read(&li.accounts_path())
+        .ok()
+        .and_then(|a| a.active_id().map(str::to_string));
+    let uses_lunar_active = lunar_active.as_deref() == Some(session.local_id.as_str());
+    let expiring = accounts::is_expired(&session.expires_at, &accounts::iso_in(120));
+    let ipc_port = if uses_lunar_active {
+        if expiring && !install::official_launcher_open() {
+            return Err(Error::SessionExpired(session.name.clone()));
+        }
+        None
+    } else {
+        if expiring {
+            return Err(Error::Invalid(format!(
+                "La sesión de {} venció. Abrí Lunar Client, elegí esa cuenta una vez para renovarla y volvé a abrir la instancia.",
+                session.name
+            )));
+        }
+        Some(dead_port()?)
+    };
+
+    // Logs: isolated instances in their profile, the others in the instance folder, so two
+    // clients never write the same latest.log.
+    let logs_dir = if req.isolated {
+        data_dir.join("profiles").join(&major).join("logs")
+    } else {
+        inst_dir.join("logs").join("game")
+    };
+    std::fs::create_dir_all(&logs_dir)?;
+    let log_config = inst_dir.join("log4j2.xml");
+    std::fs::write(&log_config, launch::log4j_config(&logs_dir))?;
+
+    let mods_dir = if req.isolated {
+        inst_dir.join("mods")
+    } else {
+        li.profile_dir(&major).join("mods")
+    };
+    if fabric_loader.is_some() {
+        std::fs::create_dir_all(&mods_dir)?;
+    }
+
+    let java = li.java(&meta)?;
+    let ui_dir = li.ui_dir(&meta)?;
+    let game_dir = minecraft_dir();
+    let plan = launch::build(&Inputs {
+        java: &java,
+        meta: &meta,
+        version: req.version,
+        instance_id,
+        ram_mb: req.ram_mb,
+        session: &session,
+        installation_id: &installation_id,
+        data_dir: &data_dir,
+        game_dir: &game_dir,
+        multiver: &li.multiver(),
+        classpath_dir: &build_dir,
+        natives_dir: &natives_dir,
+        ui_dir: &ui_dir,
+        assets_dir: &li.assets_dir(),
+        textures_dir: &li.textures_dir(),
+        asset_index: &asset_index,
+        fabric: fabric_loader.as_deref().map(|v| FabricInputs {
+            loader_version: v,
+            mods_dir: &mods_dir,
+        }),
+        log_config: &log_config,
+        ichor_log: &logs_dir.join("ichor-boot.log"),
+        width: req.width,
+        height: req.height,
+        ipc_port,
+    });
+
+    let stdout_log = inst_dir.join("logs").join("stdout.log");
+    let mut child = launch::spawn(&plan, &stdout_log)?;
+    let pid = child.id();
+    let Some(created) = (0..20).find_map(|_| {
+        procs::query(pid).map(|p| p.created).or_else(|| {
+            std::thread::sleep(Duration::from_millis(50));
+            None
+        })
+    }) else {
+        // Could not identify it: never leave it running untracked.
+        if matches!(child.try_wait(), Ok(None)) {
+            let _ = child.kill();
+        }
+        return Err(Error::Invalid(format!(
+            "El juego se cerró apenas arrancó. Mirá el log: {}",
+            stdout_log.display()
+        )));
+    };
+    // Backup record for when the process list cannot be read (see `Claim::take`).
+    let record = serde_json::json!({ "pid": pid, "created": created }).to_string();
+    if let Err(e) = download::write_atomic(&inst_dir.join(RUNNING_FILE), record.as_bytes()) {
+        let _ = child.kill();
+        return Err(e);
+    }
+    Ok(Started {
+        pid,
+        created,
+        command: plan.display(&session.access_token),
+        stdout_log,
+        account: session.name,
+    })
+}
+
+/// A local TCP port nobody listens on: bound, read, released.
+fn dead_port() -> Result<u16> {
+    let l = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+    Ok(l.local_addr()?.port())
+}
+
+/// Fabric Loader for a version: from a base modpack Lunar already keeps in the profile, else from
+/// the API's base modpack, downloaded and checked against its SHA-256.
+async fn fabric_loader(
+    ctx: &Ctx,
+    meta: &api::LaunchMeta,
+    version: &str,
+    major: &str,
+) -> Result<String> {
+    if let Ok(v) = ctx.install.fabric_loader_version(version, major) {
+        return Ok(v);
+    }
+    let missing = || Error::MissingFiles {
+        version: version.into(),
+        missing: "modpack base de Fabric".into(),
+    };
+    let pack = meta.base_modpack.as_ref().ok_or_else(missing)?;
+    let (Some(url), Some(hash)) = (pack.mrpack_url.as_deref(), pack.hash.as_deref()) else {
+        return Err(missing());
+    };
+    let hash = crate::paths::check_hex(hash)?.to_lowercase();
+    let file = ctx
+        .app_dir
+        .join("cache")
+        .join(format!("modpack-{}.mrpack", &hash[..16.min(hash.len())]));
+    let cached_ok = std::fs::read(&file)
+        .ok()
+        .is_some_and(|b| download::sha256_hex(&b) == hash);
+    if !cached_ok {
+        let bytes = ctx
+            .http
+            .get(url)
+            .send()
+            .await?
+            .error_for_status()?
+            .bytes()
+            .await?;
+        if download::sha256_hex(&bytes) != hash {
+            return Err(Error::Invalid(
+                "El modpack base llegó dañado (sha256 distinto).".into(),
+            ));
+        }
+        download::write_atomic(&file, &bytes)?;
+    }
+    install::loader_from_mrpack(&file, version)?.ok_or_else(missing)
+}
+
+/// `%APPDATA%\.minecraft`, the game dir the official launcher uses too.
+pub fn minecraft_dir() -> PathBuf {
+    std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_default()
+        .join(".minecraft")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_claimed_instance_cannot_be_claimed_twice() {
+        let d = tempfile::tempdir().unwrap();
+        let c = Claim::take(d.path(), "dup-test", None).unwrap();
+        assert!(Claim::take(d.path(), "dup-test", None).is_err());
+        drop(c);
+        assert!(Claim::take(d.path(), "dup-test", None).is_ok());
+    }
+
+    #[test]
+    fn dead_port_has_no_listener() {
+        let port = dead_port().unwrap();
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        assert!(std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_err());
+    }
+}
