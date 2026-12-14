@@ -1,5 +1,6 @@
 //! SnLauncher core: launches Lunar Client's Minecraft without the official launcher.
 
+mod cli_install;
 mod commands;
 mod ctl;
 pub mod download;
@@ -22,6 +23,12 @@ pub fn run() {
     use tauri::Manager;
     let app_dir = snl_protocol::app_data_dir()
         .unwrap_or_else(|| std::path::PathBuf::from(snl_protocol::APP_DIR_NAME));
+    // Installed or portable builds ship snl.exe next to the app: put it on the PATH. Never
+    // from a development build, which must not touch the user's PATH.
+    if !cfg!(debug_assertions) {
+        let dir = app_dir.clone();
+        std::thread::spawn(move || cli_install::ensure(&dir));
+    }
     let service = std::sync::Arc::new(service::Service::new(app_dir));
     let ctl_service = service.clone();
     let runtime_file = std::sync::Arc::new(std::sync::Mutex::new(None::<std::path::PathBuf>));

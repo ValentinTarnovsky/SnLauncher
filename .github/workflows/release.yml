@@ -1,0 +1,146 @@
+name: Release
+
+# Builds the Windows installer and the portable zip for a pushed tag and attaches them, each
+# with a .sha256 sidecar, to a DRAFT release. The release is published only after the
+# verify job finds exactly the expected assets; on any failure it stays a draft. Fix the cause
+# and re-run with workflow_dispatch on the same tag, never with a new tag.
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing tag to build and attach artifacts to (e.g. v0.1.0)'
+        required: true
+
+permissions:
+  contents: write
+
+env:
+  TAG: ${{ github.event.inputs.tag || github.ref_name }}
+
+jobs:
+  build:
+    name: Windows build
+    # Pinned like CI: a newer image is a deliberate bump, not a silent one.
+    runs-on: windows-2022
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ env.TAG }}
+
+      - name: Setup Node
+        uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: .
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Check the tag matches the version
+        shell: bash
+        run: |
+          version=$(node -p "require('./package.json').version")
+          conf=$(node -p "require('./src-tauri/tauri.conf.json').version")
+          [ "$TAG" = "v$version" ] && [ "$conf" = "$version" ] || { echo "Tag $TAG, package.json $version, tauri.conf.json $conf"; exit 1; }
+
+      - name: Tests
+        run: |
+          npm run typecheck
+          npm test
+          cargo test --workspace
+
+      # snl.exe ships next to the app as a Tauri sidecar (tauri.release.conf.json); the app
+      # copies it to %APPDATA%\SnLauncher\bin and puts that folder on the user PATH.
+      - name: Build snl
+        shell: bash
+        run: |
+          cargo build --release -p snl
+          mkdir -p src-tauri/binaries
+          cp target/release/snl.exe src-tauri/binaries/snl-x86_64-pc-windows-msvc.exe
+
+      - name: Build installer
+        run: npx tauri build --config src-tauri/tauri.release.conf.json
+
+      - name: Collect artifacts
+        shell: bash
+        run: |
+          version=$(node -p "require('./package.json').version")
+          mkdir -p out/portable
+          cp "target/release/bundle/nsis/SnLauncher_${version}_x64-setup.exe" out/
+          cp target/release/snlauncher.exe out/portable/SnLauncher.exe
+          cp target/release/snl.exe out/portable/snl.exe
+          cp LICENSE.md out/portable/
+          (cd out/portable && 7z a -tzip "../SnLauncher-${version}-portable.zip" . > /dev/null)
+          cd out
+          for f in *.exe *.zip; do
+            sha256sum "$f" | sed 's/ \*/  /' > "$f.sha256"
+            cat "$f.sha256"
+          done
+
+      - name: Attach artifacts to draft release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ env.TAG }}
+          name: SnLauncher ${{ env.TAG }}
+          draft: true
+          prerelease: ${{ contains(env.TAG, '-') }}
+          fail_on_unmatched_files: true
+          files: |
+            out/*.exe
+            out/*.zip
+            out/*.sha256
+
+  publish:
+    name: Verify and publish
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ env.TAG }}
+
+      - name: Verify release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(node -p "require('./package.json').version")
+          for attempt in 1 2 3; do
+            gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets > "$RUNNER_TEMP/assets.json" \
+              && node scripts/check-release-assets.mjs "$RUNNER_TEMP/assets.json" "$TAG" "$version" && exit 0
+            [ "$attempt" -lt 3 ] && sleep 15
+          done
+          exit 1
+
+      # Never an empty body: an empty one keeps the old body and a re-run would append twice.
+      - name: Compose release notes
+        run: |
+          if [ -f "docs/release-notes/$TAG.md" ]; then
+            cp "docs/release-notes/$TAG.md" "$RUNNER_TEMP/notes.md"
+          fi
+          if [ ! -s "$RUNNER_TEMP/notes.md" ]; then
+            printf '\n' > "$RUNNER_TEMP/notes.md"
+          fi
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ env.TAG }}
+          name: SnLauncher ${{ env.TAG }}
+          draft: false
+          prerelease: ${{ contains(env.TAG, '-') }}
+          body_path: ${{ runner.temp }}/notes.md
+          generate_release_notes: true
+          append_body: false
