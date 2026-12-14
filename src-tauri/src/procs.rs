@@ -123,27 +123,56 @@ pub fn is_same(pid: u32, created: u64) -> bool {
     query(pid).is_some_and(|p| p.created == created)
 }
 
+/// Result of looking for an instance's client among the running processes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scan {
+    Found(u32, u64),
+    /// Every Java process was readable and none carries the marker.
+    NotFound,
+    /// Some Java process could not be read (for example started as administrator): the client
+    /// may be among them.
+    Unsure,
+}
+
 /// The running client started for instance `id`: a process whose command line carries
-/// `-Dsnlauncher.instance=<id>`. This is the ground truth for "is this instance open", and it
-/// still works when SnLauncher was closed or crashed after starting the client.
-pub fn find_instance(id: &str) -> Option<(u32, u64)> {
+/// `-Dsnlauncher.instance=<id>`. This still works when SnLauncher was closed or crashed after
+/// starting the client.
+pub fn scan_instance(id: &str) -> Scan {
     use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
     let marker = format!("-D{}={id}", crate::launch::INSTANCE_PROPERTY);
     let Ok(mut sys) = System::new() else {
-        return None;
+        return Scan::Unsure;
     };
     sys.refresh_processes_specifics(
         ProcessesToUpdate::All,
         true,
         ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always),
     );
-    sys.processes().values().find_map(|p| {
-        if !p.cmd().iter().any(|a| a.to_str() == Some(marker.as_str())) {
-            return None;
+    let mut unsure = false;
+    for p in sys.processes().values() {
+        let name = p.name().to_string_lossy().to_lowercase();
+        let java = name == "javaw.exe" || name == "java.exe";
+        if p.cmd().is_empty() {
+            unsure |= java;
+            continue;
         }
-        let pid = p.pid().as_u32();
-        query(pid).map(|info| (pid, info.created))
-    })
+        if p.cmd().iter().any(|a| a.to_str() == Some(marker.as_str())) {
+            let pid = p.pid().as_u32();
+            if let Some(info) = query(pid) {
+                return Scan::Found(pid, info.created);
+            }
+            unsure = true;
+        }
+    }
+    if unsure { Scan::Unsure } else { Scan::NotFound }
+}
+
+/// `Some` when the instance's client is certainly running.
+pub fn find_instance(id: &str) -> Option<(u32, u64)> {
+    match scan_instance(id) {
+        Scan::Found(pid, created) => Some((pid, created)),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -168,6 +197,7 @@ mod tests {
         assert!(query(pid).is_none());
         drop(child);
         assert!(find_instance("no-such-instance-xyz").is_none());
+        assert_ne!(scan_instance("no-such-instance-xyz"), Scan::Found(0, 0));
         assert_ne!(state(pid, 1), State::Alive);
     }
 }

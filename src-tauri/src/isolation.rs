@@ -81,7 +81,8 @@ pub fn prepare(
         }
         std::fs::create_dir_all(ours.parent().expect("has parent"))?;
         crate::download::write_atomic(&ours, acc.to_json().as_bytes())?;
-    } else if account_id.is_some() {
+    } else {
+        // No accounts in Lunar: never start an isolated copy with credentials Lunar dropped.
         return Err(crate::error::Error::NoAccount);
     }
 

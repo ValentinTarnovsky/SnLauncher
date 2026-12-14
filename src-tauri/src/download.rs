@@ -236,20 +236,17 @@ pub async fn ensure_version(
         }
         let listing = zip_listing(&bytes)?;
         install_archive(&bytes, &ui_dir, |dir| {
-            if listing.iter().all(|(name, size)| {
-                join_under(dir, name)
-                    .ok()
-                    .and_then(|p| std::fs::metadata(p).ok())
-                    .is_some_and(|m| m.len() == *size)
-            }) {
+            if files_match(dir, &listing) {
                 Ok(())
             } else {
-                Err(Error::Invalid("La interfaz está incompleta.".into()))
+                Err(Error::Invalid(
+                    "La interfaz está incompleta o dañada.".into(),
+                ))
             }
         })?;
         let marker: String = listing
             .iter()
-            .map(|(n, sz)| format!("{sz} {n}\n"))
+            .map(|(n, sha)| format!("{sha} {n}\n"))
             .collect();
         write_atomic(&ui_dir.join(UI_MARKER), marker.as_bytes())?;
     }
@@ -259,22 +256,22 @@ pub async fn ensure_version(
         fetch_all(http, &mut cache, wanted, "Actualizando la interfaz", on).await?;
     }
 
-    // 4. Textures (cosmetics and the like).
-    if let Some(entries) = indexed(http, raw_meta, "textures", &cache_dir, "textures-index").await?
-    {
-        let wanted = to_wanted(&li.textures_dir(), entries)?;
-        // Cosmetic only: if they cannot be updated (offline, for example) the game starts with
-        // the textures already on disk.
-        if fetch_all(http, &mut cache, wanted, "Actualizando texturas", on)
-            .await
-            .is_err()
-        {
-            on(Progress {
-                stage: "Texturas sin actualizar (se usan las que ya hay)",
-                done: 0,
-                total: 0,
-            });
-        }
+    // 4. Textures (cosmetics and the like). Cosmetic only: if they cannot be updated (offline,
+    // index unavailable or damaged) the game starts with the textures already on disk.
+    let textures = match indexed(http, raw_meta, "textures", &cache_dir, "textures-index").await {
+        Ok(Some(entries)) => match to_wanted(&li.textures_dir(), entries) {
+            Ok(wanted) => fetch_all(http, &mut cache, wanted, "Actualizando texturas", on).await,
+            Err(e) => Err(e),
+        },
+        Ok(None) => Ok(()),
+        Err(e) => Err(e),
+    };
+    if textures.is_err() {
+        on(Progress {
+            stage: "Texturas sin actualizar (se usan las que ya hay)",
+            done: 0,
+            total: 0,
+        });
     }
 
     cache.save(&cache_file)?;
@@ -315,34 +312,48 @@ fn java_ok(javaw: &Path) -> Result<()> {
 
 const UI_MARKER: &str = ".snl-ui-complete";
 
-/// `true` when our marker is there and every file it lists has its recorded size.
+/// `true` when our marker is there and every file it lists has its recorded SHA-1.
 fn ui_marked_complete(dir: &Path) -> bool {
     let Ok(text) = std::fs::read_to_string(dir.join(UI_MARKER)) else {
         return false;
     };
-    !text.is_empty()
-        && text.lines().all(|l| match l.split_once(' ') {
-            Some((size, name)) => size.parse::<u64>().ok().is_some_and(|sz| {
-                join_under(dir, name)
-                    .ok()
-                    .and_then(|p| std::fs::metadata(p).ok())
-                    .is_some_and(|m| m.len() == sz)
-            }),
-            None => false,
+    let listing: Option<Vec<(String, String)>> = text
+        .lines()
+        .map(|l| {
+            l.split_once(' ')
+                .map(|(sha, n)| (n.to_string(), sha.to_string()))
         })
+        .collect();
+    listing.is_some_and(|l| !l.is_empty() && files_match(dir, &l))
 }
 
-/// Names and sizes of the files in a zip.
-fn zip_listing(bytes: &[u8]) -> Result<Vec<(String, u64)>> {
+/// Every `(name, sha1)` exists under `dir` with that SHA-1.
+fn files_match(dir: &Path, listing: &[(String, String)]) -> bool {
+    listing.iter().all(|(name, sha)| {
+        join_under(dir, name)
+            .ok()
+            .and_then(|p| sha1_file(&p).ok())
+            .is_some_and(|got| got == *sha)
+    })
+}
+
+/// Names and SHA-1s of the files in a zip.
+fn zip_listing(bytes: &[u8]) -> Result<Vec<(String, String)>> {
+    use std::io::Read;
     let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes))?;
     let mut out = Vec::new();
     for i in 0..zip.len() {
-        let e = zip.by_index(i)?;
-        if e.is_file()
-            && let Some(name) = e.enclosed_name()
-        {
-            out.push((name.to_string_lossy().replace('\\', "/"), e.size()));
+        let mut e = zip.by_index(i)?;
+        if !e.is_file() {
+            continue;
         }
+        let Some(name) = e.enclosed_name() else {
+            continue;
+        };
+        let name = name.to_string_lossy().replace('\\', "/");
+        let mut buf = Vec::new();
+        e.read_to_end(&mut buf)?;
+        out.push((name, sha1_bytes(&buf)));
     }
     Ok(out)
 }
@@ -518,8 +529,8 @@ async fn fetch_one(
             file_label(&w.path)
         )));
     }
-    write_atomic(&w.path, &bytes)?;
-    Ok((w.path.clone(), w.sha1.clone(), stamp(&w.path)))
+    let st = write_atomic_stamped(&w.path, &bytes)?;
+    Ok((w.path.clone(), w.sha1.clone(), st))
 }
 
 fn file_label(p: &Path) -> String {
@@ -564,6 +575,12 @@ fn sha1_bytes(b: &[u8]) -> String {
 /// Writes through a uniquely named temp file and a rename, so a reader never sees half a file
 /// and two writers never share a temp file.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    write_atomic_stamped(path, bytes).map(|_| ())
+}
+
+/// `write_atomic` that also returns the stamp of OUR file, read from the temp file before the
+/// rename (a rename keeps length and modification time), so it can never be another writer's.
+fn write_atomic_stamped(path: &Path, bytes: &[u8]) -> Result<Option<(u64, u128)>> {
     let dir = path
         .parent()
         .ok_or_else(|| Error::Invalid("Ruta sin carpeta.".into()))?;
@@ -574,11 +591,12 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
         uuid::Uuid::new_v4().simple()
     ));
     std::fs::write(&tmp, bytes)?;
+    let st = stamp(&tmp);
     if let Err(e) = std::fs::rename(&tmp, path) {
         let _ = std::fs::remove_file(&tmp);
         return Err(e.into());
     }
-    Ok(())
+    Ok(st)
 }
 
 /// Extracts `bytes` (a zip) into a staging folder next to `dest`, lets `check` validate it, and
@@ -659,10 +677,12 @@ mod tests {
         install_archive(&bytes, &ui, |_| Ok(())).unwrap();
         let marker: String = listing
             .iter()
-            .map(|(n, sz)| format!("{sz} {n}\n"))
+            .map(|(n, sha)| format!("{sha} {n}\n"))
             .collect();
         std::fs::write(ui.join(UI_MARKER), marker).unwrap();
         assert!(ui_marked_complete(&ui));
+        std::fs::write(ui.join("static").join("app.js"), b"JS").unwrap(); // same size, other bytes
+        assert!(!ui_marked_complete(&ui));
         std::fs::remove_file(ui.join("static").join("app.js")).unwrap();
         assert!(!ui_marked_complete(&ui));
     }

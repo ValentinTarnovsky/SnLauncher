@@ -127,10 +127,25 @@ impl Accounts {
         })
     }
 
-    /// Takes every account of `newer` whose token expires later than ours (or that we lack).
-    /// Used to refresh an isolated copy from Lunar's file without losing a token the copy
-    /// refreshed by itself.
+    /// Makes this copy follow Lunar's file: accounts Lunar no longer has are dropped (signed
+    /// out there means signed out here), and for the rest the token that expires later wins,
+    /// so a token the copy refreshed by itself is kept.
     pub fn merge_fresher(&mut self, newer: &Accounts) {
+        let keep: Vec<String> = newer.entries().map(|(id, _)| id.clone()).collect();
+        if let Some(ours) = self.doc["accounts"].as_object_mut() {
+            ours.retain(|id, _| keep.contains(id));
+        }
+        if self
+            .active_id()
+            .is_some_and(|a| !keep.iter().any(|k| k == a))
+        {
+            match newer.active_id() {
+                Some(a) => self.set_active(a),
+                None => {
+                    self.doc["activeAccountLocalId"] = Value::Null;
+                }
+            }
+        }
         let ours = self.doc["accounts"]
             .as_object_mut()
             .expect("checked in parse");
@@ -262,6 +277,12 @@ mod tests {
             copy.session(Some("aaaa1111")).unwrap().access_token,
             "tok-a"
         );
+
+        // Lunar signed Alpha out: the copy drops it and falls back to Lunar's active account.
+        let only_beta = r#"{"activeAccountLocalId":"bbbb2222","accounts":{"bbbb2222":{"accessToken":"tok-b3","accessTokenExpiresAt":"2032-01-01T10:00:00.000Z","minecraftProfile":{"id":"uuid-b","name":"Beta"}}}}"#;
+        copy.merge_fresher(&Accounts::parse(only_beta).unwrap());
+        assert!(copy.session(Some("aaaa1111")).is_none());
+        assert_eq!(copy.active_id(), Some("bbbb2222"));
     }
 
     #[test]

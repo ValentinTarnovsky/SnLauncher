@@ -88,17 +88,53 @@ pub struct Claim {
 }
 
 impl Claim {
-    pub fn take(app_dir: &Path, id: &str) -> Result<Self> {
+    pub fn take(app_dir: &Path, id: &str, inst_dir: Option<&Path>) -> Result<Self> {
         let lock = FileLock::try_acquire(&lock_path(app_dir, &format!("instance-{id}")))
             .ok_or_else(|| {
                 Error::Invalid(format!("La instancia {id} ya se está abriendo o cerrando."))
             })?;
-        if let Some((pid, _)) = procs::find_instance(id) {
-            return Err(Error::Invalid(format!(
-                "La instancia {id} ya está abierta (proceso {pid})."
-            )));
+        match procs::scan_instance(id) {
+            procs::Scan::Found(pid, _) => {
+                return Err(Error::Invalid(format!(
+                    "La instancia {id} ya está abierta (proceso {pid})."
+                )));
+            }
+            procs::Scan::NotFound => {}
+            procs::Scan::Unsure => {
+                // Some Java process could not be read: fall back to the PID record.
+                if let Some(inst_dir) = inst_dir
+                    && recorded_alive(inst_dir)
+                {
+                    return Err(Error::Invalid(format!(
+                        "No puedo confirmar si la instancia {id} sigue abierta (un Java no se deja leer). Cerrala y volvé a intentar."
+                    )));
+                }
+            }
         }
         Ok(Self { _lock: lock })
+    }
+}
+
+const RUNNING_FILE: &str = "running.json";
+
+/// `true` unless the recorded client (PID + creation time) is certainly gone.
+fn recorded_alive(inst_dir: &Path) -> bool {
+    let text = match std::fs::read_to_string(inst_dir.join(RUNNING_FILE)) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
+        Err(_) => return true,
+    };
+    let parsed = serde_json::from_str::<serde_json::Value>(&text)
+        .ok()
+        .and_then(|v| {
+            Some((
+                u32::try_from(v.get("pid")?.as_u64()?).ok()?,
+                v.get("created")?.as_u64()?,
+            ))
+        });
+    match parsed {
+        Some((pid, created)) => procs::state(pid, created) != procs::State::Gone,
+        None => true,
     }
 }
 
@@ -110,7 +146,7 @@ pub fn running_client(id: &str) -> Option<(u32, u64)> {
 /// Deletes an isolated instance's folder, refusing while a client of it is open or starting.
 pub fn remove_instance(ctx: &Ctx, id: &str) -> Result<()> {
     let dir = ctx.instance_dir(id)?;
-    let _claim = Claim::take(&ctx.app_dir, id)?;
+    let _claim = Claim::take(&ctx.app_dir, id, Some(&dir))?;
     isolation::remove(&dir)
 }
 
@@ -125,7 +161,7 @@ pub async fn launch(ctx: &Ctx, req: &Request<'_>) -> Result<Started> {
         ));
     }
     let inst_dir = ctx.instance_dir(instance_id)?;
-    let _claim = Claim::take(&ctx.app_dir, instance_id)?;
+    let _claim = Claim::take(&ctx.app_dir, instance_id, Some(&inst_dir))?;
 
     let account_id = match req.account {
         Some(name) => {
@@ -302,6 +338,12 @@ pub async fn launch(ctx: &Ctx, req: &Request<'_>) -> Result<Started> {
             stdout_log.display()
         )));
     };
+    // Backup record for when the process list cannot be read (see `Claim::take`).
+    let record = serde_json::json!({ "pid": pid, "created": created }).to_string();
+    if let Err(e) = download::write_atomic(&inst_dir.join(RUNNING_FILE), record.as_bytes()) {
+        let _ = child.kill();
+        return Err(e);
+    }
     Ok(Started {
         pid,
         created,
@@ -378,10 +420,10 @@ mod tests {
     #[test]
     fn a_claimed_instance_cannot_be_claimed_twice() {
         let d = tempfile::tempdir().unwrap();
-        let c = Claim::take(d.path(), "dup-test").unwrap();
-        assert!(Claim::take(d.path(), "dup-test").is_err());
+        let c = Claim::take(d.path(), "dup-test", None).unwrap();
+        assert!(Claim::take(d.path(), "dup-test", None).is_err());
         drop(c);
-        assert!(Claim::take(d.path(), "dup-test").is_ok());
+        assert!(Claim::take(d.path(), "dup-test", None).is_ok());
     }
 
     #[test]
