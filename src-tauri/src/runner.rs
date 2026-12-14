@@ -104,10 +104,19 @@ impl Claim {
             &format!("instance-{id}"),
         ))
         .ok_or_else(busy)?;
-        if running_client(inst_dir).is_some() {
-            return Err(Error::Invalid(format!(
-                "La instancia {id} ya está abierta."
-            )));
+        match running_state(inst_dir) {
+            Running::No => {}
+            Running::Yes(..) => {
+                return Err(Error::Invalid(format!(
+                    "La instancia {id} ya está abierta."
+                )));
+            }
+            Running::Unknown => {
+                return Err(Error::Invalid(format!(
+                    "No puedo confirmar si la instancia {id} sigue abierta. Si está cerrada, borrá {}.",
+                    inst_dir.join(RUNNING_FILE).display()
+                )));
+            }
         }
         let mut starting = STARTING.lock().expect("not poisoned");
         if starting.iter().any(|s| s == id) {
@@ -142,13 +151,46 @@ pub fn remove_instance(ctx: &Ctx, id: &str) -> Result<()> {
 
 const RUNNING_FILE: &str = "running.json";
 
+/// Whether this instance has a client open, as far as can be verified.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Running {
+    No,
+    Yes(u32, u64),
+    /// `running.json` is unreadable or the process cannot be checked: assume it may be open.
+    Unknown,
+}
+
+/// What `running.json` says, checked against the live process.
+pub fn running_state(inst_dir: &Path) -> Running {
+    let text = match std::fs::read_to_string(inst_dir.join(RUNNING_FILE)) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Running::No,
+        Err(_) => return Running::Unknown,
+    };
+    let parsed = serde_json::from_str::<serde_json::Value>(&text)
+        .ok()
+        .and_then(|v| {
+            Some((
+                u32::try_from(v.get("pid")?.as_u64()?).ok()?,
+                v.get("created")?.as_u64()?,
+            ))
+        });
+    let Some((pid, created)) = parsed else {
+        return Running::Unknown;
+    };
+    match procs::state(pid, created) {
+        procs::State::Alive => Running::Yes(pid, created),
+        procs::State::Gone => Running::No,
+        procs::State::Unknown => Running::Unknown,
+    }
+}
+
 /// PID and creation time of the client this instance has open, if it is still the same process.
 pub fn running_client(inst_dir: &Path) -> Option<(u32, u64)> {
-    let text = std::fs::read_to_string(inst_dir.join(RUNNING_FILE)).ok()?;
-    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
-    let pid = u32::try_from(v.get("pid")?.as_u64()?).ok()?;
-    let created = v.get("created")?.as_u64()?;
-    procs::is_same(pid, created).then_some((pid, created))
+    match running_state(inst_dir) {
+        Running::Yes(pid, created) => Some((pid, created)),
+        _ => None,
+    }
 }
 
 pub async fn launch(ctx: &Ctx, req: &Request<'_>) -> Result<Started> {
@@ -241,6 +283,14 @@ pub async fn launch(ctx: &Ctx, req: &Request<'_>) -> Result<Started> {
         Accounts::read(&data_dir.join("settings").join("game").join("accounts.json"))
             .map_err(|_| Error::NoAccount)?;
     let session = game_accounts.session(None).ok_or(Error::NoAccount)?;
+    if let Some(id) = account_id.as_deref()
+        && session.local_id != id
+    {
+        return Err(Error::Invalid(format!(
+            "No pude dejar elegida la cuenta {} para esta instancia.",
+            req.account.unwrap_or(id)
+        )));
+    }
     if accounts::is_expired(&session.expires_at, &accounts::iso_in(120))
         && !install::official_launcher_open()
     {
@@ -440,6 +490,15 @@ mod guards {
         s.original.clone().expect("set above")
     }
 
+    /// A guard saw Lunar's active account change without a refresh: if it is not an account
+    /// some guard watches, it is the user's choice and becomes the account to restore.
+    pub fn observe(active: &str) {
+        let mut s = STATE.lock().expect("not poisoned");
+        if !s.watched.is_empty() && !s.watched.iter().any(|w| w == active) {
+            s.original = Some(active.to_string());
+        }
+    }
+
     /// The account to restore right now (a later deliberate choice wins over an old snapshot).
     pub fn original() -> Option<String> {
         STATE.lock().expect("not poisoned").original.clone()
@@ -514,6 +573,9 @@ fn guard_step(
     let acc = Accounts::parse(&text).ok()?;
     let refreshed = acc.expires_at(instance_account).as_deref() != baseline_expiry;
     if !refreshed {
+        if let Some(active) = acc.active_id() {
+            guards::observe(active);
+        }
         return Some(GuardStep::Wait);
     }
     if acc.active_id() != Some(instance_account) || !acc.contains(previous) {
@@ -624,6 +686,12 @@ mod tests {
         guards::end("acc-d");
         guards::end("acc-e");
         assert_eq!(guards::begin("acc-z".into(), "acc-y"), "acc-z");
+        // While watching, the user switches to W by hand: W becomes the target.
+        guards::observe("acc-w");
+        assert_eq!(guards::original().as_deref(), Some("acc-w"));
+        // A switch to a watched account (a refresh in progress) does not count.
+        guards::observe("acc-y");
+        assert_eq!(guards::original().as_deref(), Some("acc-w"));
         guards::end("acc-y");
     }
 
@@ -664,6 +732,12 @@ mod tests {
             "PID reused by another process"
         );
         assert!(Claim::take(d.path(), "running-test", d.path()).is_ok());
+        std::fs::write(d.path().join(RUNNING_FILE), "{not json").unwrap();
+        assert_eq!(running_state(d.path()), Running::Unknown);
+        assert!(
+            Claim::take(d.path(), "running-test2", d.path()).is_err(),
+            "fail closed"
+        );
     }
 
     #[test]

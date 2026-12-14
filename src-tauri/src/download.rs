@@ -257,25 +257,31 @@ pub async fn ensure_version(
 /// Azul Systems' signature (true of every JRE Lunar ships), and the class library
 /// (`lib/modules`) and `release` file an interrupted extraction would miss are present.
 fn java_ok(javaw: &Path) -> Result<()> {
-    let bin = javaw
-        .parent()
-        .ok_or_else(|| Error::Invalid("Ruta de Java inesperada.".into()))?;
-    let files = [
+    let bad =
+        || Error::Invalid("El Java no está completo o no tiene la firma de Azul Systems.".into());
+    let bin = javaw.parent().ok_or_else(bad)?;
+    let home = bin.parent().ok_or_else(bad)?;
+    let signed = [
         javaw.to_path_buf(),
         bin.join("java.exe"),
         bin.join("server").join("jvm.dll"),
     ];
-    let home = bin
-        .parent()
-        .ok_or_else(|| Error::Invalid("Ruta de Java inesperada.".into()))?;
+    // Files an interrupted extraction could leave out while the signed binaries are there.
+    let needed = [
+        "jli.dll",
+        "java.dll",
+        "jimage.dll",
+        "zip.dll",
+        "net.dll",
+        "nio.dll",
+    ];
     let layout = home.join("release").is_file()
-        && std::fs::metadata(home.join("lib").join("modules")).is_ok_and(|m| m.len() > 1_000_000);
-    if layout && files.iter().all(|f| f.is_file() && signature::is_azul(f)) {
+        && std::fs::metadata(home.join("lib").join("modules")).is_ok_and(|m| m.len() > 1_000_000)
+        && needed.iter().all(|d| bin.join(d).is_file());
+    if layout && signed.iter().all(|f| f.is_file() && signature::is_azul(f)) {
         Ok(())
     } else {
-        Err(Error::Invalid(
-            "El Java no está completo o no tiene la firma de Azul Systems.".into(),
-        ))
+        Err(bad())
     }
 }
 
@@ -337,8 +343,12 @@ async fn indexed(
             .as_deref()
             .is_none_or(|w| sha1_bytes(t.as_bytes()) == w)
     };
-    // One saved copy per index URL, so an older build never reads a newer build's index.
-    let url_key = &sha1_bytes(index_url.as_bytes())[..16];
+    // One saved copy per expected checksum (or per URL when there is none), so a newer index
+    // published at the same URL never replaces the copy an older build still expects.
+    let url_key = match want_sha.as_deref() {
+        Some(w) if w.len() >= 16 => w[..16].to_string(),
+        _ => sha1_bytes(index_url.as_bytes())[..16].to_string(),
+    };
     let saved = cache_dir.join(format!("{name}-{url_key}.txt"));
     let text = match get_text(http, index_url).await {
         Ok(t) if valid(&t) => {

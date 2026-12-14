@@ -34,8 +34,9 @@ impl Store {
         Ok(self.root.join(&sha[..2.min(sha.len())]).join(sha))
     }
 
-    /// Puts a file Lunar already has into the store when its SHA-1 matches: a hard link (same
-    /// disk, no extra space) or a copy. Returns `true` when the store now has it.
+    /// Puts a file Lunar already has into the store when its SHA-1 matches, as an independent
+    /// COPY (verified again after copying): Lunar may later change its file in place, and that
+    /// must never reach a build in use. Returns `true` when the store now has it.
     pub fn adopt(&self, cache: &mut HashCache, existing: &Path, sha1: &str) -> Result<bool> {
         let dest = self.path_of(sha1)?;
         if cache.sha1_of(&dest).as_deref() == Some(sha1) {
@@ -48,8 +49,10 @@ impl Store {
             std::fs::create_dir_all(dir)?;
         }
         let tmp = dest.with_extension(format!("{}.snl-part", uuid::Uuid::new_v4().simple()));
-        if std::fs::hard_link(existing, &tmp).is_err() {
-            copy_new(existing, &tmp)?;
+        copy_new(existing, &tmp)?;
+        if download::sha1_file(&tmp).ok().as_deref() != Some(sha1) {
+            let _ = std::fs::remove_file(&tmp);
+            return Ok(false);
         }
         let renamed = std::fs::rename(&tmp, &dest);
         let _ = std::fs::remove_file(&tmp);

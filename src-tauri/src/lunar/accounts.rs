@@ -200,19 +200,39 @@ pub fn backup_path(path: &Path) -> std::path::PathBuf {
 /// If a rewrite of Lunar's `accounts.json` was cut short, puts the saved copy back. A backup
 /// next to a file that still parses is just stale and is removed.
 pub fn recover_backup(path: &Path) {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    use std::os::windows::fs::OpenOptionsExt;
     let backup = backup_path(path);
-    if !backup.is_file() {
+    let Ok(saved) = std::fs::read_to_string(&backup) else {
+        return;
+    };
+    // Same exclusive access as the guard: nobody can write the file while we decide.
+    let Ok(mut f) = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .share_mode(0)
+        .open(path)
+    else {
+        return; // busy (Lunar is using it): try again on the next launch
+    };
+    let mut current = String::new();
+    if f.read_to_string(&mut current).is_err() {
         return;
     }
-    let current_ok = std::fs::read_to_string(path)
-        .ok()
-        .is_some_and(|t| Accounts::parse(&t).is_ok());
-    let backup_ok = std::fs::read_to_string(&backup)
-        .ok()
-        .is_some_and(|t| Accounts::parse(&t).is_ok());
-    if !current_ok && backup_ok {
-        let _ = std::fs::rename(&backup, path);
-    } else if current_ok {
+    if Accounts::parse(&current).is_ok() {
+        drop(f);
+        let _ = std::fs::remove_file(&backup); // the rewrite finished: the backup is stale
+        return;
+    }
+    if Accounts::parse(&saved).is_err() {
+        return;
+    }
+    let restored = f.seek(SeekFrom::Start(0)).is_ok()
+        && f.write_all(saved.as_bytes()).is_ok()
+        && f.set_len(saved.len() as u64).is_ok()
+        && f.sync_all().is_ok();
+    drop(f);
+    if restored {
         let _ = std::fs::remove_file(&backup);
     }
 }

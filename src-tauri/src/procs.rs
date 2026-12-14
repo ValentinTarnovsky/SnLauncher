@@ -69,6 +69,55 @@ pub fn query(pid: u32) -> Option<ProcInfo> {
     })
 }
 
+/// What is known about a recorded client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum State {
+    /// Running and the same process (PID and creation time match).
+    Alive,
+    /// Certainly not running any more (no such process, exited, or the PID was reused).
+    Gone,
+    /// Could not tell (for example access denied): treat as possibly running.
+    Unknown,
+}
+
+/// State of the process recorded as (`pid`, `created`).
+pub fn state(pid: u32, created: u64) -> State {
+    // SAFETY: plain Win32 call; a null handle means failure and is checked.
+    let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if h.is_null() {
+        // ERROR_INVALID_PARAMETER: no process with that id.
+        // SAFETY: reads the calling thread's last error.
+        let err = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+        return if err == 87 {
+            State::Gone
+        } else {
+            State::Unknown
+        };
+    }
+    // SAFETY: closing the handle opened above.
+    unsafe { CloseHandle(h) };
+    match query(pid) {
+        Some(p) if p.created == created => State::Alive,
+        Some(_) => State::Gone,
+        None => {
+            // Opened it but could not read it: exited between calls, or not readable.
+            match Handle::open(pid) {
+                Some(h2) => {
+                    let mut code = 0u32;
+                    // SAFETY: valid handle and out pointer.
+                    let ok = unsafe { GetExitCodeProcess(h2.0, &mut code) } != 0;
+                    if ok && code != STILL_ACTIVE {
+                        State::Gone
+                    } else {
+                        State::Unknown
+                    }
+                }
+                None => State::Gone,
+            }
+        }
+    }
+}
+
 /// `true` when `pid` runs and is the same process that was started at `created`.
 pub fn is_same(pid: u32, created: u64) -> bool {
     query(pid).is_some_and(|p| p.created == created)
@@ -84,6 +133,8 @@ mod tests {
         assert!(me.private_bytes > 0);
         assert!(is_same(std::process::id(), me.created));
         assert!(!is_same(std::process::id(), me.created + 1));
+        assert_eq!(state(std::process::id(), me.created), State::Alive);
+        assert_eq!(state(std::process::id(), me.created + 1), State::Gone);
 
         let mut child = std::process::Command::new("cmd")
             .args(["/C", "exit 0"])
@@ -92,5 +143,7 @@ mod tests {
         let pid = child.id();
         child.wait().unwrap();
         assert!(query(pid).is_none());
+        drop(child);
+        assert_ne!(state(pid, 1), State::Alive);
     }
 }

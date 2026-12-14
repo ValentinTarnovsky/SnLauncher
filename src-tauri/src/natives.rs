@@ -26,7 +26,7 @@ pub fn key(meta: &LaunchMeta) -> String {
 pub fn ensure(meta: &LaunchMeta, multiver: &Path, root: &Path) -> Result<PathBuf> {
     let key = key(meta);
     let dir = root.join(&key);
-    if dir.join(DONE_MARKER).is_file() {
+    if intact(&dir) {
         return Ok(dir);
     }
     std::fs::create_dir_all(root)?;
@@ -36,7 +36,7 @@ pub fn ensure(meta: &LaunchMeta, multiver: &Path, root: &Path) -> Result<PathBuf
         &lock_path(app_dir, &format!("natives-{key}")),
         Duration::from_secs(120),
     )?;
-    if dir.join(DONE_MARKER).is_file() {
+    if intact(&dir) {
         return Ok(dir);
     }
     let staged = root.join(format!(
@@ -44,7 +44,7 @@ pub fn ensure(meta: &LaunchMeta, multiver: &Path, root: &Path) -> Result<PathBuf
         uuid::Uuid::new_v4().simple()
     ));
     let result = extract_all(meta, multiver, &staged).and_then(|()| {
-        if dir.join(DONE_MARKER).is_file() {
+        if intact(&dir) {
             return Ok(()); // another launch finished first
         }
         if dir.exists() {
@@ -61,6 +61,37 @@ pub fn ensure(meta: &LaunchMeta, multiver: &Path, root: &Path) -> Result<PathBuf
         let _ = std::fs::remove_dir_all(&staged);
     }
     result.map(|()| dir)
+}
+
+/// `true` when the folder's manifest exists and every file in it has its recorded SHA-1.
+fn intact(dir: &Path) -> bool {
+    let Ok(manifest) = std::fs::read_to_string(dir.join(DONE_MARKER)) else {
+        return false;
+    };
+    !manifest.is_empty()
+        && manifest.lines().all(|l| match l.split_once(' ') {
+            Some((sha, rel)) => {
+                join_under(dir, rel)
+                    .ok()
+                    .and_then(|p| crate::download::sha1_file(&p).ok())
+                    .as_deref()
+                    == Some(sha)
+            }
+            None => false,
+        })
+}
+
+fn walk(dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(dir)? {
+        let p = e?.path();
+        if p.is_dir() {
+            out.extend(walk(&p)?);
+        } else {
+            out.push(p);
+        }
+    }
+    Ok(out)
 }
 
 fn extract_all(meta: &LaunchMeta, multiver: &Path, out_dir: &Path) -> Result<()> {
@@ -86,7 +117,17 @@ fn extract_all(meta: &LaunchMeta, multiver: &Path, out_dir: &Path) -> Result<()>
             std::io::copy(&mut entry, &mut f)?;
         }
     }
-    std::fs::write(out_dir.join(DONE_MARKER), b"")?;
+    // Manifest of every extracted file and its SHA-1, checked before the folder is reused.
+    let mut manifest = String::new();
+    for entry in walk(out_dir)? {
+        let rel = entry
+            .strip_prefix(out_dir)
+            .expect("inside")
+            .to_string_lossy()
+            .replace('\\', "/");
+        manifest.push_str(&format!("{} {rel}\n", crate::download::sha1_file(&entry)?));
+    }
+    std::fs::write(out_dir.join(DONE_MARKER), manifest)?;
     Ok(())
 }
 
@@ -120,6 +161,11 @@ mod tests {
         );
         assert!(!root.path().join("escape.dll").exists());
         assert_eq!(dir.file_name().unwrap().len(), 16);
+
+        // A damaged file is noticed and the folder is extracted again.
+        std::fs::write(dir.join("lib.dll"), b"broken").unwrap();
+        assert_eq!(ensure(&meta, mv.path(), root.path()).unwrap(), dir);
+        assert_eq!(std::fs::read(dir.join("lib.dll")).unwrap(), b"dll");
 
         // Second call reuses the folder: removing the zip must not matter.
         std::fs::remove_file(mv.path().join("client-natives.zip")).unwrap();

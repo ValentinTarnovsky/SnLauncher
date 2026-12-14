@@ -51,7 +51,18 @@ pub fn prepare(
 
     let settings = data.join("settings");
     if !settings.exists() {
-        copy_dir(&lunar_root.join("settings"), &settings)?;
+        // Copied into a staging folder and renamed, so a cut-short copy is never mistaken for
+        // a complete one on the next launch.
+        let staged = data.join(format!(
+            ".settings.{}.snl-staging",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let copied = copy_dir(&lunar_root.join("settings"), &staged)
+            .and_then(|()| Ok(std::fs::rename(&staged, &settings)?));
+        if staged.exists() {
+            let _ = std::fs::remove_dir_all(&staged);
+        }
+        copied?;
     }
     let ours = settings.join("game").join("accounts.json");
     let lunar_accounts = lunar_root
@@ -69,7 +80,9 @@ pub fn prepare(
             acc.set_active(id);
         }
         std::fs::create_dir_all(ours.parent().expect("has parent"))?;
-        std::fs::write(&ours, acc.to_json())?;
+        crate::download::write_atomic(&ours, acc.to_json().as_bytes())?;
+    } else if account_id.is_some() {
+        return Err(crate::error::Error::NoAccount);
     }
 
     let profile = data.join("profiles").join(major);
