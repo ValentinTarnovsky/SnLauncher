@@ -21,7 +21,7 @@ pub struct UiError {
 impl From<Error> for UiError {
     fn from(e: Error) -> Self {
         let code = match &e {
-            Error::SessionExpired(_) => "session_expired",
+            Error::SessionExpired(_) | Error::AccountExpired(_) => "session_expired",
             Error::LunarNotFound => "lunar_not_found",
             Error::NoAccount => "no_account",
             Error::MissingFiles { .. } => "missing_files",
@@ -58,15 +58,20 @@ pub async fn create_instance(svc: Svc<'_>, draft: InstanceDraft) -> Res<Instance
 }
 
 #[tauri::command]
-pub async fn update_instance(svc: Svc<'_>, id: String, draft: InstanceDraft) -> Res<InstanceView> {
+pub async fn update_instance(
+    svc: Svc<'_>,
+    id: String,
+    uid: String,
+    draft: InstanceDraft,
+) -> Res<InstanceView> {
     let s = svc.inner().clone();
-    blocking(move || Ok(s.update(&id, &draft)?)).await
+    blocking(move || Ok(s.update(&id, &uid, &draft)?)).await
 }
 
 #[tauri::command]
-pub async fn delete_instance(svc: Svc<'_>, id: String) -> Res<()> {
+pub async fn delete_instance(svc: Svc<'_>, id: String, uid: String) -> Res<()> {
     let s = svc.inner().clone();
-    blocking(move || Ok(s.delete(&id)?)).await
+    blocking(move || Ok(s.delete(&id, &uid)?)).await
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -111,10 +116,16 @@ pub async fn launch_instance(app: AppHandle, svc: Svc<'_>, id: String) -> Res<La
     })
 }
 
+/// `pid`: the client the window meant; another one started since is never touched.
 #[tauri::command]
-pub async fn stop_instance(svc: Svc<'_>, id: String, force: bool) -> Res<StopOutcome> {
+pub async fn stop_instance(
+    svc: Svc<'_>,
+    id: String,
+    force: bool,
+    pid: Option<u32>,
+) -> Res<StopOutcome> {
     let s = svc.inner().clone();
-    blocking(move || Ok(s.stop(&id, force)?)).await
+    blocking(move || Ok(s.stop(&id, force, pid)?)).await
 }
 
 #[tauri::command]

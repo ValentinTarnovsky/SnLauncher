@@ -19,6 +19,8 @@ export interface ClientView {
 }
 
 export interface InstanceView {
+  /** Never reused: an instance created later with the same id has another uid. */
+  uid: string;
   id: string;
   name: string;
   version: string;
@@ -73,7 +75,7 @@ export interface UiError {
   message: string;
 }
 
-export type StopOutcome = "closing" | "no_window" | "killed" | "not_running";
+export type StopOutcome = "closing" | "no_window" | "refused" | "killed" | "not_running";
 
 export interface LaunchProgress {
   instance_id: string;
@@ -91,13 +93,14 @@ export function asUiError(e: unknown): UiError {
 export const api = {
   appView: () => invoke<AppView>("app_view"),
   createInstance: (draft: InstanceDraft) => invoke<InstanceView>("create_instance", { draft }),
-  updateInstance: (id: string, draft: InstanceDraft) =>
-    invoke<InstanceView>("update_instance", { id, draft }),
-  deleteInstance: (id: string) => invoke<void>("delete_instance", { id }),
+  updateInstance: (id: string, uid: string, draft: InstanceDraft) =>
+    invoke<InstanceView>("update_instance", { id, uid, draft }),
+  deleteInstance: (id: string, uid: string) => invoke<void>("delete_instance", { id, uid }),
   launchInstance: (id: string) =>
     invoke<{ pid: number; account: string }>("launch_instance", { id }),
-  stopInstance: (id: string, force: boolean) =>
-    invoke<StopOutcome>("stop_instance", { id, force }),
+  /** `pid`: the client meant; a different one running now is left alone. */
+  stopInstance: (id: string, force: boolean, pid: number | null) =>
+    invoke<StopOutcome>("stop_instance", { id, force, pid }),
   openOfficialLauncher: () => invoke<void>("open_official_launcher"),
   openInstanceFolder: (id: string) => invoke<void>("open_instance_folder", { id }),
   onLaunchProgress: (cb: (p: LaunchProgress) => void): Promise<UnlistenFn> =>

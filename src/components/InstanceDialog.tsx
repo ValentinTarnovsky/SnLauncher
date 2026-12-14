@@ -47,11 +47,14 @@ function draftOf(inst: InstanceView | null, view: AppView): InstanceDraft {
 export function InstanceDialog({
   open,
   inst,
+  gone,
   view,
   onClose,
 }: {
   open: boolean;
   inst: InstanceView | null;
+  /** The instance being edited no longer exists (deleted elsewhere). */
+  gone: boolean;
   view: AppView;
   onClose: () => void;
 }) {
@@ -79,12 +82,15 @@ export function InstanceDialog({
   // Enter in a field submits the form too: one save at a time, never while deleting.
   const inFlight = useRef(false);
   const submit = async () => {
-    if (inFlight.current || confirmDelete) return;
+    if (inFlight.current || confirmDelete || gone) return;
     inFlight.current = true;
     setBusy(true);
     setError(null);
     try {
-      await save({ ...draft, name: draft.name.trim(), account: draft.isolated ? draft.account : null }, inst?.id);
+      await save(
+        { ...draft, name: draft.name.trim(), account: draft.isolated ? draft.account : null },
+        inst ? { id: inst.id, uid: inst.uid } : undefined,
+      );
       onClose();
     } catch (e) {
       setError(e as UiError);
@@ -100,7 +106,7 @@ export function InstanceDialog({
     setBusy(true);
     setError(null);
     try {
-      await remove(inst.id);
+      await remove(inst.id, inst.uid);
       onClose();
     } catch (e) {
       setError(e as UiError);
@@ -114,7 +120,10 @@ export function InstanceDialog({
   return (
     <Modal
       open={open}
-      onClose={onClose}
+      // While a save or delete runs the editor stays: its result belongs to this editor.
+      onClose={() => {
+        if (!inFlight.current) onClose();
+      }}
       title={inst ? "Editar instancia" : "Nueva instancia"}
       footer={
         confirmDelete ? (
@@ -137,7 +146,7 @@ export function InstanceDialog({
                 variant="danger"
                 size="sm"
                 onClick={() => setConfirmDelete(true)}
-                disabled={busy || running}
+                disabled={busy || running || gone}
               >
                 <Trash2 size={16} />
                 Borrar
@@ -147,7 +156,7 @@ export function InstanceDialog({
             <Button variant="ghost" size="sm" onClick={onClose} disabled={busy}>
               Cancelar
             </Button>
-            <Button size="sm" onClick={() => void submit()} disabled={busy || !draft.name.trim()}>
+            <Button size="sm" onClick={() => void submit()} disabled={busy || gone || !draft.name.trim()}>
               {inst ? "Guardar" : "Crear"}
             </Button>
           </>
@@ -268,6 +277,11 @@ export function InstanceDialog({
           )}
         </Field>
 
+        {gone && (
+          <p role="alert" className="text-xs text-state-critical">
+            Esta instancia se borró desde otra ventana o desde la terminal.
+          </p>
+        )}
         {running && (
           <p className="text-xs text-text-secondary">
             Está abierta: los cambios se aplican la próxima vez que la abras, y para borrarla primero cerrala.

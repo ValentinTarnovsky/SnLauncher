@@ -163,10 +163,26 @@ struct Snapshot {
     unsure: bool,
 }
 
-/// `None` when Windows could not list the processes at all.
-fn snapshot() -> Option<Snapshot> {
+/// The marker a client of instance `id` carries: `<id>@<scope>`, the scope being a short hash
+/// of the app folder. Two SnLauncher folders (the app and a development copy, or a test) can
+/// have instances with the same id; each only ever sees and stops its own clients.
+pub fn marker(app_dir: &std::path::Path, id: &str) -> String {
+    format!("{id}@{}", scope(app_dir))
+}
+
+fn scope(app_dir: &std::path::Path) -> String {
+    let key = app_dir.to_string_lossy().to_lowercase();
+    sha1_smol::Sha1::from(key.trim_end_matches(['\\', '/']))
+        .digest()
+        .to_string()[..8]
+        .to_string()
+}
+
+/// `None` when Windows could not list the processes at all. Only clients of `app_dir` count.
+fn snapshot(app_dir: &std::path::Path) -> Option<Snapshot> {
     use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
     let prefix = format!("-D{}=", crate::launch::INSTANCE_PROPERTY);
+    let ours = format!("@{}", scope(app_dir));
     let mut sys = System::new().ok()?;
     // Zero means Windows could not take the process snapshot: no list proves nothing.
     if sys.refresh_processes_specifics(
@@ -186,11 +202,11 @@ fn snapshot() -> Option<Snapshot> {
             unsure |= java;
             continue;
         }
-        let Some(id) = p
-            .cmd()
-            .iter()
-            .find_map(|a| a.to_str()?.strip_prefix(prefix.as_str()))
-        else {
+        let Some(id) = p.cmd().iter().find_map(|a| {
+            a.to_str()?
+                .strip_prefix(prefix.as_str())?
+                .strip_suffix(ours.as_str())
+        }) else {
             continue;
         };
         let pid = p.pid().as_u32();
@@ -220,8 +236,8 @@ fn snapshot() -> Option<Snapshot> {
 /// The running client started for instance `id`: a process whose command line carries
 /// `-Dsnlauncher.instance=<id>`. This still works when SnLauncher was closed or crashed after
 /// starting the client.
-pub fn scan_instance(id: &str) -> Scan {
-    let Some(s) = snapshot() else {
+pub fn scan_instance(app_dir: &std::path::Path, id: &str) -> Scan {
+    let Some(s) = snapshot(app_dir) else {
         return Scan::Unsure;
     };
     match s.found.get(id) {
@@ -232,8 +248,8 @@ pub fn scan_instance(id: &str) -> Scan {
 }
 
 /// Every running client started by SnLauncher, by instance id (best effort, for display).
-pub fn running_instances() -> HashMap<String, Running> {
-    snapshot().map(|s| s.found).unwrap_or_default()
+pub fn running_instances(app_dir: &std::path::Path) -> HashMap<String, Running> {
+    snapshot(app_dir).map(|s| s.found).unwrap_or_default()
 }
 
 /// Visible top-level windows with the process that owns each.
@@ -320,8 +336,8 @@ pub fn filetime_to_unix(ft: u64) -> u64 {
 }
 
 /// `Some` when the instance's client is certainly running.
-pub fn find_instance(id: &str) -> Option<(u32, u64)> {
-    match scan_instance(id) {
+pub fn find_instance(app_dir: &std::path::Path, id: &str) -> Option<(u32, u64)> {
+    match scan_instance(app_dir, id) {
         Scan::Found(pid, created) => Some((pid, created)),
         _ => None,
     }
@@ -348,8 +364,12 @@ mod tests {
         child.wait().unwrap();
         assert!(query(pid).is_none());
         drop(child);
-        assert!(find_instance("no-such-instance-xyz").is_none());
-        assert_ne!(scan_instance("no-such-instance-xyz"), Scan::Found(0, 0));
+        let here = std::path::Path::new(r"C:\snl-test-scope");
+        assert!(find_instance(here, "no-such-instance-xyz").is_none());
+        assert_ne!(
+            scan_instance(here, "no-such-instance-xyz"),
+            Scan::Found(0, 0)
+        );
         assert_ne!(state(pid, 1), State::Alive);
         assert!(
             !terminate(pid, 1).unwrap_or(false),
@@ -370,13 +390,19 @@ mod tests {
                 ">NUL",
                 "&",
                 "rem",
-                "-Dsnlauncher.instance=snl-test-marker",
+                &format!(
+                    "-Dsnlauncher.instance={}",
+                    marker(
+                        std::path::Path::new(r"C:\snl-test-scope"),
+                        "snl-test-marker"
+                    )
+                ),
             ])
             .spawn()
             .unwrap();
         let pid = child.id();
         let seen = (0..40).find_map(|_| {
-            running_instances()
+            running_instances(std::path::Path::new(r"C:\snl-test-scope"))
                 .get("snl-test-marker")
                 .map(|r| (r.pid, r.created))
                 .or_else(|| {
@@ -386,10 +412,38 @@ mod tests {
         });
         let (found_pid, created) = seen.expect("marker seen");
         assert_eq!(found_pid, pid);
-        assert_eq!(scan_instance("snl-test-marker"), Scan::Found(pid, created));
+        let here = std::path::Path::new(r"C:\snl-test-scope");
+        assert_eq!(
+            scan_instance(here, "snl-test-marker"),
+            Scan::Found(pid, created)
+        );
+        let elsewhere = std::path::Path::new(r"C:\other-scope");
+        assert!(
+            !running_instances(elsewhere).contains_key("snl-test-marker"),
+            "another app folder never sees it"
+        );
         assert!(!terminate(pid, created + 1).unwrap());
         assert!(terminate(pid, created).unwrap());
         child.wait().unwrap();
+    }
+
+    #[test]
+    fn markers_are_scoped_to_the_app_folder() {
+        let a = marker(
+            std::path::Path::new(r"C:\Users\x\AppData\Roaming\SnLauncher"),
+            "test",
+        );
+        let b = marker(
+            std::path::Path::new(r"c:\users\x\appdata\roaming\snlauncher\"),
+            "test",
+        );
+        let c = marker(
+            std::path::Path::new(r"C:\Users\x\AppData\Roaming\SnLauncher-dev"),
+            "test",
+        );
+        assert_eq!(a, b, "case and trailing separator do not matter");
+        assert_ne!(a, c);
+        assert!(a.starts_with("test@") && a.len() == "test@".len() + 8);
     }
 
     #[test]

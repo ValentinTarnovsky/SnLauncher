@@ -39,6 +39,9 @@ fn write_lock(app_dir: &Path) -> Result<(std::sync::MutexGuard<'static, ()>, Fil
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Instance {
+    /// Random, never reused (empty in files from before it existed).
+    #[serde(default)]
+    pub uid: String,
     pub id: String,
     pub name: String,
     pub version: String,
@@ -170,9 +173,19 @@ pub fn slug(name: &str) -> String {
     let out = out.trim_end_matches('-').to_string();
     if out.is_empty() {
         "instancia".into()
+    } else if reserved(&out) {
+        format!("{out}-instancia")
     } else {
         out
     }
+}
+
+/// Windows device names, which cannot be folder names.
+fn reserved(s: &str) -> bool {
+    matches!(s, "con" | "prn" | "aux" | "nul")
+        || ((s.starts_with("com") || s.starts_with("lpt"))
+            && s.len() == 4
+            && s.as_bytes()[3].is_ascii_digit())
 }
 
 /// Reserves `base`, or `base-2`, `base-3`..., by creating its folder: only one caller can
@@ -224,6 +237,7 @@ pub fn create(app_dir: &Path, d: &InstanceDraft, total_ram_mb: u64) -> Result<In
     let _w = write_lock(app_dir)?;
     let id = reserve_id(app_dir, &slug(&d.name))?;
     let mut inst = Instance {
+        uid: new_uid(),
         id: id.clone(),
         name: String::new(),
         version: String::new(),
@@ -242,19 +256,66 @@ pub fn create(app_dir: &Path, d: &InstanceDraft, total_ram_mb: u64) -> Result<In
     Ok(inst)
 }
 
+fn new_uid() -> String {
+    uuid::Uuid::new_v4().simple().to_string()
+}
+
+/// The instance `id` as long as it is still the one with `uid`.
+fn get_same(app_dir: &Path, id: &str, uid: &str) -> Result<Instance> {
+    let inst = get(app_dir, id)?;
+    if inst.uid != uid {
+        return Err(Error::Invalid(
+            "Esta instancia cambió o se borró desde otra ventana. Cerrá el editor y volvé a abrirlo."
+                .into(),
+        ));
+    }
+    Ok(inst)
+}
+
 /// Changes take effect on the next launch; a running client keeps what it started with.
-pub fn update(app_dir: &Path, id: &str, d: &InstanceDraft, total_ram_mb: u64) -> Result<Instance> {
+/// `uid` must still match: an editor left open never overwrites a newer instance.
+pub fn update(
+    app_dir: &Path,
+    id: &str,
+    uid: &str,
+    d: &InstanceDraft,
+    total_ram_mb: u64,
+) -> Result<Instance> {
     validate(d, total_ram_mb)?;
     let _w = write_lock(app_dir)?;
-    let mut inst = get(app_dir, id)?;
+    let mut inst = get_same(app_dir, id, uid)?;
+    if inst.uid.is_empty() {
+        inst.uid = new_uid();
+    }
     apply(&mut inst, d);
     save(app_dir, &inst)?;
     Ok(inst)
 }
 
+/// Deletes instance `id` if it is still the one with `uid`, through `remove` (which takes the
+/// instance's claim), holding the same lock as creating and editing.
+pub fn delete(
+    app_dir: &Path,
+    id: &str,
+    uid: &str,
+    remove: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let _w = write_lock(app_dir)?;
+    get_same(app_dir, id, uid)?;
+    remove()
+}
+
+/// The default RAM within what the PC allows.
+fn default_ram(total_ram_mb: u64) -> u32 {
+    let max = u64::from(MAX_RAM_MB).min(total_ram_mb / 512 * 512);
+    u32::try_from(u64::from(DEFAULT_RAM_MB).min(max))
+        .unwrap_or(DEFAULT_RAM_MB)
+        .max(MIN_RAM_MB)
+}
+
 /// On the very first start (no `instances` folder yet) makes "Principal": the default
 /// version in Lunar's own folders, with Lunar's mods and active account.
-pub fn ensure_default(app_dir: &Path) -> Result<()> {
+pub fn ensure_default(app_dir: &Path, total_ram_mb: u64) -> Result<()> {
     if root(app_dir).exists() {
         return Ok(());
     }
@@ -265,10 +326,11 @@ pub fn ensure_default(app_dir: &Path) -> Result<()> {
     save(
         app_dir,
         &Instance {
+            uid: new_uid(),
             id: DEFAULT_ID.into(),
             name: DEFAULT_NAME.into(),
             version: DEFAULT_VERSION.into(),
-            ram_mb: DEFAULT_RAM_MB,
+            ram_mb: default_ram(total_ram_mb),
             isolated: false,
             account: None,
             width: DEFAULT_WIDTH,
@@ -299,6 +361,9 @@ mod tests {
         assert_eq!(slug("Test Gens 2"), "test-gens-2");
         assert_eq!(slug("  Ñandú PvP!! "), "nandu-pvp");
         assert_eq!(slug("../.."), "instancia");
+        assert_eq!(slug("CON"), "con-instancia");
+        assert_eq!(slug("com1"), "com1-instancia");
+        assert_eq!(slug("console"), "console");
         assert_eq!(slug("a".repeat(60).as_str()).len(), 40);
         assert!(crate::paths::valid_id(&slug("Hola - Mundo")));
     }
@@ -306,8 +371,8 @@ mod tests {
     #[test]
     fn create_update_list_and_unique_ids() {
         let d = tempfile::tempdir().unwrap();
-        ensure_default(d.path()).unwrap();
-        ensure_default(d.path()).unwrap();
+        ensure_default(d.path(), 16384).unwrap();
+        ensure_default(d.path(), 16384).unwrap();
         assert_eq!(list(d.path()).len(), 1);
         assert_eq!(list(d.path())[0].id, DEFAULT_ID);
 
@@ -319,7 +384,8 @@ mod tests {
         iso.isolated = true;
         iso.account = Some("Alpha_1".into());
         iso.ram_mb = 2048;
-        let a2 = update(d.path(), "test", &iso, 16384).unwrap();
+        assert!(update(d.path(), "test", "stale", &iso, 16384).is_err());
+        let a2 = update(d.path(), "test", &a.uid, &iso, 16384).unwrap();
         assert_eq!(a2.id, "test");
         assert_eq!(a2.account.as_deref(), Some("Alpha_1"));
         assert_eq!(get(d.path(), "test").unwrap(), a2);
@@ -327,14 +393,21 @@ mod tests {
 
         // An account only sticks to isolated instances.
         iso.isolated = false;
-        assert!(update(d.path(), "test", &iso, 16384).is_err());
+        assert!(update(d.path(), "test", &a.uid, &iso, 16384).is_err());
+    }
+
+    #[test]
+    fn default_ram_fits_the_pc() {
+        assert_eq!(default_ram(32768), DEFAULT_RAM_MB);
+        assert_eq!(default_ram(3000), 2560);
+        assert_eq!(default_ram(512), MIN_RAM_MB);
     }
 
     #[test]
     fn first_start_only_seeds_once() {
         let d = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(d.path().join("instances")).unwrap();
-        ensure_default(d.path()).unwrap();
+        ensure_default(d.path(), 16384).unwrap();
         assert!(
             list(d.path()).is_empty(),
             "the user deleted everything: leave it so"

@@ -31,6 +31,9 @@ pub enum StopOutcome {
     /// The client has no window to ask (stuck closing, or still starting): only a forced
     /// close ends it.
     NoWindow,
+    /// Windows refused the close request (a client running elevated, say): only a forced
+    /// close ends it.
+    Refused,
     /// Ended by force.
     Killed,
     NotRunning,
@@ -38,12 +41,13 @@ pub enum StopOutcome {
 
 impl Service {
     pub fn new(app_dir: PathBuf) -> Self {
+        let total_ram_mb = total_ram_mb();
         // A failure here only means no "Principal" instance; the app still opens.
-        let _ = instances::ensure_default(&app_dir);
+        let _ = instances::ensure_default(&app_dir, total_ram_mb);
         Self {
             app_dir,
             ctx: Mutex::new(None),
-            total_ram_mb: total_ram_mb(),
+            total_ram_mb,
         }
     }
 
@@ -63,7 +67,7 @@ impl Service {
     }
 
     pub fn snapshot(&self) -> AppView {
-        let running = procs::running_instances();
+        let running = procs::running_instances(&self.app_dir);
         let windows = if running.is_empty() {
             HashSet::new()
         } else {
@@ -104,13 +108,16 @@ impl Service {
         Ok(view(inst, &HashMap::new(), &HashSet::new()))
     }
 
-    pub fn update(&self, id: &str, draft: &InstanceDraft) -> Result<InstanceView> {
-        let inst = instances::update(&self.app_dir, id, draft, self.total_ram_mb)?;
+    /// `uid`: the instance the editor opened; a newer one with the same id is never changed.
+    pub fn update(&self, id: &str, uid: &str, draft: &InstanceDraft) -> Result<InstanceView> {
+        let inst = instances::update(&self.app_dir, id, uid, draft, self.total_ram_mb)?;
         Ok(view(inst, &HashMap::new(), &HashSet::new()))
     }
 
-    pub fn delete(&self, id: &str) -> Result<()> {
-        runner::remove_instance(&self.app_dir, id)
+    pub fn delete(&self, id: &str, uid: &str) -> Result<()> {
+        instances::delete(&self.app_dir, id, uid, || {
+            runner::remove_instance(&self.app_dir, id)
+        })
     }
 
     pub async fn launch(&self, id: &str, on_progress: OnProgress) -> Result<Started> {
@@ -134,11 +141,15 @@ impl Service {
     }
 
     /// Closes the instance's client like its X button does, or by force.
-    pub fn stop(&self, id: &str, force: bool) -> Result<StopOutcome> {
+    /// `expected_pid`: the client the caller saw; when another one runs now it is left alone.
+    pub fn stop(&self, id: &str, force: bool, expected_pid: Option<u32>) -> Result<StopOutcome> {
         crate::paths::check_id(id)?;
-        let Some((pid, created)) = runner::running_client(id) else {
+        let Some((pid, created)) = runner::running_client(&self.app_dir, id) else {
             return Ok(StopOutcome::NotRunning);
         };
+        if expected_pid.is_some_and(|p| p != pid) {
+            return Ok(StopOutcome::NotRunning);
+        }
         if force {
             return match procs::terminate(pid, created) {
                 Ok(true) => Ok(StopOutcome::Killed),
@@ -151,9 +162,7 @@ impl Service {
         match procs::close_windows(pid) {
             procs::Close::Sent => Ok(StopOutcome::Closing),
             procs::Close::NoWindow => Ok(StopOutcome::NoWindow),
-            procs::Close::Refused => Err(Error::Invalid(
-                "Windows no dejó pedirle al cliente que se cierre. Probá con Forzar cierre.".into(),
-            )),
+            procs::Close::Refused => Ok(StopOutcome::Refused),
         }
     }
 
@@ -187,6 +196,7 @@ fn view(
         .into_iter()
         .collect();
     InstanceView {
+        uid: inst.uid,
         id: inst.id,
         name: inst.name,
         version: inst.version,
@@ -267,9 +277,16 @@ mod tests {
         };
         let created = s.create(&draft).unwrap();
         assert_eq!(created.id, "test");
-        assert_eq!(s.stop("test", false).unwrap(), StopOutcome::NotRunning);
-        s.delete("test").unwrap();
-        assert!(s.delete("test").is_err());
+        assert_eq!(
+            s.stop("test", false, None).unwrap(),
+            StopOutcome::NotRunning
+        );
+        assert!(
+            s.delete("test", "not-its-uid").is_err(),
+            "a stale editor deletes nothing"
+        );
+        s.delete("test", &created.uid).unwrap();
+        assert!(s.delete("test", &created.uid).is_err());
         assert_eq!(s.snapshot().instances.len(), 1);
     }
 }

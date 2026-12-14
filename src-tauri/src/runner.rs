@@ -96,7 +96,7 @@ impl Claim {
             .ok_or_else(|| {
                 Error::Invalid(format!("La instancia {id} ya se está abriendo o cerrando."))
             })?;
-        match procs::scan_instance(id) {
+        match procs::scan_instance(app_dir, id) {
             procs::Scan::Found(pid, _) => {
                 return Err(Error::Invalid(format!(
                     "La instancia {id} ya está abierta (proceso {pid})."
@@ -142,8 +142,8 @@ fn recorded_alive(inst_dir: &Path) -> bool {
 }
 
 /// The client this instance has open, found by its command-line marker.
-pub fn running_client(id: &str) -> Option<(u32, u64)> {
-    procs::find_instance(id)
+pub fn running_client(app_dir: &Path, id: &str) -> Option<(u32, u64)> {
+    procs::find_instance(app_dir, id)
 }
 
 /// Deletes an instance's folder (its settings, logs and, when isolated, its own data and mods;
@@ -272,10 +272,7 @@ pub async fn launch(ctx: &Ctx, req: &Request<'_>) -> Result<Started> {
         None
     } else {
         if expiring {
-            return Err(Error::Invalid(format!(
-                "La sesión de {} venció. Abrí Lunar Client, elegí esa cuenta una vez para renovarla y volvé a abrir la instancia.",
-                session.name
-            )));
+            return Err(Error::AccountExpired(session.name.clone()));
         }
         Some(dead_port()?)
     };
@@ -308,6 +305,7 @@ pub async fn launch(ctx: &Ctx, req: &Request<'_>) -> Result<Started> {
         meta: &meta,
         version: req.version,
         instance_id,
+        marker: &procs::marker(&ctx.app_dir, instance_id),
         ram_mb: req.ram_mb,
         session: &session,
         installation_id: &installation_id,

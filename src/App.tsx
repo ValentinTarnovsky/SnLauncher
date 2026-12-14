@@ -32,8 +32,11 @@ export default function App() {
     };
   }, []);
 
-  // The dialog edits a fresh copy of the instance it opened with.
-  const editing = dialog.inst ? (view?.instances.find((i) => i.id === dialog.inst?.id) ?? dialog.inst) : null;
+  // The dialog edits a fresh copy of the instance it opened with (same uid, never a newer
+  // instance that reused its id); `gone` when it no longer exists.
+  const fresh = dialog.inst ? view?.instances.find((i) => i.uid === dialog.inst?.uid && i.id === dialog.inst?.id) : undefined;
+  const editing = dialog.inst ? (fresh ?? dialog.inst) : null;
+  const gone = Boolean(dialog.inst && view && !fresh);
 
   return (
     <div className="flex h-full flex-col">
@@ -79,6 +82,7 @@ export default function App() {
         <InstanceDialog
           open={dialog.open}
           inst={editing}
+          gone={gone}
           view={view}
           onClose={() => setDialog({ open: false, inst: null })}
         />

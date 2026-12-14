@@ -77,6 +77,8 @@ pub struct VersionView {
 /// An instance: a named way to start one version with its own RAM and files.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InstanceView {
+    /// Never reused: tells an instance apart from a later one that got the same id.
+    pub uid: String,
     pub id: String,
     pub name: String,
     pub version: String,

@@ -26,7 +26,9 @@ export function InstanceCard({
   const { launch, stop, clearError, setError } = useStore.getState();
   const client = inst.clients[0];
   const running = Boolean(client);
-  const loader = versions.find((v) => v.id === inst.version)?.loader ?? "";
+  // A running client shows what it runs: an edit made since applies on the next launch.
+  const shownVersion = client?.version ?? inst.version;
+  const loader = versions.find((v) => v.id === shownVersion)?.loader ?? "";
   const uptime = client ? now / 1000 - client.started_at : 0;
   const stuck =
     running &&
@@ -46,7 +48,7 @@ export function InstanceCard({
         <div className="min-w-0">
           <h3 className="truncate text-sm font-semibold">{inst.name}</h3>
           <p className="mt-0.5 text-xs text-text-secondary">
-            <span className="font-mono">{inst.version}</span> · {loaderLabel(loader)} · {formatRamMb(inst.ram_mb)}
+            <span className="font-mono">{shownVersion}</span> · {loaderLabel(loader)} · {formatRamMb(inst.ram_mb)}
           </p>
         </div>
         <div className="flex shrink-0">
@@ -108,13 +110,13 @@ export function InstanceCard({
               variant="ghost"
               className="flex-1"
               disabled={state.phase === "stopping" && !stuck}
-              onClick={() => void stop(inst.id, false)}
+              onClick={() => client && void stop(inst.id, false, client.pid)}
             >
               {state.phase === "stopping" ? <Loader2 size={16} className="animate-spin" /> : <Square size={16} />}
               {state.phase === "stopping" ? "Cerrando..." : "Cerrar"}
             </Button>
             {stuck && (
-              <Button variant="danger" onClick={() => void stop(inst.id, true)}>
+              <Button variant="danger" onClick={() => client && void stop(inst.id, true, client.pid)}>
                 Forzar cierre
               </Button>
             )}
