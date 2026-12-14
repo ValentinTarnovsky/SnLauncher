@@ -90,14 +90,15 @@ fn connect(dir: &Path) -> Result<(File, RuntimeFile), String> {
         }
     }
     start_app(dir)?;
-    let old_pid = before.map(|r| r.pid);
+    // A fresh app writes a new random pipe name (a PID can be reused, a pipe name is not).
+    let old_pipe = before.map(|r| r.pipe);
     let deadline = Instant::now() + START_TIMEOUT;
     while Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(300));
         let Some(rt) = read_runtime(dir) else {
             continue;
         };
-        if Some(rt.pid) == old_pid {
+        if Some(&rt.pipe) == old_pipe.as_ref() {
             continue;
         }
         if let Open::Ok(f) = open(&rt.pipe) {

@@ -124,8 +124,16 @@ async fn handle(
             match resolve(&svc, &req.params).await {
                 Ok(id) => {
                     let s = svc.clone();
-                    match tauri::async_runtime::spawn_blocking(move || s.stop(&id, force)).await {
-                        Ok(Ok(outcome)) => Response::ok(serde_json::json!({ "outcome": outcome })),
+                    let stop_id = id.clone();
+                    match tauri::async_runtime::spawn_blocking(move || {
+                        s.stop(&stop_id, force, None)
+                    })
+                    .await
+                    {
+                        Ok(Ok(outcome)) => Response::ok(serde_json::json!({
+                            "instance": id,
+                            "outcome": outcome,
+                        })),
                         Ok(Err(e)) => Response::err(e.to_string()),
                         Err(e) => Response::err(e.to_string()),
                     }
@@ -350,6 +358,7 @@ mod tests {
     #[test]
     fn names_must_be_unambiguous() {
         let inst = |id: &str, name: &str| crate::instances::Instance {
+            uid: format!("uid-{id}"),
             id: id.into(),
             name: name.into(),
             version: "1.21.11".into(),

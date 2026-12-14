@@ -188,11 +188,16 @@ pub fn launched(v: &Value) {
     );
 }
 
-pub fn stopped(inst: &str, v: &Value) {
+/// `v.instance` is the resolved id, safe to paste into the suggested command.
+pub fn stopped(v: &Value) {
+    let inst = s(&v["instance"]);
     match s(&v["outcome"]) {
         "closing" => println!("Le pedí a {inst} que se cierre; Minecraft guarda y se cierra solo."),
         "no_window" => println!(
             "{inst} no tiene ventana (trabada al cerrar o todavía arrancando). Para cerrarla igual: snl stop {inst} --force"
+        ),
+        "refused" => println!(
+            "Windows no dejó pedirle a {inst} que se cierre. Para cerrarla igual: snl stop {inst} --force"
         ),
         "killed" => println!("{inst} se cerró a la fuerza."),
         _ => println!("{inst} no está abierta."),

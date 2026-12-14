@@ -23,15 +23,15 @@ Add `--json` to any command for one JSON value on stdout.
 
 - `0` done.
 - `1` error: the message is on stderr, or `{"ok":false,"error":"..."}` on stdout with `--json`.
-- `2` wrong usage.
-- `3` `stop` found no window to close: retry with `--force` if the client must go.
+- `2` wrong usage (with `--json`: `{"ok":false,"error":"..."}` on stdout).
+- `3` `stop` found no window to close, or Windows refused: retry with `--force` if the client must go.
 
 ## JSON shapes
 
 - `status`: `{lunar:{found, official_launcher_open, accounts:[{local_id, name, active, expires_at, expired}]}, versions:[{id, loader}], instances:[...], total_ram_mb}`
 - instance: `{id, name, version, ram_mb, isolated, account, width, height, clients:[{pid, instance_id, instance_name, version, started_at, private_bytes, window}]}`. `clients` is empty while it is closed; `started_at` is Unix seconds; `private_bytes` is the commit charge, the memory SnLauncher's RAM guardian watches; `window` false means starting or stuck.
 - `launch`: `{instance, pid, account}`.
-- `stop`: `{outcome}` with `closing`, `no_window`, `killed` or `not_running`.
+- `stop`: `{instance, outcome}` with `closing`, `no_window`, `refused` (Windows refused the close request), `killed` or `not_running`.
 
 ## Good to know
 

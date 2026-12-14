@@ -11,6 +11,19 @@ const USAGE: &str = "Uso: snl <status|instances|versions|launch <instancia>|stop
 
 const AGENT_GUIDE: &str = include_str!("agent-guide.md");
 
+/// Wrong usage: exit code 2, and with `--json` still one JSON value on stdout.
+fn usage_error(json_out: bool, why: &str) -> ExitCode {
+    if json_out {
+        println!(
+            "{}",
+            json!({ "ok": false, "error": format!("{why} {USAGE}") })
+        );
+    } else {
+        eprintln!("{why}\n{USAGE}");
+    }
+    ExitCode::from(2)
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let json_out = args.iter().any(|a| a == "--json");
@@ -25,8 +38,7 @@ fn main() -> ExitCode {
         .iter()
         .find(|a| a.starts_with("--") && !["--json", "--force", "--agent"].contains(&a.as_str()))
     {
-        eprintln!("Opción desconocida: {unknown}\n{USAGE}");
-        return ExitCode::from(2);
+        return usage_error(json_out, &format!("Opción desconocida: {unknown}"));
     }
 
     let (method, params) = match words.as_slice() {
@@ -42,10 +54,7 @@ fn main() -> ExitCode {
         ["status"] | ["instances"] | ["versions"] => ("status", Value::Null),
         ["launch", inst] => ("launch", json!({ "instance": inst })),
         ["stop", inst] => ("stop", json!({ "instance": inst, "force": force })),
-        _ => {
-            eprintln!("{USAGE}");
-            return ExitCode::from(2);
-        }
+        _ => return usage_error(json_out, "Comando incompleto o desconocido."),
     };
 
     let show_progress = method == "launch";
@@ -78,11 +87,11 @@ fn main() -> ExitCode {
             "instances" => output::instances(&result),
             "versions" => output::versions(&result),
             "launch" => output::launched(&result),
-            "stop" => output::stopped(words[1], &result),
+            "stop" => output::stopped(&result),
             _ => {}
         }
     }
-    if words[0] == "stop" && result["outcome"] == "no_window" {
+    if words[0] == "stop" && (result["outcome"] == "no_window" || result["outcome"] == "refused") {
         return ExitCode::from(3);
     }
     ExitCode::SUCCESS

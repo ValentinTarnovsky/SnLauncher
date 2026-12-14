@@ -148,7 +148,10 @@ export const useStore = create<Store>((set, get) => {
     // own attempt drives the card: a second attempt the launcher rejects never touches it.
     onProgress: (p) => {
       const c = card(get(), p.instance_id);
-      if (c.phase === "idle") {
+      // A new attempt also supersedes a close still pending from before (that client is gone:
+      // the launcher only accepts a launch when the instance has no client).
+      const fresh = c.phase === "idle" || (c.phase === "stopping" && c.external !== p.attempt);
+      if (fresh) {
         patch(p.instance_id, null);
         patch(p.instance_id, { phase: "launching", progress: p, external: p.attempt });
       } else if (c.phase === "launching" && (!c.external || c.external === p.attempt)) {
