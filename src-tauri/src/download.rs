@@ -135,13 +135,15 @@ pub fn parse_index(text: &str) -> Vec<(String, String)> {
 
 /// Makes every file of `meta` present and current: artifacts, JRE, game UI and textures.
 /// `cache_dir` keeps the SHA-1 cache and the last UI and texture indexes, so a version that is
-/// complete on disk still starts without network.
+/// complete on disk still starts without network. `online` is false when `meta` came from the
+/// offline cache: cosmetic textures are then not even tried.
 pub async fn ensure_version(
     http: &reqwest::Client,
     li: &LunarInstall,
     meta: &LaunchMeta,
     raw_meta: &serde_json::Value,
     app_dir: &Path,
+    online: bool,
     on: &OnProgress,
 ) -> Result<PathBuf> {
     let cache_dir = app_dir.join("cache");
@@ -193,25 +195,32 @@ pub async fn ensure_version(
         let urls = ["url", "fallbackUrl"]
             .iter()
             .filter_map(|k| dl.get(*k).and_then(|v| v.as_str()));
-        let mut last_err = Error::Invalid("Ninguna URL de Java es confiable.".into());
-        let mut bytes = None;
-        let jre_http = jre_client()?;
-        for url in urls.filter(|u| jre_host_ok(u)) {
-            match get_bytes(&jre_http, url).await {
-                Ok(b) => {
-                    bytes = Some(b);
-                    break;
-                }
-                Err(e) => last_err = e,
-            }
-        }
-        let bytes = bytes.ok_or(last_err)?;
         let dest = java_root(li, meta)?;
         let rel = java
             .strip_prefix(&dest)
             .map_err(|_| Error::Invalid("Ruta de Java inesperada.".into()))?
             .to_path_buf();
-        install_archive(&bytes, &dest, |root| java_ok(&root.join(&rel)))?;
+        // Each candidate is installed and checked before it counts: a server that answers 200
+        // with a broken archive must not hide the fallback.
+        let mut last_err = Error::Invalid("Ninguna URL de Java es confiable.".into());
+        let mut installed = false;
+        let jre_http = jre_client()?;
+        for url in urls.filter(|u| jre_host_ok(u)) {
+            let attempt = match get_bytes(&jre_http, url).await {
+                Ok(bytes) => install_archive(&bytes, &dest, &[], |root| java_ok(&root.join(&rel))),
+                Err(e) => Err(e),
+            };
+            match attempt {
+                Ok(()) => {
+                    installed = true;
+                    break;
+                }
+                Err(e) => last_err = e,
+            }
+        }
+        if !installed {
+            return Err(last_err);
+        }
     }
 
     // 3. Game UI: source zip, then its assets. A UI folder counts as complete only with our
@@ -235,7 +244,9 @@ pub async fn ensure_version(
             ));
         }
         let listing = zip_listing(&bytes)?;
-        install_archive(&bytes, &ui_dir, |dir| {
+        // `assets` is downloaded apart from the source zip and re-verified file by file below:
+        // a repair keeps it instead of leaving the UI without assets.
+        install_archive(&bytes, &ui_dir, &["assets"], |dir| {
             if files_match(dir, &listing) {
                 Ok(())
             } else {
@@ -257,14 +268,23 @@ pub async fn ensure_version(
     }
 
     // 4. Textures (cosmetics and the like). Cosmetic only: if they cannot be updated (offline,
-    // index unavailable or damaged) the game starts with the textures already on disk.
-    let textures = match indexed(http, raw_meta, "textures", &cache_dir, "textures-index").await {
-        Ok(Some(entries)) => match to_wanted(&li.textures_dir(), entries) {
-            Ok(wanted) => fetch_all(http, &mut cache, wanted, "Actualizando texturas", on).await,
-            Err(e) => Err(e),
-        },
-        Ok(None) => Ok(()),
-        Err(e) => Err(e),
+    // index unavailable or damaged, too slow) the game starts with the textures already on disk.
+    let textures = if online {
+        let work = async {
+            match indexed(http, raw_meta, "textures", &cache_dir, "textures-index").await? {
+                Some(entries) => {
+                    let wanted = to_wanted(&li.textures_dir(), entries)?;
+                    fetch_all(http, &mut cache, wanted, "Actualizando texturas", on).await
+                }
+                None => Ok(()),
+            }
+        };
+        match tokio::time::timeout(TEXTURES_BUDGET, work).await {
+            Ok(r) => r,
+            Err(_) => Err(Error::Invalid("Texturas: tiempo agotado.".into())),
+        }
+    } else {
+        Err(Error::Invalid("Sin conexión.".into()))
     };
     if textures.is_err() {
         on(Progress {
@@ -311,6 +331,9 @@ fn java_ok(javaw: &Path) -> Result<()> {
 }
 
 const UI_MARKER: &str = ".snl-ui-complete";
+
+/// Longest a launch waits for cosmetic textures; what is not done by then is fetched next time.
+const TEXTURES_BUDGET: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// `true` when our marker is there and every file it lists has its recorded SHA-1.
 fn ui_marked_complete(dir: &Path) -> bool {
@@ -504,10 +527,16 @@ async fn fetch_all(
             Ok(Ok((path, sha1, Some(st)))) => cache.record_stamped(&path, &sha1, st),
             Ok(Ok(_)) => {}
             Ok(Err(e)) => first_err = first_err.or(Some(e)),
+            Err(e) if e.is_cancelled() => {}
             Err(e) => {
                 first_err =
                     first_err.or(Some(Error::Invalid(format!("Descarga interrumpida: {e}"))))
             }
+        }
+        // The stage fails anyway: waiting for the rest (each up to the connect timeout when the
+        // network is down) would only delay the error. Files already written stay.
+        if first_err.is_some() {
+            set.abort_all();
         }
     }
     if let Some(e) = first_err {
@@ -602,8 +631,14 @@ fn write_atomic_stamped(path: &Path, bytes: &[u8]) -> Result<Option<(u64, u128)>
 /// Extracts `bytes` (a zip) into a staging folder next to `dest`, lets `check` validate it, and
 /// only then moves it to `dest`. An interrupted install leaves no half-filled `dest`. When
 /// `dest` already exists it is kept only if it passes `check` too; an incomplete one (left by
-/// an interrupted install, ours or the official launcher's) is replaced.
-fn install_archive(bytes: &[u8], dest: &Path, check: impl Fn(&Path) -> Result<()>) -> Result<()> {
+/// an interrupted install, ours or the official launcher's) is replaced; the subfolders named in
+/// `carry` move from the replaced folder into the new one (when the archive has none of them).
+fn install_archive(
+    bytes: &[u8],
+    dest: &Path,
+    carry: &[&str],
+    check: impl Fn(&Path) -> Result<()>,
+) -> Result<()> {
     let parent = dest
         .parent()
         .ok_or_else(|| Error::Invalid("Ruta sin carpeta.".into()))?;
@@ -627,7 +662,21 @@ fn install_archive(bytes: &[u8], dest: &Path, check: impl Fn(&Path) -> Result<()
                     uuid::Uuid::new_v4().simple()
                 ));
                 std::fs::rename(dest, &old)?;
-                std::fs::rename(&staged, dest)?;
+                let moved = carry
+                    .iter()
+                    .filter(|n| old.join(n).exists() && !staged.join(n).exists())
+                    .try_for_each(|n| std::fs::rename(old.join(n), staged.join(n)))
+                    .and_then(|()| std::fs::rename(&staged, dest));
+                if let Err(e) = moved {
+                    // Put the previous folder back as it was.
+                    for n in carry {
+                        if staged.join(n).exists() && !old.join(n).exists() {
+                            let _ = std::fs::rename(staged.join(n), old.join(n));
+                        }
+                    }
+                    let _ = std::fs::rename(&old, dest);
+                    return Err(e.into());
+                }
                 let _ = std::fs::remove_dir_all(&old);
                 Ok(())
             } else {
@@ -674,7 +723,7 @@ mod tests {
         let bytes = zip_with(&[("index.html", b"<html>"), ("static/app.js", b"js")]);
         let listing = zip_listing(&bytes).unwrap();
         assert_eq!(listing.len(), 2);
-        install_archive(&bytes, &ui, |_| Ok(())).unwrap();
+        install_archive(&bytes, &ui, &[], |_| Ok(())).unwrap();
         let marker: String = listing
             .iter()
             .map(|(n, sha)| format!("{sha} {n}\n"))
@@ -792,7 +841,7 @@ mod tests {
         let dest = d.path().join("ui").join("abc");
         let bytes = zip_with(&[("index.html", b"<html>"), ("static/app.js", b"js")]);
 
-        let rejected = install_archive(&bytes, &dest, |_| Err(Error::Invalid("no".into())));
+        let rejected = install_archive(&bytes, &dest, &[], |_| Err(Error::Invalid("no".into())));
         assert!(rejected.is_err());
         assert!(!dest.exists());
         assert_eq!(
@@ -801,7 +850,7 @@ mod tests {
             "staging cleaned up"
         );
 
-        install_archive(&bytes, &dest, |s| {
+        install_archive(&bytes, &dest, &[], |s| {
             assert!(s.join("index.html").is_file());
             Ok(())
         })
@@ -825,10 +874,10 @@ mod tests {
             }
         };
         std::fs::create_dir_all(dest.join("static")).unwrap(); // interrupted install: no index.html
-        install_archive(&zip_with(&[("index.html", b"new")]), &dest, check).unwrap();
+        install_archive(&zip_with(&[("index.html", b"new")]), &dest, &[], check).unwrap();
         assert_eq!(std::fs::read(dest.join("index.html")).unwrap(), b"new");
 
-        install_archive(&zip_with(&[("index.html", b"newer")]), &dest, check).unwrap();
+        install_archive(&zip_with(&[("index.html", b"newer")]), &dest, &[], check).unwrap();
         assert_eq!(
             std::fs::read(dest.join("index.html")).unwrap(),
             b"new",
@@ -839,6 +888,36 @@ mod tests {
             1,
             "no leftovers"
         );
+    }
+
+    #[test]
+    fn repair_carries_the_named_subfolders() {
+        let d = tempfile::tempdir().unwrap();
+        let dest = d.path().join("ui").join("abc");
+        std::fs::create_dir_all(dest.join("assets").join("img")).unwrap();
+        std::fs::write(dest.join("assets").join("img").join("a.png"), b"A").unwrap();
+        std::fs::write(dest.join("stale.js"), b"old").unwrap(); // no index.html: damaged
+        let check = |p: &Path| {
+            if p.join("index.html").is_file() {
+                Ok(())
+            } else {
+                Err(Error::Invalid("incompleta".into()))
+            }
+        };
+        install_archive(
+            &zip_with(&[("index.html", b"new")]),
+            &dest,
+            &["assets"],
+            check,
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(dest.join("index.html")).unwrap(), b"new");
+        assert_eq!(
+            std::fs::read(dest.join("assets").join("img").join("a.png")).unwrap(),
+            b"A"
+        );
+        assert!(!dest.join("stale.js").exists());
+        assert_eq!(std::fs::read_dir(d.path().join("ui")).unwrap().count(), 1);
     }
 
     #[test]

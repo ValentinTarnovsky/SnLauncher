@@ -196,6 +196,7 @@ pub async fn launch(ctx: &Ctx, req: &Request<'_>) -> Result<Started> {
             &fetched.meta,
             &fetched.raw,
             &ctx.app_dir,
+            fetched.live,
             &req.on_progress,
         )
         .await?;
@@ -360,8 +361,41 @@ fn dead_port() -> Result<u16> {
 }
 
 /// Fabric Loader for a version: from a base modpack Lunar already keeps in the profile, else from
-/// the API's base modpack, downloaded and checked against its SHA-256.
+/// the API's base modpack, downloaded and checked against its SHA-256. The answer is saved per
+/// version, so an offline launch still works after Lunar replaced the profile's modpack.
 async fn fabric_loader(
+    ctx: &Ctx,
+    meta: &api::LaunchMeta,
+    version: &str,
+    major: &str,
+) -> Result<String> {
+    let saved = ctx
+        .app_dir
+        .join("cache")
+        .join(format!("fabric-loader-{version}.txt"));
+    match resolve_fabric_loader(ctx, meta, version, major).await {
+        Ok(v) => {
+            if std::fs::read_to_string(&saved).ok().as_deref() != Some(v.as_str()) {
+                download::write_atomic(&saved, v.as_bytes())?;
+            }
+            Ok(v)
+        }
+        Err(e) => match std::fs::read_to_string(&saved) {
+            Ok(v) if valid_loader_version(&v) => Ok(v),
+            _ => Err(e),
+        },
+    }
+}
+
+/// A loader version as Fabric writes them (`0.18.2`): digits, dots, and the odd `+build`.
+fn valid_loader_version(v: &str) -> bool {
+    !v.is_empty()
+        && v.len() <= 32
+        && v.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '+' | '-'))
+}
+
+async fn resolve_fabric_loader(
     ctx: &Ctx,
     meta: &api::LaunchMeta,
     version: &str,
@@ -424,6 +458,15 @@ mod tests {
         assert!(Claim::take(d.path(), "dup-test", None).is_err());
         drop(c);
         assert!(Claim::take(d.path(), "dup-test", None).is_ok());
+    }
+
+    #[test]
+    fn loader_versions_are_checked() {
+        assert!(valid_loader_version("0.18.2"));
+        assert!(valid_loader_version("0.16.14+build.1"));
+        assert!(!valid_loader_version(""));
+        assert!(!valid_loader_version("0.18 -Dx=y"));
+        assert!(!valid_loader_version("../x"));
     }
 
     #[test]
