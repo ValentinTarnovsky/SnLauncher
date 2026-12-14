@@ -1,0 +1,323 @@
+//! Builds the command line for one client and starts it.
+//!
+//! Mirrors what the official launcher runs (docs/lunar-launch.md), minus Overwolf, ads,
+//! telemetry ids and the `--ipcPort`: without it the game talks to the official launcher on
+//! its default port when that is open, which is how expired Microsoft sessions get refreshed.
+
+use crate::error::Result;
+use crate::lunar::accounts::Session;
+use crate::lunar::api::{ArtifactKind, LAUNCHER_VERSION, LaunchMeta};
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+/// JVM property that marks a client as started by SnLauncher (and by which instance).
+pub const INSTANCE_PROPERTY: &str = "snlauncher.instance";
+
+/// Everything needed to build the command line, already resolved and checked.
+pub struct Inputs<'a> {
+    pub java: &'a Path,
+    pub meta: &'a LaunchMeta,
+    pub version: &'a str,
+    pub instance_id: &'a str,
+    pub ram_mb: u32,
+    pub session: &'a Session,
+    pub installation_id: &'a str,
+    pub data_dir: &'a Path,
+    pub game_dir: &'a Path,
+    pub multiver: &'a Path,
+    pub natives_dir: &'a Path,
+    pub ui_dir: &'a Path,
+    pub assets_dir: &'a Path,
+    pub textures_dir: &'a Path,
+    pub asset_index: &'a str,
+    /// `Some` for Fabric versions.
+    pub fabric: Option<FabricInputs<'a>>,
+    pub log_config: &'a Path,
+    pub ichor_log: &'a Path,
+    pub width: u32,
+    pub height: u32,
+}
+
+pub struct FabricInputs<'a> {
+    pub loader_version: &'a str,
+    pub mods_dir: &'a Path,
+}
+
+/// A ready command: program, arguments and working directory.
+pub struct Plan {
+    pub program: PathBuf,
+    pub args: Vec<String>,
+    pub cwd: PathBuf,
+}
+
+impl Plan {
+    /// The command as one line for logs and the UI, with the access token hidden.
+    pub fn display(&self, token: &str) -> String {
+        let mut out = self.program.display().to_string();
+        for a in &self.args {
+            out.push(' ');
+            out.push_str(if !token.is_empty() && a == token {
+                "<redacted>"
+            } else {
+                a
+            });
+        }
+        out
+    }
+}
+
+fn p(path: &Path) -> String {
+    path.display().to_string()
+}
+
+pub fn build(i: &Inputs) -> Plan {
+    let class_path: Vec<&str> = i
+        .meta
+        .artifacts(ArtifactKind::ClassPath)
+        .map(|a| a.name.as_str())
+        .collect();
+    let external: Vec<&str> = i
+        .meta
+        .artifacts(ArtifactKind::ExternalFile)
+        .map(|a| a.name.as_str())
+        .collect();
+
+    let mut args: Vec<String> = i.meta.jre.extra_arguments.clone();
+    args.push(format!("-Xmx{}m", i.ram_mb));
+    args.push(format!("-D{INSTANCE_PROPERTY}={}", i.instance_id));
+    args.push(format!("-Dlunar.dataDir={}", p(i.data_dir)));
+    if let Some(f) = &i.fabric {
+        args.push(format!("-Dichor.fabric.localModPath={}", p(f.mods_dir)));
+        args.push(format!("-Dichor.fabricLoaderVersion={}", f.loader_version));
+    }
+    args.push(format!("-Djava.library.path={}", p(i.natives_dir)));
+    args.push(format!("-Dlog4j.configurationFile={}", p(i.log_config)));
+    args.push(format!("-Dichor.logsFile={}", p(i.ichor_log)));
+    args.push("-Dichor.usingIsolatedProfiles=true".into());
+    args.push("-XX:-CreateCoredumpOnCrash".into());
+    args.push("-cp".into());
+    args.push(
+        class_path
+            .iter()
+            .map(|n| p(&i.multiver.join(n)))
+            .collect::<Vec<_>>()
+            .join(";"),
+    );
+    args.push(i.meta.launch_type_data.main_class.clone());
+
+    let game: [(&str, String); 22] = [
+        ("--version", i.version.to_string()),
+        ("--launcherVersion", LAUNCHER_VERSION.to_string()),
+        (
+            "--launcherFeatureFlags",
+            r#"{"enabled":[],"disabled":[]}"#.to_string(),
+        ),
+        ("--installationId", i.installation_id.to_string()),
+        ("--launchId", uuid::Uuid::new_v4().to_string()),
+        ("--username", i.session.name.clone()),
+        ("--uuid", i.session.uuid.clone()),
+        ("--xuid", i.session.xuid.clone()),
+        ("--accessToken", i.session.access_token.clone()),
+        ("--userProperties", "{}".to_string()),
+        ("--assetIndex", i.asset_index.to_string()),
+        ("--gameDir", p(i.game_dir)),
+        ("--assetsDir", p(i.assets_dir)),
+        ("--texturesDir", p(i.textures_dir)),
+        ("--uiDir", p(i.ui_dir)),
+        ("--webosrDir", p(i.natives_dir)),
+        ("--workingDirectory", ".".to_string()),
+        ("--classpathDir", p(i.multiver)),
+        ("--width", i.width.to_string()),
+        ("--height", i.height.to_string()),
+        ("--ichorClassPath", class_path.join(",")),
+        ("--ichorExternalFiles", external.join(",")),
+    ];
+    for (k, v) in game {
+        args.push(k.to_string());
+        args.push(v);
+    }
+    Plan {
+        program: i.java.to_path_buf(),
+        args,
+        cwd: i.multiver.to_path_buf(),
+    }
+}
+
+/// log4j2 config that writes `latest.log` into `logs_dir`. Each instance gets its own file so
+/// two clients never fight over the same log.
+pub fn log4j_config(logs_dir: &Path) -> String {
+    let dir = p(logs_dir)
+        .replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('<', "&lt;");
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<Configuration status="WARN">
+    <Appenders>
+        <Console name="SysOut" target="SYSTEM_OUT">
+            <PatternLayout pattern="[%d{{HH:mm:ss}}] [%t/%level]: %msg{{nolookups}}%n"/>
+        </Console>
+        <RollingRandomAccessFile name="File" fileName="{dir}\latest.log" filePattern="{dir}\%d{{yyyy-MM-dd}}-%i.log.gz">
+            <PatternLayout pattern="[%d{{HH:mm:ss}}] [%t/%level]: %msg{{nolookups}}%n"/>
+            <Policies>
+                <TimeBasedTriggeringPolicy/>
+                <OnStartupTriggeringPolicy/>
+            </Policies>
+        </RollingRandomAccessFile>
+    </Appenders>
+    <Loggers>
+        <Root level="info">
+            <filters>
+                <MarkerFilter marker="NETWORK_PACKETS" onMatch="DENY" onMismatch="NEUTRAL"/>
+            </filters>
+            <AppenderRef ref="SysOut"/>
+            <AppenderRef ref="File"/>
+        </Root>
+    </Loggers>
+</Configuration>
+"#
+    )
+}
+
+/// Starts the client detached from SnLauncher, so closing SnLauncher never closes Minecraft.
+/// Output goes to `stdout_log`. Returns the PID.
+pub fn spawn(plan: &Plan, stdout_log: &Path) -> Result<u32> {
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    if let Some(dir) = stdout_log.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let log = std::fs::File::create(stdout_log)?;
+    let child = Command::new(&plan.program)
+        .args(&plan.args)
+        .current_dir(&plan.cwd)
+        .stdin(Stdio::null())
+        .stdout(log.try_clone()?)
+        .stderr(log)
+        .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
+        .spawn()?;
+    Ok(child.id())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lunar::api;
+
+    fn session() -> Session {
+        Session {
+            local_id: "id1".into(),
+            name: "Alpha".into(),
+            uuid: "uuid-a".into(),
+            xuid: "1111".into(),
+            access_token: "SECRET-TOKEN".into(),
+            expires_at: "2030-01-01T00:00:00.000Z".into(),
+        }
+    }
+
+    fn plan(fabric: bool) -> Plan {
+        let meta = api::parse(api::tests::SAMPLE).unwrap();
+        let s = session();
+        let root = Path::new(r"C:\L");
+        let mods = root.join("mods");
+        build(&Inputs {
+            java: &root.join("java.exe"),
+            meta: &meta,
+            version: "1.21.11",
+            instance_id: "test-1",
+            ram_mb: 2048,
+            session: &s,
+            installation_id: "inst-id",
+            data_dir: &root.join("data"),
+            game_dir: &root.join("game"),
+            multiver: &root.join("mv"),
+            natives_dir: &root.join("natives"),
+            ui_dir: &root.join("ui"),
+            assets_dir: &root.join("assets"),
+            textures_dir: &root.join("textures"),
+            asset_index: "29",
+            fabric: fabric.then(|| FabricInputs {
+                loader_version: "0.20.1",
+                mods_dir: &mods,
+            }),
+            log_config: &root.join("log4j2.xml"),
+            ichor_log: &root.join("ichor.log"),
+            width: 960,
+            height: 540,
+        })
+    }
+
+    fn value_after<'a>(args: &'a [String], key: &str) -> &'a str {
+        let i = args
+            .iter()
+            .position(|a| a == key)
+            .unwrap_or_else(|| panic!("{key} missing"));
+        &args[i + 1]
+    }
+
+    #[test]
+    fn jvm_part_follows_the_api_and_the_instance() {
+        let pl = plan(true);
+        let a = &pl.args;
+        assert_eq!(&a[..2], ["-Xflag1", "-Dlunar.webosr.url=file:index.html"]);
+        assert!(a.contains(&"-Xmx2048m".to_string()));
+        assert!(a.contains(&"-Dsnlauncher.instance=test-1".to_string()));
+        assert!(a.contains(&r"-Dichor.fabric.localModPath=C:\L\mods".to_string()));
+        assert!(a.contains(&"-Dichor.fabricLoaderVersion=0.20.1".to_string()));
+        assert_eq!(
+            value_after(a, "-cp"),
+            r"C:\L\mv\common.jar;C:\L\mv\lunar.jar"
+        );
+        let main = a
+            .iter()
+            .position(|x| x == "com.moonsworth.lunar.genesis.Genesis")
+            .unwrap();
+        assert_eq!(a[main + 1], "--version");
+        assert_eq!(pl.cwd, Path::new(r"C:\L\mv"));
+    }
+
+    #[test]
+    fn game_part_has_no_ipc_port_and_minimal_flags() {
+        let pl = plan(true);
+        let a = &pl.args;
+        assert!(
+            !a.iter()
+                .any(|x| x == "--ipcPort" || x == "--overwolfMuid" || x == "--canaryToken")
+        );
+        assert_eq!(
+            value_after(a, "--launcherFeatureFlags"),
+            r#"{"enabled":[],"disabled":[]}"#
+        );
+        assert_eq!(value_after(a, "--ichorClassPath"), "common.jar,lunar.jar");
+        assert_eq!(
+            value_after(a, "--ichorExternalFiles"),
+            "hypixel/quickplay.json"
+        );
+        assert_eq!(value_after(a, "--uiDir"), r"C:\L\ui");
+        assert_eq!(value_after(a, "--webosrDir"), r"C:\L\natives");
+        assert_eq!(value_after(a, "--assetIndex"), "29");
+        assert_eq!(value_after(a, "--username"), "Alpha");
+    }
+
+    #[test]
+    fn optifine_versions_get_no_fabric_properties() {
+        let pl = plan(false);
+        assert!(!pl.args.iter().any(|x| x.starts_with("-Dichor.fabric")));
+    }
+
+    #[test]
+    fn display_hides_the_token() {
+        let pl = plan(true);
+        let line = pl.display("SECRET-TOKEN");
+        assert!(!line.contains("SECRET-TOKEN"));
+        assert!(line.contains("--accessToken <redacted>"));
+    }
+
+    #[test]
+    fn log_config_points_at_the_instance_logs() {
+        let x = log4j_config(Path::new(r"C:\inst\logs"));
+        assert!(x.contains(r#"fileName="C:\inst\logs\latest.log""#));
+        assert!(x.contains("%d{HH:mm:ss}"));
+    }
+}

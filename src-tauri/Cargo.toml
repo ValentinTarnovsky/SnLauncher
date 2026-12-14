@@ -1,12 +1,12 @@
 [package]
 name = "snlauncher"
-version = "0.0.0"
 description = "SnLauncher: a launcher for Lunar Client's Minecraft"
-authors = ["Valentin Tarnovsky (SnDevelopment)"]
 license-file = "../LICENSE.md"
-repository = "https://github.com/ValentinTarnovsky/SnLauncher"
-edition = "2024"
-publish = false
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish.workspace = true
 
 [lib]
 # The `_lib` suffix keeps the lib name distinct from the bin name (cargo#8519 on Windows).
@@ -19,19 +19,24 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 tauri = { version = "2", features = [] }
 tauri-plugin-opener = "2"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde = { workspace = true }
+serde_json = { workspace = true }
+snl-protocol = { workspace = true }
+reqwest = { version = "0.13", features = ["json"] }
+tokio = { version = "1", features = ["net", "io-util", "sync", "time", "rt", "macros"] }
+sha1_smol = "1"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+uuid = { version = "1", features = ["v4"] }
+thiserror = "2"
+windows-sys = { version = "0.61", features = [
+  "Win32_Foundation",
+  "Win32_System_Threading",
+  "Win32_System_ProcessStatus",
+] }
+junction = "2.1.0"
 
-[lints.rust]
-unsafe_op_in_unsafe_fn = "deny"
+[dev-dependencies]
+tempfile = "3"
 
-[lints.clippy]
-all = { level = "warn", priority = -1 }
-
-# https://tauri.app/concept/size/#cargo-configuration
-[profile.release]
-codegen-units = 1
-lto = true
-opt-level = 3
-panic = "abort"
-strip = true
+[lints]
+workspace = true

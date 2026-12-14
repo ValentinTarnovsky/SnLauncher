@@ -69,6 +69,14 @@ Versions need different Java versions:
 | 1.21.11 | `fabric` | Zulu 21 | |
 | 26.2 | `fabric` | Zulu 25 | Its flags add `-XX:+UseZGC -XX:+AlwaysPreTouch`. AlwaysPreTouch touches the heap that is committed at start (`-Xms`, or the JVM default when no `-Xms` is given), not the whole `-Xmx`. The guardian must not assume either amount: it reads what is really committed. |
 
+**Builds change often.** Between the spike and the first real launch (the same day) Lunar shipped a new build: different jars and a new UI. The API always answers the newest build, and the official launcher only downloads it when it is opened. SnLauncher therefore downloads what changed itself, into the same folders (`src-tauri/src/download.rs`):
+- **Artifacts:** into `offline/multiver`.
+- **JRE zip:** into `jre/<folderChecksum>`.
+- **UI:** `ui.sourceUrl` into `ui/<sourceSha1>`, plus the UI assets.
+- **Textures.**
+
+Every file is checked by **SHA-1**. The API's `size` field is not reliable (`ul-resources.zip` matched its SHA-1 with a different size). The UI and texture indexes are text, one `name sha1 size mtime` per line, and each file is served at `baseUrl + sha1`.
+
 **Open (F6):** the version list. `GET /launcher/metadata` now returns `versions: []`, and the official launcher logs a separate "Lunar versions metadata" fetch. Until that endpoint is found, offer the versions installed in `%LC%\profiles` and let the user type a version id.
 
 ## Accounts
@@ -84,6 +92,10 @@ Versions need different Java versions:
 - **Per-instance data dir:** a folder with its own `settings/` (a copy that includes `accounts.json`), its own `profiles/<major>/` (`options.txt`, `servers.dat`, `logs/config.xml` rewritten to point at it) and **junctions** to `offline`, `jre`, `textures`, `ui`, `shared`, `sounds`, `licenses`, `cache`, `game-cache`, `jit` and `mx-cache`. The client used the copy's active account and wrote only into the copy.
 - **Removing such a folder:** delete each junction as a link (`Directory.Delete(path, false)`), never recursively. A recursive delete through a junction removes the real files.
 - **Mods:** `-Dichor.fabric.localModPath` per instance works. Lunar creates `fabric-<version>\` inside it and downloads `fabric-api` there on first start.
+
+## Closing a client
+
+`WM_CLOSE` (what the window's X sends) closes 1.21.11 in about a second. **1.8.9 closes its window but the process keeps running** with its memory (2.5 GB, no visible window, still there after 100 s). The RAM guardian must treat "client without a visible window" as hung and offer to force it closed.
 
 ## Memory at the main menu
 

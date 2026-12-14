@@ -1,5 +1,14 @@
 //! SnLauncher core: launches Lunar Client's Minecraft without the official launcher.
 
+pub mod download;
+pub mod error;
+pub mod isolation;
+pub mod launch;
+pub mod lunar;
+pub mod natives;
+pub mod procs;
+pub mod runner;
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
