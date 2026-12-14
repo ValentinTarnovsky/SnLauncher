@@ -177,6 +177,7 @@ pub async fn ensure_version(
         wanted,
         "Actualizando archivos del juego",
         on,
+        None,
     )
     .await?;
     let build_dir = store.build_dir(&mut cache, &app_dir.join("builds"), meta)?;
@@ -264,17 +265,34 @@ pub async fn ensure_version(
     if let Some(entries) = indexed(http, raw_meta, "ui/assets", &cache_dir, "ui-index").await? {
         let assets = ui_dir.join("assets");
         let wanted = to_wanted(&assets, entries)?;
-        fetch_all(http, &mut cache, wanted, "Actualizando la interfaz", on).await?;
+        fetch_all(
+            http,
+            &mut cache,
+            wanted,
+            "Actualizando la interfaz",
+            on,
+            None,
+        )
+        .await?;
     }
 
     // 4. Textures (cosmetics and the like). Cosmetic only: if they cannot be updated (offline,
     // index unavailable or damaged, too slow) the game starts with the textures already on disk.
     let textures = if online {
+        let deadline = std::time::Instant::now() + TEXTURES_BUDGET;
         let work = async {
             match indexed(http, raw_meta, "textures", &cache_dir, "textures-index").await? {
                 Some(entries) => {
                     let wanted = to_wanted(&li.textures_dir(), entries)?;
-                    fetch_all(http, &mut cache, wanted, "Actualizando texturas", on).await
+                    fetch_all(
+                        http,
+                        &mut cache,
+                        wanted,
+                        "Actualizando texturas",
+                        on,
+                        Some(deadline),
+                    )
+                    .await
                 }
                 None => Ok(()),
             }
@@ -480,17 +498,31 @@ fn to_wanted(dir: &Path, (base, entries): (String, Vec<(String, String)>)) -> Re
         .collect()
 }
 
+/// Downloads every file of `wanted` that is missing or different. With a `deadline`, checking
+/// the files on disk (which hashes them when the cache does not know them) stops there too,
+/// and yields now and then so a surrounding timeout can fire.
 async fn fetch_all(
     http: &reqwest::Client,
     cache: &mut HashCache,
     wanted: Vec<Wanted>,
     stage: &'static str,
     on: &OnProgress,
+    deadline: Option<std::time::Instant>,
 ) -> Result<()> {
-    let todo: Vec<Wanted> = wanted
-        .into_iter()
-        .filter(|w| cache.sha1_of(&w.path).as_deref() != Some(w.sha1.as_str()))
-        .collect();
+    let mut todo: Vec<Wanted> = Vec::new();
+    for (i, w) in wanted.into_iter().enumerate() {
+        if let Some(d) = deadline {
+            if std::time::Instant::now() >= d {
+                return Err(Error::Invalid(format!("{stage}: tiempo agotado.")));
+            }
+            if i % 64 == 63 {
+                tokio::task::yield_now().await;
+            }
+        }
+        if cache.sha1_of(&w.path).as_deref() != Some(w.sha1.as_str()) {
+            todo.push(w);
+        }
+    }
     let total = todo.len();
     if total == 0 {
         return Ok(());
@@ -523,6 +555,7 @@ async fn fetch_all(
     }
     let mut first_err = None;
     while let Some(r) = set.join_next().await {
+        let had_error = first_err.is_some();
         match r {
             Ok(Ok((path, sha1, Some(st)))) => cache.record_stamped(&path, &sha1, st),
             Ok(Ok(_)) => {}
@@ -534,8 +567,9 @@ async fn fetch_all(
             }
         }
         // The stage fails anyway: waiting for the rest (each up to the connect timeout when the
-        // network is down) would only delay the error. Files already written stay.
-        if first_err.is_some() {
+        // network is down) would only delay the error. Files already written stay. Abort once,
+        // at the first failure; the loop then only drains the cancelled tasks.
+        if !had_error && first_err.is_some() {
             set.abort_all();
         }
     }
@@ -664,7 +698,7 @@ fn install_archive(
                 std::fs::rename(dest, &old)?;
                 let moved = carry
                     .iter()
-                    .filter(|n| old.join(n).exists() && !staged.join(n).exists())
+                    .filter(|n| old.join(n).is_dir() && !staged.join(n).exists())
                     .try_for_each(|n| std::fs::rename(old.join(n), staged.join(n)))
                     .and_then(|()| std::fs::rename(&staged, dest));
                 if let Err(e) = moved {

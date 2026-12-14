@@ -373,18 +373,35 @@ async fn fabric_loader(
         .app_dir
         .join("cache")
         .join(format!("fabric-loader-{version}.txt"));
+    // The saved answer belongs to one base modpack revision: reused only for that same one.
+    let revision = meta
+        .base_modpack
+        .as_ref()
+        .and_then(|p| p.hash.as_deref())
+        .unwrap_or("none")
+        .to_lowercase();
     match resolve_fabric_loader(ctx, meta, version, major).await {
         Ok(v) => {
-            if std::fs::read_to_string(&saved).ok().as_deref() != Some(v.as_str()) {
-                download::write_atomic(&saved, v.as_bytes())?;
+            let line = format!("{revision} {v}");
+            if std::fs::read_to_string(&saved).ok().as_deref() != Some(line.as_str()) {
+                download::write_atomic(&saved, line.as_bytes())?;
             }
             Ok(v)
         }
-        Err(e) => match std::fs::read_to_string(&saved) {
-            Ok(v) if valid_loader_version(&v) => Ok(v),
-            _ => Err(e),
+        Err(e) => match std::fs::read_to_string(&saved)
+            .ok()
+            .and_then(|t| saved_loader(&t, &revision))
+        {
+            Some(v) => Ok(v),
+            None => Err(e),
         },
     }
+}
+
+/// The loader in a saved `<revision> <loader>` line, when it is for `revision`.
+fn saved_loader(text: &str, revision: &str) -> Option<String> {
+    let (rev, v) = text.trim().split_once(' ')?;
+    (rev == revision && valid_loader_version(v)).then(|| v.to_string())
 }
 
 /// A loader version as Fabric writes them (`0.18.2`): digits, dots, and the odd `+build`.
@@ -458,6 +475,21 @@ mod tests {
         assert!(Claim::take(d.path(), "dup-test", None).is_err());
         drop(c);
         assert!(Claim::take(d.path(), "dup-test", None).is_ok());
+    }
+
+    #[test]
+    fn saved_loader_needs_the_same_revision() {
+        assert_eq!(
+            saved_loader("abc 0.18.2\n", "abc").as_deref(),
+            Some("0.18.2")
+        );
+        assert_eq!(saved_loader("abc 0.18.2", "def"), None);
+        assert_eq!(
+            saved_loader("0.18.2", "abc"),
+            None,
+            "old format without revision"
+        );
+        assert_eq!(saved_loader("abc ../x", "abc"), None);
     }
 
     #[test]
