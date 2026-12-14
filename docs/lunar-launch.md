@@ -1,0 +1,90 @@
+# How Lunar Client's Minecraft is launched
+
+Findings of the F1 spike (2026-12-14, Lunar launcher 3.8.7, game 1.21.11). Everything here was observed on a real install by launching the game with our own command line. Paths use `%LC%` for `%USERPROFILE%\.lunarclient`.
+
+## Summary
+
+| Question | Answer |
+|---|---|
+| Does the game start from our own command line? | **Yes.** It reaches the main menu and connects online. |
+| Is the launcher IPC (`--ipcPort`) required? | **No** to start and play. **Yes** to refresh an expired Microsoft token and to add accounts in game (see below). |
+| Which account does the game use? | The **active account stored in `accounts.json` of its data dir**, not `--username` / `--accessToken`. |
+| Can two clients run at once? | **Yes.** The only clash is the shared `latest.log`; a per-instance log4j config fixes it. |
+| Per-instance isolation? | **Yes**, with a per-instance `-Dlunar.dataDir` that has its own `settings/` and `profiles/` and junctions to the heavy shared folders. |
+| Do other versions work through the launch API? | **Yes** for 1.21.11 (`fabric`), 1.8.9 (`lunar`) and 26.2 (`fabric`). |
+| Minimal feature flags? | `{"enabled":[],"disabled":[]}` works: no Overwolf, no ads. |
+| Quick play (`--quickPlayMultiplayer`)? | Accepted (not in "ignored arguments"), but no connection was seen against a dead address. Verify against a real server in F4. |
+
+## Command line
+
+```
+<jre>\bin\javaw.exe
+  <jre.extraArguments from the launch API>
+  -Xmx<ram>m
+  -Dlunar.dataDir=<data dir>
+  -Dichor.fabric.localModPath=<instance mods dir>
+  -Djava.library.path=<natives dir>
+  -Dichor.fabricLoaderVersion=<loader version>
+  -Dlog4j.configurationFile=<instance log4j config>
+  -Dichor.logsFile=<instance ichor-boot.log>
+  -Dichor.usingIsolatedProfiles=true
+  -XX:-CreateCoredumpOnCrash
+  -cp <CLASS_PATH artifacts joined with ;>
+  com.moonsworth.lunar.genesis.Genesis
+  --version <id> --launcherVersion <x> --launcherFeatureFlags {"enabled":[],"disabled":[]}
+  --installationId <id> --launchId <uuid>
+  --username <name> --uuid <uuid> --xuid <xuid> --accessToken <token> --userProperties {}
+  --assetIndex <n> --gameDir <dir> --assetsDir %LC%\shared\assets --texturesDir %LC%\textures
+  --uiDir %LC%\ui\<sha> --webosrDir <natives dir> --workingDirectory . --classpathDir %LC%\offline\multiver
+  --width <w> --height <h>
+  --ichorClassPath <CLASS_PATH names joined with ,> --ichorExternalFiles <EXTERNAL_FILE names joined with ,>
+```
+
+- The process working directory is `%LC%\offline\multiver` (`-XX:FlightRecorderOptions=repository=jfr` is relative to it).
+- Omit `--ipcPort` so the game falls back to the official launcher's IPC (port 28190) when it is open. See "Accounts".
+- Leave out `--overwolfMuid`, `--canaryToken` and `--sentryTraceId`. The game starts fine without them.
+- Never log `--accessToken`: show it as `<redacted>`.
+
+## Launch API
+
+`POST https://api.lunarclientprod.com/launcher/launch` with a JSON body:
+
+```json
+{ "hwid": "0", "installation_id": "<uuid>", "os": "win32", "arch": "x64", "os_release": "10.0.x",
+  "launcher_version": "3.8.7-ow", "branch": "master", "launch_type": "OFFLINE",
+  "version": "1.21.11", "module": "fabric" }
+```
+
+The response holds:
+- **`launchTypeData`:** `mainClass` and `artifacts`. Each artifact has `name`, `sha1`, `url`, `differentialUrl`, `type`, `size` and `mtime`. `type` is `CLASS_PATH`, `NATIVES` or `EXTERNAL_FILE`.
+- **`jre`:** `download.url` (a zip), `folderChecksum` (the `%LC%\jre\<folderChecksum>` folder), `executablePathInArchive` and `extraArguments` (the JVM flags).
+- **Assets:** `textures`, `ui` and `licenses`.
+- **`baseModpack`:** only on fabric versions.
+
+Versions need different Java versions:
+
+| Version | Module | JRE | Notes |
+|---|---|---|---|
+| 1.8.9 | `lunar` | Zulu 17 | OptiFine artifact on the class path |
+| 1.21.11 | `fabric` | Zulu 21 | |
+| 26.2 | `fabric` | Zulu 25 | Its flags add `-XX:+UseZGC -XX:+AlwaysPreTouch`. AlwaysPreTouch commits the whole heap at start, which the RAM guardian must expect. |
+
+**Open (F6):** the version list. `GET /launcher/metadata` now returns `versions: []`, and the official launcher logs a separate "Lunar versions metadata" fetch. Until that endpoint is found, offer the versions installed in `%LC%\profiles` and let the user type a version id.
+
+## Accounts
+
+- `%LC%\settings\game\accounts.json` holds every account: Minecraft access token, expiry, Microsoft refresh token and profile. `activeAccountLocalId` names the active one.
+- At start the game loads that file and sets **its active account** as the session, whatever `--username` / `--accessToken` say. The command-line token only feeds vanilla's first requests; an expired one there gives a harmless 401.
+- **Refreshing an expired token** goes through the launcher IPC (`[LC Microsoft Auth] No launcher open` when there is none). With the official launcher open, the game refreshed the token by itself.
+- **Side effect:** when the official launcher refreshes an account over IPC, it writes the new token to the real `accounts.json` **and makes that account active there**. SnLauncher must snapshot `activeAccountLocalId` before such a launch and restore it afterwards, without touching the tokens.
+
+## Several clients and isolation
+
+- **Same data dir:** two clients ran at once with no problem from `settings/game.lock`. The second could not rotate the shared `latest.log`.
+- **Per-instance data dir:** a folder with its own `settings/` (a copy that includes `accounts.json`), its own `profiles/<major>/` (`options.txt`, `servers.dat`, `logs/config.xml` rewritten to point at it) and **junctions** to `offline`, `jre`, `textures`, `ui`, `shared`, `sounds`, `licenses`, `cache`, `game-cache`, `jit` and `mx-cache`. The client used the copy's active account and wrote only into the copy.
+- **Removing such a folder:** delete each junction as a link (`Directory.Delete(path, false)`), never recursively. A recursive delete through a junction removes the real files.
+- **Mods:** `-Dichor.fabric.localModPath` per instance works. Lunar creates `fabric-<version>\` inside it and downloads `fabric-api` there on first start.
+
+## Memory at the main menu
+
+About 3.5 GB private bytes per 1.21.11 client with `-Xmx2048m`, so the off-heap part is about 1.5 GB at idle. The guardian's thresholds (Xmx + 3 / + 6 / + 8 GB) leave room for that.
