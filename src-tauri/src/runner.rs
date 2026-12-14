@@ -1,9 +1,16 @@
 //! One launch, start to finish: version data, checks, account, isolation, command, process.
+//!
+//! Accounts: SnLauncher never writes Lunar's `accounts.json`. An instance that uses Lunar's
+//! active account talks to the official launcher (when open) to refresh it; refreshing the
+//! account that is already active changes nothing else. An isolated instance that starts with
+//! another account gets a dead IPC port, so the official launcher can never make that account
+//! active behind the user's back; if its token expired, the user refreshes it once in Lunar.
 
 use crate::download::{self, OnProgress};
 use crate::error::{Error, Result};
 use crate::isolation;
 use crate::launch::{self, FabricInputs, Inputs};
+use crate::lock::{FileLock, lock_path};
 use crate::lunar::accounts::{self, Accounts};
 use crate::lunar::api;
 use crate::lunar::install::{self, LunarInstall};
@@ -59,7 +66,7 @@ pub struct Request<'a> {
     pub on_progress: OnProgress,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Started {
     pub pid: u32,
     pub created: u64,
@@ -68,129 +75,43 @@ pub struct Started {
     pub stdout_log: PathBuf,
     /// Account the game starts with (the active one of the accounts file it reads).
     pub account: String,
-    /// Watcher that undoes an account switch made by the official launcher; `Some` only for
-    /// isolated instances whose account differs from Lunar's active one. A short-lived caller
-    /// (the CLI, the dev example) must join it; the app just keeps running.
-    pub guard: Option<std::thread::JoinHandle<()>>,
 }
 
-/// One preparation at a time inside this process: two launches needing the same new files
-/// would otherwise download, extract and link them at the same moment.
+/// One preparation at a time inside this process; files shared with other processes are
+/// guarded by the per-build and per-natives file locks.
 static PREPARE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// Instances being started right now (between the first check and the spawned process).
-static STARTING: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-
-/// Holds an instance until dropped: an exclusive lock file shared by every SnLauncher process
-/// (app, CLI, dev example), plus an in-process list for the same process.
+/// Holds an instance until dropped: a lock file shared by every SnLauncher process (app, CLI,
+/// dev tools), kept outside the instance folder so removing the folder never fights it.
 pub struct Claim {
-    id: String,
-    _lock: crate::lock::FileLock,
+    _lock: FileLock,
 }
 
 impl Claim {
-    pub fn take(app_dir: &Path, id: &str, inst_dir: &Path) -> Result<Self> {
-        let busy = || Error::Invalid(format!("La instancia {id} ya se está abriendo o cerrando."));
-        std::fs::create_dir_all(inst_dir)?;
-        {
-            let starting = STARTING.lock().expect("not poisoned");
-            if starting.iter().any(|s| s == id) {
-                return Err(busy());
-            }
+    pub fn take(app_dir: &Path, id: &str) -> Result<Self> {
+        let lock = FileLock::try_acquire(&lock_path(app_dir, &format!("instance-{id}")))
+            .ok_or_else(|| {
+                Error::Invalid(format!("La instancia {id} ya se está abriendo o cerrando."))
+            })?;
+        if let Some((pid, _)) = procs::find_instance(id) {
+            return Err(Error::Invalid(format!(
+                "La instancia {id} ya está abierta (proceso {pid})."
+            )));
         }
-        // Kept outside the instance folder so removing the folder never fights the lock.
-        let lock = crate::lock::FileLock::try_acquire(&crate::lock::lock_path(
-            app_dir,
-            &format!("instance-{id}"),
-        ))
-        .ok_or_else(busy)?;
-        match running_state(inst_dir) {
-            Running::No => {}
-            Running::Yes(..) => {
-                return Err(Error::Invalid(format!(
-                    "La instancia {id} ya está abierta."
-                )));
-            }
-            Running::Unknown => {
-                return Err(Error::Invalid(format!(
-                    "No puedo confirmar si la instancia {id} sigue abierta. Si está cerrada, borrá {}.",
-                    inst_dir.join(RUNNING_FILE).display()
-                )));
-            }
-        }
-        let mut starting = STARTING.lock().expect("not poisoned");
-        if starting.iter().any(|s| s == id) {
-            return Err(busy());
-        }
-        starting.push(id.to_string());
-        Ok(Self {
-            id: id.to_string(),
-            _lock: lock,
-        })
+        Ok(Self { _lock: lock })
     }
 }
 
-impl Drop for Claim {
-    fn drop(&mut self) {
-        STARTING
-            .lock()
-            .expect("not poisoned")
-            .retain(|s| s != &self.id);
-    }
+/// The client this instance has open, found by its command-line marker.
+pub fn running_client(id: &str) -> Option<(u32, u64)> {
+    procs::find_instance(id)
 }
 
 /// Deletes an isolated instance's folder, refusing while a client of it is open or starting.
 pub fn remove_instance(ctx: &Ctx, id: &str) -> Result<()> {
     let dir = ctx.instance_dir(id)?;
-    if !dir.exists() {
-        return Ok(());
-    }
-    let _claim = Claim::take(&ctx.app_dir, id, &dir)?;
+    let _claim = Claim::take(&ctx.app_dir, id)?;
     isolation::remove(&dir)
-}
-
-const RUNNING_FILE: &str = "running.json";
-
-/// Whether this instance has a client open, as far as can be verified.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Running {
-    No,
-    Yes(u32, u64),
-    /// `running.json` is unreadable or the process cannot be checked: assume it may be open.
-    Unknown,
-}
-
-/// What `running.json` says, checked against the live process.
-pub fn running_state(inst_dir: &Path) -> Running {
-    let text = match std::fs::read_to_string(inst_dir.join(RUNNING_FILE)) {
-        Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Running::No,
-        Err(_) => return Running::Unknown,
-    };
-    let parsed = serde_json::from_str::<serde_json::Value>(&text)
-        .ok()
-        .and_then(|v| {
-            Some((
-                u32::try_from(v.get("pid")?.as_u64()?).ok()?,
-                v.get("created")?.as_u64()?,
-            ))
-        });
-    let Some((pid, created)) = parsed else {
-        return Running::Unknown;
-    };
-    match procs::state(pid, created) {
-        procs::State::Alive => Running::Yes(pid, created),
-        procs::State::Gone => Running::No,
-        procs::State::Unknown => Running::Unknown,
-    }
-}
-
-/// PID and creation time of the client this instance has open, if it is still the same process.
-pub fn running_client(inst_dir: &Path) -> Option<(u32, u64)> {
-    match running_state(inst_dir) {
-        Running::Yes(pid, created) => Some((pid, created)),
-        _ => None,
-    }
 }
 
 pub async fn launch(ctx: &Ctx, req: &Request<'_>) -> Result<Started> {
@@ -204,8 +125,7 @@ pub async fn launch(ctx: &Ctx, req: &Request<'_>) -> Result<Started> {
         ));
     }
     let inst_dir = ctx.instance_dir(instance_id)?;
-    let _claim = Claim::take(&ctx.app_dir, instance_id, &inst_dir)?;
-    accounts::recover_backup(&li.accounts_path());
+    let _claim = Claim::take(&ctx.app_dir, instance_id)?;
 
     let account_id = match req.account {
         Some(name) => {
@@ -250,7 +170,6 @@ pub async fn launch(ctx: &Ctx, req: &Request<'_>) -> Result<Started> {
                 missing: missing.join(", "),
             });
         }
-
         let natives_dir = natives::ensure(&fetched.meta, &build_dir, &ctx.app_dir.join("natives"))?;
         let fabric_loader = match loader {
             Loader::Fabric => Some(fabric_loader(ctx, &fetched.meta, req.version, &major).await?),
@@ -291,11 +210,28 @@ pub async fn launch(ctx: &Ctx, req: &Request<'_>) -> Result<Started> {
             req.account.unwrap_or(id)
         )));
     }
-    if accounts::is_expired(&session.expires_at, &accounts::iso_in(120))
-        && !install::official_launcher_open()
-    {
-        return Err(Error::SessionExpired(session.name.clone()));
-    }
+
+    // Is this Lunar's active account? Then the official launcher may refresh it (harmless).
+    // Otherwise keep the official launcher out with a dead IPC port.
+    let lunar_active = Accounts::read(&li.accounts_path())
+        .ok()
+        .and_then(|a| a.active_id().map(str::to_string));
+    let uses_lunar_active = lunar_active.as_deref() == Some(session.local_id.as_str());
+    let expiring = accounts::is_expired(&session.expires_at, &accounts::iso_in(120));
+    let ipc_port = if uses_lunar_active {
+        if expiring && !install::official_launcher_open() {
+            return Err(Error::SessionExpired(session.name.clone()));
+        }
+        None
+    } else {
+        if expiring {
+            return Err(Error::Invalid(format!(
+                "La sesión de {} venció. Abrí Lunar Client, elegí esa cuenta una vez para renovarla y volvé a abrir la instancia.",
+                session.name
+            )));
+        }
+        Some(dead_port()?)
+    };
 
     // Logs: isolated instances in their profile, the others in the instance folder, so two
     // clients never write the same latest.log.
@@ -316,7 +252,6 @@ pub async fn launch(ctx: &Ctx, req: &Request<'_>) -> Result<Started> {
     if fabric_loader.is_some() {
         std::fs::create_dir_all(&mods_dir)?;
     }
-    let loader_version = fabric_loader;
 
     let java = li.java(&meta)?;
     let ui_dir = li.ui_dir(&meta)?;
@@ -338,7 +273,7 @@ pub async fn launch(ctx: &Ctx, req: &Request<'_>) -> Result<Started> {
         assets_dir: &li.assets_dir(),
         textures_dir: &li.textures_dir(),
         asset_index: &asset_index,
-        fabric: loader_version.as_deref().map(|v| FabricInputs {
+        fabric: fabric_loader.as_deref().map(|v| FabricInputs {
             loader_version: v,
             mods_dir: &mods_dir,
         }),
@@ -346,31 +281,8 @@ pub async fn launch(ctx: &Ctx, req: &Request<'_>) -> Result<Started> {
         ichor_log: &logs_dir.join("ichor-boot.log"),
         width: req.width,
         height: req.height,
+        ipc_port,
     });
-
-    // When the official launcher refreshes this account's token it also makes it active in
-    // Lunar's real file (docs/lunar-launch.md). Watch for exactly that and undo it.
-    let guard = if req.isolated {
-        Accounts::read(&li.accounts_path()).ok().and_then(|real| {
-            let current = real.active_id()?.to_string();
-            let original = guards::begin(current, &session.local_id);
-            (original != session.local_id)
-                .then(|| {
-                    guard_active_account(
-                        li.accounts_path(),
-                        session.local_id.clone(),
-                        original,
-                        real.expires_at(&session.local_id),
-                    )
-                })
-                .or_else(|| {
-                    guards::end(&session.local_id);
-                    None
-                })
-        })
-    } else {
-        None
-    };
 
     let stdout_log = inst_dir.join("logs").join("stdout.log");
     let mut child = launch::spawn(&plan, &stdout_log)?;
@@ -390,20 +302,19 @@ pub async fn launch(ctx: &Ctx, req: &Request<'_>) -> Result<Started> {
             stdout_log.display()
         )));
     };
-    let record = serde_json::json!({ "pid": pid, "created": created }).to_string();
-    if let Err(e) = download::write_atomic(&inst_dir.join(RUNNING_FILE), record.as_bytes()) {
-        // Never leave a client SnLauncher cannot track.
-        let _ = child.kill();
-        return Err(e);
-    }
     Ok(Started {
         pid,
         created,
         command: plan.display(&session.access_token),
         stdout_log,
         account: session.name,
-        guard,
     })
+}
+
+/// A local TCP port nobody listens on: bound, read, released.
+fn dead_port() -> Result<u16> {
+    let l = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+    Ok(l.local_addr()?.port())
 }
 
 /// Fabric Loader for a version: from a base modpack Lunar already keeps in the profile, else from
@@ -460,296 +371,23 @@ pub fn minecraft_dir() -> PathBuf {
         .join(".minecraft")
 }
 
-/// Account guards running at the same time share Lunar's ORIGINAL active account: a guard that
-/// starts while another one runs must not take a temporary switch as the account to restore.
-mod guards {
-    use std::sync::Mutex;
-
-    struct State {
-        original: Option<String>,
-        /// Accounts watched by running guards (an instance account can be watched twice).
-        watched: Vec<String>,
-    }
-
-    static STATE: Mutex<State> = Mutex::new(State {
-        original: None,
-        watched: Vec::new(),
-    });
-
-    /// Registers a guard for `instance_account` and returns the account to restore. While
-    /// other guards run, a current active account that one of them watches is the temporary
-    /// switch of a refresh, so the shared original is kept; any other account is a deliberate
-    /// choice and becomes the new original.
-    pub fn begin(current_active: String, instance_account: &str) -> String {
-        let mut s = STATE.lock().expect("not poisoned");
-        let temporary = s.watched.contains(&current_active);
-        if s.watched.is_empty() || s.original.is_none() || !temporary {
-            s.original = Some(current_active);
-        }
-        s.watched.push(instance_account.to_string());
-        s.original.clone().expect("set above")
-    }
-
-    /// A guard saw Lunar's active account change without a refresh: if it is not an account
-    /// some guard watches, it is the user's choice and becomes the account to restore.
-    pub fn observe(active: &str) {
-        let mut s = STATE.lock().expect("not poisoned");
-        if !s.watched.is_empty() && !s.watched.iter().any(|w| w == active) {
-            s.original = Some(active.to_string());
-        }
-    }
-
-    /// The account to restore right now (a later deliberate choice wins over an old snapshot).
-    pub fn original() -> Option<String> {
-        STATE.lock().expect("not poisoned").original.clone()
-    }
-
-    pub fn end(instance_account: &str) {
-        let mut s = STATE.lock().expect("not poisoned");
-        if let Some(i) = s.watched.iter().position(|w| w == instance_account) {
-            s.watched.remove(i);
-        }
-        if s.watched.is_empty() {
-            s.original = None;
-        }
-    }
-}
-
-/// For three minutes, watches Lunar's real `accounts.json`. Acts only on the signature of a
-/// refresh by the official launcher: `instance_account` got a new token AND became active.
-/// Then it puts `previous` back as active (only if that account still exists).
-fn guard_active_account(
-    path: PathBuf,
-    instance_account: String,
-    previous: String,
-    baseline_expiry: Option<String>,
-) -> std::thread::JoinHandle<()> {
-    std::thread::spawn(move || {
-        for _ in 0..90 {
-            std::thread::sleep(Duration::from_secs(2));
-            let target = guards::original().unwrap_or_else(|| previous.clone());
-            if let Some(GuardStep::Done) = guard_step(
-                &path,
-                &instance_account,
-                &target,
-                baseline_expiry.as_deref(),
-            ) {
-                break;
-            }
-        }
-        guards::end(&instance_account);
-    })
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum GuardStep {
-    /// Nothing happened yet, or the file is busy: keep watching.
-    Wait,
-    /// Restored, or a refresh happened that needs no fix: stop.
-    Done,
-}
-
-/// One check, done while holding the file open with no sharing: nobody else can read, write,
-/// rename or delete `accounts.json` between our read and our write, so no update of Lunar's is
-/// lost. If someone else has it open, the open fails and we try again on the next tick.
-fn guard_step(
-    path: &Path,
-    instance_account: &str,
-    previous: &str,
-    baseline_expiry: Option<&str>,
-) -> Option<GuardStep> {
-    use std::io::{Read, Seek, SeekFrom, Write};
-    use std::os::windows::fs::OpenOptionsExt;
-    let Ok(mut f) = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .share_mode(0)
-        .open(path)
-    else {
-        return Some(GuardStep::Wait);
-    };
-    let mut text = String::new();
-    f.read_to_string(&mut text).ok()?;
-    let acc = Accounts::parse(&text).ok()?;
-    let refreshed = acc.expires_at(instance_account).as_deref() != baseline_expiry;
-    if !refreshed {
-        if let Some(active) = acc.active_id() {
-            guards::observe(active);
-        }
-        return Some(GuardStep::Wait);
-    }
-    if acc.active_id() != Some(instance_account) || !acc.contains(previous) {
-        return Some(GuardStep::Done);
-    }
-    let fixed = accounts::replace_active_in_text(&text, previous).ok()?;
-    // Crash safety: a full copy of the original sits next to the file until the new text is
-    // on disk; `accounts::recover_backup` puts it back if the write was cut short.
-    let backup = accounts::backup_path(path);
-    let mut b = std::fs::File::create(&backup).ok()?;
-    b.write_all(text.as_bytes()).ok()?;
-    b.sync_all().ok()?;
-    drop(b);
-    f.seek(SeekFrom::Start(0)).ok()?;
-    f.write_all(fixed.as_bytes()).ok()?;
-    f.set_len(fixed.len() as u64).ok()?;
-    f.sync_all().ok()?;
-    let _ = std::fs::remove_file(&backup);
-    Some(GuardStep::Done)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const REAL: &str = r#"{"activeAccountLocalId":"aaaa1111","accounts":{
-      "aaaa1111":{"accessToken":"a","accessTokenExpiresAt":"2030-01-01T00:00:00.000Z","minecraftProfile":{"id":"u1","name":"Alpha"}},
-      "bbbb2222":{"accessToken":"b","accessTokenExpiresAt":"2020-01-01T00:00:00.000Z","minecraftProfile":{"id":"u2","name":"Beta"}}}}"#;
-
-    fn file(text: &str) -> (tempfile::TempDir, PathBuf) {
-        let d = tempfile::tempdir().unwrap();
-        let p = d.path().join("accounts.json");
-        std::fs::write(&p, text).unwrap();
-        (d, p)
-    }
-
-    #[test]
-    fn guard_ignores_a_plain_switch_without_refresh() {
-        let (_d, p) = file(&REAL.replace(
-            r#""activeAccountLocalId":"aaaa1111""#,
-            r#""activeAccountLocalId":"bbbb2222""#,
-        ));
-        let step = guard_step(&p, "bbbb2222", "aaaa1111", Some("2020-01-01T00:00:00.000Z"));
-        assert_eq!(step, Some(GuardStep::Wait));
-        assert!(
-            std::fs::read_to_string(&p)
-                .unwrap()
-                .contains(r#""activeAccountLocalId":"bbbb2222""#)
-        );
-    }
-
-    #[test]
-    fn guard_restores_after_a_refresh_switch() {
-        let refreshed = REAL
-            .replace(
-                r#""activeAccountLocalId":"aaaa1111""#,
-                r#""activeAccountLocalId":"bbbb2222""#,
-            )
-            .replace("2020-01-01T00:00:00.000Z", "2031-01-01T00:00:00.000Z");
-        let (_d, p) = file(&refreshed);
-        let step = guard_step(&p, "bbbb2222", "aaaa1111", Some("2020-01-01T00:00:00.000Z"));
-        assert_eq!(step, Some(GuardStep::Done));
-        let after = std::fs::read_to_string(&p).unwrap();
-        assert!(after.contains(r#""activeAccountLocalId":"aaaa1111""#));
-        assert!(
-            after.contains("2031-01-01T00:00:00.000Z"),
-            "the fresh token stays"
-        );
-    }
-
-    #[test]
-    fn guard_waits_while_someone_else_has_the_file_open() {
-        let refreshed = REAL
-            .replace(
-                r#""activeAccountLocalId":"aaaa1111""#,
-                r#""activeAccountLocalId":"bbbb2222""#,
-            )
-            .replace("2020-01-01T00:00:00.000Z", "2031-01-01T00:00:00.000Z");
-        let (_d, p) = file(&refreshed);
-        let held = {
-            use std::os::windows::fs::OpenOptionsExt;
-            std::fs::OpenOptions::new()
-                .read(true)
-                .share_mode(0)
-                .open(&p)
-                .unwrap()
-        };
-        assert_eq!(
-            guard_step(&p, "bbbb2222", "aaaa1111", Some("2020-01-01T00:00:00.000Z")),
-            Some(GuardStep::Wait)
-        );
-        drop(held);
-        assert_eq!(
-            guard_step(&p, "bbbb2222", "aaaa1111", Some("2020-01-01T00:00:00.000Z")),
-            Some(GuardStep::Done)
-        );
-    }
-
-    #[test]
-    fn overlapping_guards_share_the_original_account() {
-        // B starts while A is active; Lunar switches to B for a refresh; D starts: keep A.
-        let first = guards::begin("acc-a".into(), "acc-b");
-        let second = guards::begin("acc-b".into(), "acc-d");
-        assert_eq!((first.as_str(), second.as_str()), ("acc-a", "acc-a"));
-        // The user picks C by hand; E starts: C is a deliberate choice and becomes the original.
-        assert_eq!(guards::begin("acc-c".into(), "acc-e"), "acc-c");
-        guards::end("acc-b");
-        guards::end("acc-d");
-        guards::end("acc-e");
-        assert_eq!(guards::begin("acc-z".into(), "acc-y"), "acc-z");
-        // While watching, the user switches to W by hand: W becomes the target.
-        guards::observe("acc-w");
-        assert_eq!(guards::original().as_deref(), Some("acc-w"));
-        // A switch to a watched account (a refresh in progress) does not count.
-        guards::observe("acc-y");
-        assert_eq!(guards::original().as_deref(), Some("acc-w"));
-        guards::end("acc-y");
-    }
-
     #[test]
     fn a_claimed_instance_cannot_be_claimed_twice() {
         let d = tempfile::tempdir().unwrap();
-        let c = Claim::take(d.path(), "dup-test", d.path()).unwrap();
-        assert!(Claim::take(d.path(), "dup-test", d.path()).is_err());
+        let c = Claim::take(d.path(), "dup-test").unwrap();
+        assert!(Claim::take(d.path(), "dup-test").is_err());
         drop(c);
-        assert!(Claim::take(d.path(), "dup-test", d.path()).is_ok());
+        assert!(Claim::take(d.path(), "dup-test").is_ok());
     }
 
     #[test]
-    fn running_file_must_match_a_live_process() {
-        let d = tempfile::tempdir().unwrap();
-        assert!(running_client(d.path()).is_none());
-        let me = crate::procs::query(std::process::id()).unwrap();
-        std::fs::write(
-            d.path().join(RUNNING_FILE),
-            format!(
-                r#"{{"pid":{},"created":{}}}"#,
-                std::process::id(),
-                me.created
-            ),
-        )
-        .unwrap();
-        assert_eq!(
-            running_client(d.path()),
-            Some((std::process::id(), me.created))
-        );
-        std::fs::write(
-            d.path().join(RUNNING_FILE),
-            format!(r#"{{"pid":{},"created":1}}"#, std::process::id()),
-        )
-        .unwrap();
-        assert!(
-            running_client(d.path()).is_none(),
-            "PID reused by another process"
-        );
-        assert!(Claim::take(d.path(), "running-test", d.path()).is_ok());
-        std::fs::write(d.path().join(RUNNING_FILE), "{not json").unwrap();
-        assert_eq!(running_state(d.path()), Running::Unknown);
-        assert!(
-            Claim::take(d.path(), "running-test2", d.path()).is_err(),
-            "fail closed"
-        );
-    }
-
-    #[test]
-    fn guard_stops_when_refresh_kept_the_active_account() {
-        let (_d, p) = file(&REAL.replace("2020-01-01T00:00:00.000Z", "2031-01-01T00:00:00.000Z"));
-        assert_eq!(
-            guard_step(&p, "bbbb2222", "aaaa1111", Some("2020-01-01T00:00:00.000Z")),
-            Some(GuardStep::Done)
-        );
-        assert_eq!(
-            std::fs::read_to_string(&p).unwrap(),
-            REAL.replace("2020-01-01T00:00:00.000Z", "2031-01-01T00:00:00.000Z")
-        );
+    fn dead_port_has_no_listener() {
+        let port = dead_port().unwrap();
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        assert!(std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_err());
     }
 }

@@ -123,6 +123,29 @@ pub fn is_same(pid: u32, created: u64) -> bool {
     query(pid).is_some_and(|p| p.created == created)
 }
 
+/// The running client started for instance `id`: a process whose command line carries
+/// `-Dsnlauncher.instance=<id>`. This is the ground truth for "is this instance open", and it
+/// still works when SnLauncher was closed or crashed after starting the client.
+pub fn find_instance(id: &str) -> Option<(u32, u64)> {
+    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+    let marker = format!("-D{}={id}", crate::launch::INSTANCE_PROPERTY);
+    let Ok(mut sys) = System::new() else {
+        return None;
+    };
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        true,
+        ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always),
+    );
+    sys.processes().values().find_map(|p| {
+        if !p.cmd().iter().any(|a| a.to_str() == Some(marker.as_str())) {
+            return None;
+        }
+        let pid = p.pid().as_u32();
+        query(pid).map(|info| (pid, info.created))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -144,6 +167,7 @@ mod tests {
         child.wait().unwrap();
         assert!(query(pid).is_none());
         drop(child);
+        assert!(find_instance("no-such-instance-xyz").is_none());
         assert_ne!(state(pid, 1), State::Alive);
     }
 }

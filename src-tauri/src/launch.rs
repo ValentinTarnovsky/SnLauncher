@@ -40,6 +40,10 @@ pub struct Inputs<'a> {
     pub ichor_log: &'a Path,
     pub width: u32,
     pub height: u32,
+    /// `Some(port)`: the game talks to that IPC port instead of the official launcher's.
+    /// SnLauncher passes a dead port to keep the official launcher out of instances that use
+    /// an account other than Lunar's active one (see docs/lunar-launch.md, Accounts).
+    pub ipc_port: Option<u16>,
 }
 
 pub struct FabricInputs<'a> {
@@ -139,6 +143,10 @@ pub fn build(i: &Inputs) -> Plan {
     for (k, v) in game {
         args.push(k.to_string());
         args.push(v);
+    }
+    if let Some(port) = i.ipc_port {
+        args.push("--ipcPort".into());
+        args.push(port.to_string());
     }
     Plan {
         program: i.java.to_path_buf(),
@@ -250,6 +258,7 @@ mod tests {
             ichor_log: &root.join("ichor.log"),
             width: 960,
             height: 540,
+            ipc_port: None,
         })
     }
 

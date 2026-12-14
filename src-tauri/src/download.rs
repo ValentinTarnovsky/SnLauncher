@@ -77,6 +77,12 @@ impl HashCache {
         Some(sha)
     }
 
+    /// Records the SHA-1 of a file with the stamp it had when we verified it.
+    pub fn record_stamped(&mut self, file: &Path, sha1: &str, (len, mtime): (u64, u128)) {
+        self.entries
+            .insert(file.display().to_string(), (len, mtime, sha1.to_string()));
+    }
+
     /// Records the SHA-1 of a file we just wrote ourselves (already verified).
     pub fn record(&mut self, file: &Path, sha1: &str) {
         if let Some((len, mtime)) = stamp(file) {
@@ -208,11 +214,13 @@ pub async fn ensure_version(
         install_archive(&bytes, &dest, |root| java_ok(&root.join(&rel)))?;
     }
 
-    // 3. Game UI: source zip, then its assets.
+    // 3. Game UI: source zip, then its assets. A UI folder counts as complete only with our
+    // marker, which lists every file of the source zip; one without it (made by the official
+    // launcher, or interrupted) is checked against the zip and replaced if anything is missing.
     let ui_dir = li.ui_dir(meta)?;
-    if !ui_dir.join("index.html").is_file() {
+    if !ui_marked_complete(&ui_dir) {
         on(Progress {
-            stage: "Descargando la interfaz de Lunar",
+            stage: "Verificando la interfaz de Lunar",
             done: 0,
             total: 1,
         });
@@ -226,15 +234,24 @@ pub async fn ensure_version(
                 "La interfaz descargada no coincide con su sha1.".into(),
             ));
         }
-        install_archive(&bytes, &ui_dir, |staged| {
-            if staged.join("index.html").is_file() {
+        let listing = zip_listing(&bytes)?;
+        install_archive(&bytes, &ui_dir, |dir| {
+            if listing.iter().all(|(name, size)| {
+                join_under(dir, name)
+                    .ok()
+                    .and_then(|p| std::fs::metadata(p).ok())
+                    .is_some_and(|m| m.len() == *size)
+            }) {
                 Ok(())
             } else {
-                Err(Error::Invalid(
-                    "La interfaz descargada está incompleta.".into(),
-                ))
+                Err(Error::Invalid("La interfaz está incompleta.".into()))
             }
         })?;
+        let marker: String = listing
+            .iter()
+            .map(|(n, sz)| format!("{sz} {n}\n"))
+            .collect();
+        write_atomic(&ui_dir.join(UI_MARKER), marker.as_bytes())?;
     }
     if let Some(entries) = indexed(http, raw_meta, "ui/assets", &cache_dir, "ui-index").await? {
         let assets = ui_dir.join("assets");
@@ -246,7 +263,18 @@ pub async fn ensure_version(
     if let Some(entries) = indexed(http, raw_meta, "textures", &cache_dir, "textures-index").await?
     {
         let wanted = to_wanted(&li.textures_dir(), entries)?;
-        fetch_all(http, &mut cache, wanted, "Actualizando texturas", on).await?;
+        // Cosmetic only: if they cannot be updated (offline, for example) the game starts with
+        // the textures already on disk.
+        if fetch_all(http, &mut cache, wanted, "Actualizando texturas", on)
+            .await
+            .is_err()
+        {
+            on(Progress {
+                stage: "Texturas sin actualizar (se usan las que ya hay)",
+                done: 0,
+                total: 0,
+            });
+        }
     }
 
     cache.save(&cache_file)?;
@@ -283,6 +311,40 @@ fn java_ok(javaw: &Path) -> Result<()> {
     } else {
         Err(bad())
     }
+}
+
+const UI_MARKER: &str = ".snl-ui-complete";
+
+/// `true` when our marker is there and every file it lists has its recorded size.
+fn ui_marked_complete(dir: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(dir.join(UI_MARKER)) else {
+        return false;
+    };
+    !text.is_empty()
+        && text.lines().all(|l| match l.split_once(' ') {
+            Some((size, name)) => size.parse::<u64>().ok().is_some_and(|sz| {
+                join_under(dir, name)
+                    .ok()
+                    .and_then(|p| std::fs::metadata(p).ok())
+                    .is_some_and(|m| m.len() == sz)
+            }),
+            None => false,
+        })
+}
+
+/// Names and sizes of the files in a zip.
+fn zip_listing(bytes: &[u8]) -> Result<Vec<(String, u64)>> {
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes))?;
+    let mut out = Vec::new();
+    for i in 0..zip.len() {
+        let e = zip.by_index(i)?;
+        if e.is_file()
+            && let Some(name) = e.enclosed_name()
+        {
+            out.push((name.to_string_lossy().replace('\\', "/"), e.size()));
+        }
+    }
+    Ok(out)
 }
 
 fn java_root(li: &LunarInstall, meta: &LaunchMeta) -> Result<PathBuf> {
@@ -399,7 +461,6 @@ async fn fetch_all(
     if total == 0 {
         return Ok(());
     }
-    let recorded = todo.clone();
     on(Progress {
         stage,
         done: 0,
@@ -429,7 +490,8 @@ async fn fetch_all(
     let mut first_err = None;
     while let Some(r) = set.join_next().await {
         match r {
-            Ok(Ok(())) => {}
+            Ok(Ok((path, sha1, Some(st)))) => cache.record_stamped(&path, &sha1, st),
+            Ok(Ok(_)) => {}
             Ok(Err(e)) => first_err = first_err.or(Some(e)),
             Err(e) => {
                 first_err =
@@ -440,13 +502,15 @@ async fn fetch_all(
     if let Some(e) = first_err {
         return Err(e);
     }
-    for w in &recorded {
-        cache.record(&w.path, &w.sha1);
-    }
     Ok(())
 }
 
-async fn fetch_one(http: &reqwest::Client, w: &Wanted) -> Result<()> {
+/// Downloads, verifies and writes one file; returns the path, SHA-1 and the file's stamp taken
+/// right after our own write, so the cache never pairs our checksum with someone else's file.
+async fn fetch_one(
+    http: &reqwest::Client,
+    w: &Wanted,
+) -> Result<(PathBuf, String, Option<(u64, u128)>)> {
     let bytes = get_bytes(http, &w.url).await?;
     if sha1_bytes(&bytes) != w.sha1 {
         return Err(Error::Invalid(format!(
@@ -454,7 +518,8 @@ async fn fetch_one(http: &reqwest::Client, w: &Wanted) -> Result<()> {
             file_label(&w.path)
         )));
     }
-    write_atomic(&w.path, &bytes)
+    write_atomic(&w.path, &bytes)?;
+    Ok((w.path.clone(), w.sha1.clone(), stamp(&w.path)))
 }
 
 fn file_label(p: &Path) -> String {
@@ -583,6 +648,24 @@ fn extract_zip(bytes: &[u8], dest: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn ui_marker_detects_missing_files() {
+        let d = tempfile::tempdir().unwrap();
+        let ui = d.path().join("ui");
+        let bytes = zip_with(&[("index.html", b"<html>"), ("static/app.js", b"js")]);
+        let listing = zip_listing(&bytes).unwrap();
+        assert_eq!(listing.len(), 2);
+        install_archive(&bytes, &ui, |_| Ok(())).unwrap();
+        let marker: String = listing
+            .iter()
+            .map(|(n, sz)| format!("{sz} {n}\n"))
+            .collect();
+        std::fs::write(ui.join(UI_MARKER), marker).unwrap();
+        assert!(ui_marked_complete(&ui));
+        std::fs::remove_file(ui.join("static").join("app.js")).unwrap();
+        assert!(!ui_marked_complete(&ui));
+    }
 
     #[test]
     fn sha256_matches_a_known_value() {

@@ -59,10 +59,6 @@ async fn main() {
             if args.iter().any(|a| a == "--show-command") {
                 println!("{}", s.command);
             }
-            if let Some(g) = s.guard {
-                println!("watching Lunar's active account for 3 minutes...");
-                let _ = g.join();
-            }
         }
         Err(e) => {
             eprintln!("error: {e}");

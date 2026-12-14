@@ -2,7 +2,7 @@
 //!
 //! The game logs in with the ACTIVE account of the `accounts.json` in its data dir, whatever the
 //! command line says (docs/lunar-launch.md). Isolated instances get their own copy of the file,
-//! merged from Lunar's before each launch.
+//! merged from Lunar's before each launch. SnLauncher never writes Lunar's own file.
 
 use crate::error::{Error, Result};
 use serde_json::Value;
@@ -162,81 +162,6 @@ impl Accounts {
     }
 }
 
-/// Rewrites only the value of `activeAccountLocalId` in Lunar's own file text, so the rest of
-/// the file stays byte for byte as Lunar wrote it.
-pub fn replace_active_in_text(text: &str, new_id: &str) -> Result<String> {
-    const KEY: &str = "\"activeAccountLocalId\"";
-    let bad = || Error::Invalid("accounts.json con un formato inesperado".into());
-    let k = text.find(KEY).ok_or_else(bad)?;
-    if text[k + KEY.len()..].contains(KEY) {
-        return Err(bad());
-    }
-    let after = k + KEY.len();
-    let colon = after + text[after..].find(':').ok_or_else(bad)?;
-    let open = colon + 1 + text[colon + 1..].find('"').ok_or_else(bad)?;
-    if !text[colon + 1..open].trim().is_empty() {
-        return Err(bad());
-    }
-    let close = open + 1 + text[open + 1..].find('"').ok_or_else(bad)?;
-    if !new_id
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '-')
-    {
-        return Err(bad());
-    }
-    Ok(format!("{}{}{}", &text[..open + 1], new_id, &text[close..]))
-}
-
-/// Where the guard keeps a full copy of Lunar's file while it rewrites it.
-pub fn backup_path(path: &Path) -> std::path::PathBuf {
-    let mut name = path
-        .file_name()
-        .map(|n| n.to_os_string())
-        .unwrap_or_default();
-    name.push(".snl-backup");
-    path.with_file_name(name)
-}
-
-/// If a rewrite of Lunar's `accounts.json` was cut short, puts the saved copy back. A backup
-/// next to a file that still parses is just stale and is removed.
-pub fn recover_backup(path: &Path) {
-    use std::io::{Read, Seek, SeekFrom, Write};
-    use std::os::windows::fs::OpenOptionsExt;
-    let backup = backup_path(path);
-    let Ok(saved) = std::fs::read_to_string(&backup) else {
-        return;
-    };
-    // Same exclusive access as the guard: nobody can write the file while we decide.
-    let Ok(mut f) = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .share_mode(0)
-        .open(path)
-    else {
-        return; // busy (Lunar is using it): try again on the next launch
-    };
-    let mut current = String::new();
-    if f.read_to_string(&mut current).is_err() {
-        return;
-    }
-    if Accounts::parse(&current).is_ok() {
-        drop(f);
-        let _ = std::fs::remove_file(&backup); // the rewrite finished: the backup is stale
-        return;
-    }
-    if Accounts::parse(&saved).is_err() {
-        return;
-    }
-    let restored = f.seek(SeekFrom::Start(0)).is_ok()
-        && f.write_all(saved.as_bytes()).is_ok()
-        && f.set_len(saved.len() as u64).is_ok()
-        && f.sync_all().is_ok();
-    drop(f);
-    if restored {
-        let _ = std::fs::remove_file(&backup);
-    }
-}
-
 /// Compares ISO-8601 UTC timestamps by their `YYYY-MM-DDTHH:MM:SS` prefix.
 pub fn is_expired(expires_at: &str, now_iso: &str) -> bool {
     let n = 19;
@@ -337,35 +262,6 @@ mod tests {
             copy.session(Some("aaaa1111")).unwrap().access_token,
             "tok-a"
         );
-    }
-
-    #[test]
-    fn replace_active_keeps_the_rest_of_the_text() {
-        let out = replace_active_in_text(FIXTURE, "bbbb2222").unwrap();
-        assert_eq!(out.len(), FIXTURE.len());
-        assert_eq!(Accounts::parse(&out).unwrap().active_id(), Some("bbbb2222"));
-        assert_eq!(
-            out.replace("\"bbbb2222\",\"accounts\"", "\"aaaa1111\",\"accounts\""),
-            FIXTURE
-        );
-        assert!(replace_active_in_text(FIXTURE, "bad\"id").is_err());
-        assert!(replace_active_in_text("{}", "x").is_err());
-    }
-
-    #[test]
-    fn a_cut_short_rewrite_is_recovered_from_the_backup() {
-        let d = tempfile::tempdir().unwrap();
-        let p = d.path().join("accounts.json");
-        std::fs::write(&p, &FIXTURE[..40]).unwrap(); // truncated by a crash
-        std::fs::write(backup_path(&p), FIXTURE).unwrap();
-        recover_backup(&p);
-        assert_eq!(std::fs::read_to_string(&p).unwrap(), FIXTURE);
-        assert!(!backup_path(&p).exists());
-
-        std::fs::write(backup_path(&p), "old").unwrap(); // stale backup next to a good file
-        recover_backup(&p);
-        assert_eq!(std::fs::read_to_string(&p).unwrap(), FIXTURE);
-        assert!(!backup_path(&p).exists());
     }
 
     #[test]

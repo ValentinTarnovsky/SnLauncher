@@ -90,7 +90,10 @@ Every file is checked by **SHA-1**. The API's `size` field is not reliable (`ul-
 - `%LC%\settings\game\accounts.json` holds every account: Minecraft access token, expiry, Microsoft refresh token and profile. `activeAccountLocalId` names the active one.
 - At start the game loads that file and sets **its active account** as the session, whatever `--username` / `--accessToken` say. The command-line token only feeds vanilla's first requests; an expired one there gives a harmless 401.
 - **Refreshing an expired token** goes through the launcher IPC (`[LC Microsoft Auth] No launcher open` when there is none). With the official launcher open, the game refreshed the token by itself.
-- **Side effect:** when the official launcher refreshes an account over IPC, it writes the new token to the real `accounts.json` **and makes that account active there**. SnLauncher must snapshot `activeAccountLocalId` before such a launch and restore it afterwards, without touching the tokens.
+- **Side effect:** when the official launcher refreshes an account over IPC, it writes the new token to the real `accounts.json` **and makes that account active there**.
+- **SnLauncher's policy:** it never writes Lunar's `accounts.json`.
+  - A client that uses Lunar's active account keeps the official launcher's IPC (no `--ipcPort`). Refreshing the account that is already active changes nothing else.
+  - An isolated instance that starts with another account gets `--ipcPort` pointing at a port nobody listens on, so the official launcher can never switch Lunar's active account behind the user's back. If that account's token expired, the user refreshes it once in Lunar Client.
 
 ## Several clients and isolation
 
