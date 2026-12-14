@@ -196,6 +196,7 @@ pub async fn launch(ctx: &Ctx, req: &Request<'_>) -> Result<Started> {
             &fetched.meta,
             &fetched.raw,
             &ctx.app_dir,
+            fetched.live,
             &req.on_progress,
         )
         .await?;
@@ -360,8 +361,58 @@ fn dead_port() -> Result<u16> {
 }
 
 /// Fabric Loader for a version: from a base modpack Lunar already keeps in the profile, else from
-/// the API's base modpack, downloaded and checked against its SHA-256.
+/// the API's base modpack, downloaded and checked against its SHA-256. The answer is saved per
+/// version, so an offline launch still works after Lunar replaced the profile's modpack.
 async fn fabric_loader(
+    ctx: &Ctx,
+    meta: &api::LaunchMeta,
+    version: &str,
+    major: &str,
+) -> Result<String> {
+    let saved = ctx
+        .app_dir
+        .join("cache")
+        .join(format!("fabric-loader-{version}.txt"));
+    // The saved answer belongs to one base modpack revision: reused only for that same one.
+    let revision = meta
+        .base_modpack
+        .as_ref()
+        .and_then(|p| p.hash.as_deref())
+        .unwrap_or("none")
+        .to_lowercase();
+    match resolve_fabric_loader(ctx, meta, version, major).await {
+        Ok(v) => {
+            let line = format!("{revision} {v}");
+            if std::fs::read_to_string(&saved).ok().as_deref() != Some(line.as_str()) {
+                download::write_atomic(&saved, line.as_bytes())?;
+            }
+            Ok(v)
+        }
+        Err(e) => match std::fs::read_to_string(&saved)
+            .ok()
+            .and_then(|t| saved_loader(&t, &revision))
+        {
+            Some(v) => Ok(v),
+            None => Err(e),
+        },
+    }
+}
+
+/// The loader in a saved `<revision> <loader>` line, when it is for `revision`.
+fn saved_loader(text: &str, revision: &str) -> Option<String> {
+    let (rev, v) = text.trim().split_once(' ')?;
+    (rev == revision && valid_loader_version(v)).then(|| v.to_string())
+}
+
+/// A loader version as Fabric writes them (`0.18.2`): digits, dots, and the odd `+build`.
+fn valid_loader_version(v: &str) -> bool {
+    !v.is_empty()
+        && v.len() <= 32
+        && v.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '+' | '-'))
+}
+
+async fn resolve_fabric_loader(
     ctx: &Ctx,
     meta: &api::LaunchMeta,
     version: &str,
@@ -424,6 +475,30 @@ mod tests {
         assert!(Claim::take(d.path(), "dup-test", None).is_err());
         drop(c);
         assert!(Claim::take(d.path(), "dup-test", None).is_ok());
+    }
+
+    #[test]
+    fn saved_loader_needs_the_same_revision() {
+        assert_eq!(
+            saved_loader("abc 0.18.2\n", "abc").as_deref(),
+            Some("0.18.2")
+        );
+        assert_eq!(saved_loader("abc 0.18.2", "def"), None);
+        assert_eq!(
+            saved_loader("0.18.2", "abc"),
+            None,
+            "old format without revision"
+        );
+        assert_eq!(saved_loader("abc ../x", "abc"), None);
+    }
+
+    #[test]
+    fn loader_versions_are_checked() {
+        assert!(valid_loader_version("0.18.2"));
+        assert!(valid_loader_version("0.16.14+build.1"));
+        assert!(!valid_loader_version(""));
+        assert!(!valid_loader_version("0.18 -Dx=y"));
+        assert!(!valid_loader_version("../x"));
     }
 
     #[test]
