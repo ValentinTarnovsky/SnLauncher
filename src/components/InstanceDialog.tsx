@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Trash2 } from "lucide-react";
 import type { AppView, InstanceDraft, InstanceView, UiError } from "../lib/api";
 import { formatRamMb, loaderLabel } from "../lib/format";
@@ -16,6 +16,10 @@ const SIZES = [
   [1920, 1080],
 ] as const;
 
+function maxRamOf(view: AppView): number {
+  return Math.max(MIN_RAM_MB, Math.min(MAX_RAM_MB, Math.floor(view.total_ram_mb / STEP_MB) * STEP_MB));
+}
+
 function draftOf(inst: InstanceView | null, view: AppView): InstanceDraft {
   if (inst) {
     return {
@@ -31,7 +35,7 @@ function draftOf(inst: InstanceView | null, view: AppView): InstanceDraft {
   return {
     name: "",
     version: view.versions.find((v) => v.id === "1.21.11")?.id ?? view.versions[0]?.id ?? "",
-    ram_mb: 4096,
+    ram_mb: Math.min(4096, maxRamOf(view)),
     isolated: true,
     account: null,
     width: 1280,
@@ -66,13 +70,17 @@ export function InstanceDialog({
     // Only when the dialog opens: later refreshes of `view` must not wipe what is being typed.
   }, [open, inst?.id]);
 
-  const maxRam = Math.max(MIN_RAM_MB, Math.min(MAX_RAM_MB, Math.floor(view.total_ram_mb / STEP_MB) * STEP_MB));
+  const maxRam = maxRamOf(view);
   const running = (inst?.clients.length ?? 0) > 0;
   const set = (p: Partial<InstanceDraft>) => setDraft((d) => ({ ...d, ...p }));
   const sizeKey = `${draft.width}x${draft.height}`;
   const knownSize = SIZES.some(([w, h]) => `${w}x${h}` === sizeKey);
 
+  // Enter in a field submits the form too: one save at a time, never while deleting.
+  const inFlight = useRef(false);
   const submit = async () => {
+    if (inFlight.current || confirmDelete) return;
+    inFlight.current = true;
     setBusy(true);
     setError(null);
     try {
@@ -81,12 +89,14 @@ export function InstanceDialog({
     } catch (e) {
       setError(e as UiError);
     } finally {
+      inFlight.current = false;
       setBusy(false);
     }
   };
 
   const doDelete = async () => {
-    if (!inst) return;
+    if (!inst || inFlight.current) return;
+    inFlight.current = true;
     setBusy(true);
     setError(null);
     try {
@@ -96,6 +106,7 @@ export function InstanceDialog({
       setError(e as UiError);
       setConfirmDelete(false);
     } finally {
+      inFlight.current = false;
       setBusy(false);
     }
   };
@@ -109,9 +120,8 @@ export function InstanceDialog({
         confirmDelete ? (
           <>
             <p className="flex-1 text-xs text-text-secondary">
-              {inst?.isolated
-                ? "Se borran sus opciones, servers, mods y logs propios. Los archivos de Lunar no se tocan."
-                : "Se borran sus logs y ajustes de SnLauncher. Los archivos y mods de Lunar no se tocan."}
+              Se borra toda la carpeta de la instancia: sus logs y, si alguna vez tuvo carpeta propia, sus
+              opciones, servers y mods. Los archivos y mods de Lunar no se tocan.
             </p>
             <Button variant="ghost" size="sm" onClick={() => setConfirmDelete(false)} disabled={busy}>
               Cancelar

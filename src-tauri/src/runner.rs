@@ -64,6 +64,9 @@ pub struct Request<'a> {
     pub height: u32,
     /// Download progress, for the UI (stage label and counts).
     pub on_progress: OnProgress,
+    /// The instance's saved settings: once the instance is claimed this file must still exist,
+    /// so a launch never revives an instance deleted a moment before.
+    pub config: Option<&'a Path>,
 }
 
 #[derive(Debug, Clone)]
@@ -166,6 +169,9 @@ pub async fn launch(ctx: &Ctx, req: &Request<'_>) -> Result<Started> {
     }
     let inst_dir = ctx.instance_dir(instance_id)?;
     let _claim = Claim::take(&ctx.app_dir, instance_id, Some(&inst_dir))?;
+    if req.config.is_some_and(|f| !f.is_file()) {
+        return Err(Error::UnknownInstance(instance_id.into()));
+    }
 
     let account_id = match req.account {
         Some(name) => {

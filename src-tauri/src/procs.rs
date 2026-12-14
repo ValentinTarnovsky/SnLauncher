@@ -147,10 +147,18 @@ pub enum Scan {
     Unsure,
 }
 
+/// A client found by its instance marker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Running {
+    pub pid: u32,
+    pub created: u64,
+    /// The `--version` it was started with (an edit of the instance does not change it).
+    pub version: Option<String>,
+}
+
 /// Every process carrying an instance marker, read in one pass.
 struct Snapshot {
-    /// Instance id -> (pid, creation time).
-    found: HashMap<String, (u32, u64)>,
+    found: HashMap<String, Running>,
     /// Some Java process (or one carrying a marker) could not be read: a client may hide there.
     unsure: bool,
 }
@@ -186,9 +194,22 @@ fn snapshot() -> Option<Snapshot> {
             continue;
         };
         let pid = p.pid().as_u32();
+        let version = p
+            .cmd()
+            .windows(2)
+            .find(|w| w[0].to_str() == Some("--version"))
+            .and_then(|w| w[1].to_str())
+            .map(str::to_string);
         match query(pid) {
             Some(info) => {
-                found.insert(id.to_string(), (pid, info.created));
+                found.insert(
+                    id.to_string(),
+                    Running {
+                        pid,
+                        created: info.created,
+                        version,
+                    },
+                );
             }
             None => unsure = true,
         }
@@ -204,14 +225,14 @@ pub fn scan_instance(id: &str) -> Scan {
         return Scan::Unsure;
     };
     match s.found.get(id) {
-        Some(&(pid, created)) => Scan::Found(pid, created),
+        Some(r) => Scan::Found(r.pid, r.created),
         None if s.unsure => Scan::Unsure,
         None => Scan::NotFound,
     }
 }
 
 /// Every running client started by SnLauncher, by instance id (best effort, for display).
-pub fn running_instances() -> HashMap<String, (u32, u64)> {
+pub fn running_instances() -> HashMap<String, Running> {
     snapshot().map(|s| s.found).unwrap_or_default()
 }
 
@@ -241,32 +262,56 @@ pub fn pids_with_windows() -> HashSet<u32> {
     top_windows().into_iter().map(|(_, pid)| pid).collect()
 }
 
+/// What asking a client to close did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Close {
+    /// At least one of its windows got the request.
+    Sent,
+    /// It has no visible window to ask.
+    NoWindow,
+    /// It has windows but Windows refused every request (a client running elevated, say).
+    Refused,
+}
+
 /// Asks `pid` to close the way the window's X button does (Minecraft saves first).
-/// `false` when it has no visible window to ask.
-pub fn close_windows(pid: u32) -> bool {
-    let mut any = false;
+pub fn close_windows(pid: u32) -> Close {
+    let (mut found, mut sent) = (false, false);
     for (hwnd, owner) in top_windows() {
         if owner == pid {
+            found = true;
             // SAFETY: posting to a window that closed in the meantime just fails.
-            unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) };
-            any = true;
+            sent |= unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) } != 0;
         }
     }
-    any
+    match (found, sent) {
+        (_, true) => Close::Sent,
+        (false, _) => Close::NoWindow,
+        (true, false) => Close::Refused,
+    }
 }
 
 /// Ends the process `pid` only if it is still the one started at `created`; identity and
-/// termination use the same handle, so a reused PID is never hit.
-pub fn terminate(pid: u32, created: u64) -> bool {
+/// termination use the same handle, so a reused PID is never hit. `Ok(true)` ended it,
+/// `Ok(false)` that process is gone already, `Err` Windows refused.
+pub fn terminate(pid: u32, created: u64) -> std::io::Result<bool> {
     let Some(h) = Handle::open_with(pid, PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION)
     else {
-        return false;
+        let err = std::io::Error::last_os_error();
+        // ERROR_INVALID_PARAMETER: no such process.
+        return if err.raw_os_error() == Some(87) {
+            Ok(false)
+        } else {
+            Err(err)
+        };
     };
     if info(&h).is_none_or(|i| i.created != created) {
-        return false;
+        return Ok(false);
     }
     // SAFETY: valid handle opened with PROCESS_TERMINATE.
-    unsafe { TerminateProcess(h.0, 1) != 0 }
+    if unsafe { TerminateProcess(h.0, 1) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(true)
 }
 
 /// FILETIME ticks (100 ns since 1601) to Unix seconds.
@@ -307,7 +352,7 @@ mod tests {
         assert_ne!(scan_instance("no-such-instance-xyz"), Scan::Found(0, 0));
         assert_ne!(state(pid, 1), State::Alive);
         assert!(
-            !terminate(pid, 1),
+            !terminate(pid, 1).unwrap_or(false),
             "never ends a process it cannot identify"
         );
     }
@@ -333,7 +378,7 @@ mod tests {
         let seen = (0..40).find_map(|_| {
             running_instances()
                 .get("snl-test-marker")
-                .copied()
+                .map(|r| (r.pid, r.created))
                 .or_else(|| {
                     std::thread::sleep(std::time::Duration::from_millis(50));
                     None
@@ -342,8 +387,8 @@ mod tests {
         let (found_pid, created) = seen.expect("marker seen");
         assert_eq!(found_pid, pid);
         assert_eq!(scan_instance("snl-test-marker"), Scan::Found(pid, created));
-        assert!(!terminate(pid, created + 1));
-        assert!(terminate(pid, created));
+        assert!(!terminate(pid, created + 1).unwrap());
+        assert!(terminate(pid, created).unwrap());
         child.wait().unwrap();
     }
 

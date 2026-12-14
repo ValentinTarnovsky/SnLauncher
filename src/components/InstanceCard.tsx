@@ -1,5 +1,5 @@
 import { FolderOpen, Loader2, Play, Settings2, Square, X } from "lucide-react";
-import { api, type ClientView, type InstanceView, type VersionView } from "../lib/api";
+import { api, asUiError, type ClientView, type InstanceView, type VersionView } from "../lib/api";
 import { formatBytes, formatRamMb, formatUptime, loaderLabel, progressLabel } from "../lib/format";
 import { useStore, type CardState } from "../store";
 import { Button, IconButton, StatusDot } from "./ui";
@@ -23,7 +23,7 @@ export function InstanceCard({
   onEdit: () => void;
 }) {
   const state: CardState = useStore((s) => s.cards[inst.id]) ?? { phase: "idle" };
-  const { launch, stop, clearError } = useStore.getState();
+  const { launch, stop, clearError, setError } = useStore.getState();
   const client = inst.clients[0];
   const running = Boolean(client);
   const loader = versions.find((v) => v.id === inst.version)?.loader ?? "";
@@ -50,7 +50,10 @@ export function InstanceCard({
           </p>
         </div>
         <div className="flex shrink-0">
-          <IconButton label="Abrir carpeta" onClick={() => void api.openInstanceFolder(inst.id).catch(() => {})}>
+          <IconButton
+            label="Abrir carpeta"
+            onClick={() => void api.openInstanceFolder(inst.id).catch((e) => setError(inst.id, asUiError(e)))}
+          >
             <FolderOpen size={15} />
           </IconButton>
           <IconButton label="Editar instancia" onClick={onEdit}>
@@ -82,7 +85,11 @@ export function InstanceCard({
             </button>
           </div>
           {state.error.code === "session_expired" && (
-            <Button size="sm" variant="ghost" onClick={() => void api.openOfficialLauncher().catch(() => {})}>
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={() => void api.openOfficialLauncher().catch((e) => setError(inst.id, asUiError(e)))}
+            >
               Abrir Lunar Client
             </Button>
           )}

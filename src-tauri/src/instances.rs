@@ -3,6 +3,7 @@
 
 use crate::download::write_atomic;
 use crate::error::{Error, Result};
+use crate::lock::{FileLock, lock_path};
 use crate::lunar::versions;
 use crate::paths::check_id;
 use serde::{Deserialize, Serialize};
@@ -23,8 +24,18 @@ pub const DEFAULT_HEIGHT: u32 = 720;
 pub const MIN_RAM_MB: u32 = 1024;
 pub const MAX_RAM_MB: u32 = 32768;
 
-/// Creating and editing go one at a time, so two new instances never pick the same id.
+/// Creating and editing go one at a time, inside this process (`WRITE`) and across processes
+/// (a lock file), and a new id is reserved by creating its folder exclusively.
 static WRITE: Mutex<()> = Mutex::new(());
+
+fn write_lock(app_dir: &Path) -> Result<(std::sync::MutexGuard<'static, ()>, FileLock)> {
+    let w = WRITE.lock().unwrap_or_else(|e| e.into_inner());
+    let f = FileLock::acquire(
+        &lock_path(app_dir, "instances"),
+        std::time::Duration::from_secs(10),
+    )?;
+    Ok((w, f))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Instance {
@@ -55,6 +66,11 @@ fn default_height() -> u32 {
 
 fn root(app_dir: &Path) -> PathBuf {
     app_dir.join("instances")
+}
+
+/// `instances/<id>/instance.json`.
+pub fn config_file(app_dir: &Path, id: &str) -> Result<PathBuf> {
+    file_of(app_dir, id)
 }
 
 fn file_of(app_dir: &Path, id: &str) -> Result<PathBuf> {
@@ -159,17 +175,25 @@ pub fn slug(name: &str) -> String {
     }
 }
 
-/// `base`, or `base-2`, `base-3`... whichever has no folder yet (case-insensitive on Windows,
-/// and ids are lowercase anyway).
-fn unique_id(app_dir: &Path, base: &str) -> String {
-    let taken = |id: &str| root(app_dir).join(id).exists();
-    if !taken(base) {
-        return base.to_string();
+/// Reserves `base`, or `base-2`, `base-3`..., by creating its folder: only one caller can
+/// create a given folder, so two creations never share an id.
+fn reserve_id(app_dir: &Path, base: &str) -> Result<String> {
+    std::fs::create_dir_all(root(app_dir))?;
+    for n in 1..10_000 {
+        let id = if n == 1 {
+            base.to_string()
+        } else {
+            format!("{base}-{n}")
+        };
+        match std::fs::create_dir(root(app_dir).join(&id)) {
+            Ok(()) => return Ok(id),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
     }
-    (2..)
-        .map(|n| format!("{base}-{n}"))
-        .find(|id| !taken(id))
-        .expect("some suffix is free")
+    Err(Error::Invalid(
+        "No queda un nombre libre para la instancia.".into(),
+    ))
 }
 
 fn save(app_dir: &Path, inst: &Instance) -> Result<()> {
@@ -197,9 +221,10 @@ fn apply(inst: &mut Instance, d: &InstanceDraft) {
 
 pub fn create(app_dir: &Path, d: &InstanceDraft, total_ram_mb: u64) -> Result<Instance> {
     validate(d, total_ram_mb)?;
-    let _w = WRITE.lock().unwrap_or_else(|e| e.into_inner());
+    let _w = write_lock(app_dir)?;
+    let id = reserve_id(app_dir, &slug(&d.name))?;
     let mut inst = Instance {
-        id: unique_id(app_dir, &slug(&d.name)),
+        id: id.clone(),
         name: String::new(),
         version: String::new(),
         ram_mb: 0,
@@ -210,14 +235,17 @@ pub fn create(app_dir: &Path, d: &InstanceDraft, total_ram_mb: u64) -> Result<In
         created_at: now(),
     };
     apply(&mut inst, d);
-    save(app_dir, &inst)?;
+    if let Err(e) = save(app_dir, &inst) {
+        let _ = std::fs::remove_dir(root(app_dir).join(&id));
+        return Err(e);
+    }
     Ok(inst)
 }
 
 /// Changes take effect on the next launch; a running client keeps what it started with.
 pub fn update(app_dir: &Path, id: &str, d: &InstanceDraft, total_ram_mb: u64) -> Result<Instance> {
     validate(d, total_ram_mb)?;
-    let _w = WRITE.lock().unwrap_or_else(|e| e.into_inner());
+    let _w = write_lock(app_dir)?;
     let mut inst = get(app_dir, id)?;
     apply(&mut inst, d);
     save(app_dir, &inst)?;
@@ -230,7 +258,10 @@ pub fn ensure_default(app_dir: &Path) -> Result<()> {
     if root(app_dir).exists() {
         return Ok(());
     }
-    let _w = WRITE.lock().unwrap_or_else(|e| e.into_inner());
+    let _w = write_lock(app_dir)?;
+    if root(app_dir).exists() {
+        return Ok(());
+    }
     save(
         app_dir,
         &Instance {

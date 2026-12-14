@@ -30,6 +30,7 @@ interface Store {
   save: (draft: InstanceDraft, id?: string) => Promise<void>;
   remove: (id: string) => Promise<void>;
   clearError: (id: string) => void;
+  setError: (id: string, error: UiError) => void;
   onProgress: (p: LaunchProgress) => void;
 }
 
@@ -49,11 +50,15 @@ export const useStore = create<Store>((set, get) => {
     refresh: async () => {
       try {
         const view = await api.appView();
-        // A client that closed ends its "stopping" phase.
+        // A client that closed ends its "stopping" phase; one that has (or no longer has) a
+        // window drops a stale "no window" mark.
         const cards = { ...get().cards };
         for (const inst of view.instances) {
           const c = cards[inst.id];
-          if (c?.phase === "stopping" && inst.clients.length === 0) cards[inst.id] = { phase: "idle" };
+          if (!c) continue;
+          const client = inst.clients[0];
+          if (c.phase === "stopping" && !client) cards[inst.id] = { phase: "idle" };
+          else if (c.noWindow && (!client || client.window)) cards[inst.id] = { ...c, noWindow: false };
         }
         set({ view, loadError: null, cards });
       } catch (e) {
@@ -109,6 +114,8 @@ export const useStore = create<Store>((set, get) => {
     },
 
     clearError: (id) => patch(id, { error: undefined }),
+
+    setError: (id, error) => patch(id, { error }),
 
     onProgress: (p) => {
       if (card(get(), p.instance_id).phase === "launching") patch(p.instance_id, { progress: p });

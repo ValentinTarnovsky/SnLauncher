@@ -47,6 +47,7 @@ async fn main() {
         width: 960,
         height: 540,
         on_progress: std::sync::Arc::new(|p| eprintln!("  {} {}/{}", p.stage, p.done, p.total)),
+        config: None,
     };
     match runner::launch(&ctx, &req).await {
         Ok(s) => {

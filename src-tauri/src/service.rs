@@ -127,6 +127,7 @@ impl Service {
                 width: inst.width,
                 height: inst.height,
                 on_progress,
+                config: Some(&instances::config_file(&self.app_dir, &inst.id)?),
             },
         )
         .await
@@ -139,17 +140,21 @@ impl Service {
             return Ok(StopOutcome::NotRunning);
         };
         if force {
-            return Ok(if procs::terminate(pid, created) {
-                StopOutcome::Killed
-            } else {
-                StopOutcome::NotRunning
-            });
+            return match procs::terminate(pid, created) {
+                Ok(true) => Ok(StopOutcome::Killed),
+                Ok(false) => Ok(StopOutcome::NotRunning),
+                Err(e) => Err(Error::Invalid(format!(
+                    "Windows no dejó cerrar el cliente ({e})."
+                ))),
+            };
         }
-        Ok(if procs::close_windows(pid) {
-            StopOutcome::Closing
-        } else {
-            StopOutcome::NoWindow
-        })
+        match procs::close_windows(pid) {
+            procs::Close::Sent => Ok(StopOutcome::Closing),
+            procs::Close::NoWindow => Ok(StopOutcome::NoWindow),
+            procs::Close::Refused => Err(Error::Invalid(
+                "Windows no dejó pedirle al cliente que se cierre. Probá con Forzar cierre.".into(),
+            )),
+        }
     }
 
     /// Opens the official Lunar launcher, which the game needs to refresh an expired session.
@@ -164,19 +169,20 @@ impl Service {
 
 fn view(
     inst: Instance,
-    running: &HashMap<String, (u32, u64)>,
+    running: &HashMap<String, procs::Running>,
     windows: &HashSet<u32>,
 ) -> InstanceView {
     let clients = running
         .get(&inst.id)
-        .map(|&(pid, created)| ClientView {
-            pid,
+        .map(|r| ClientView {
+            pid: r.pid,
             instance_id: inst.id.clone(),
             instance_name: inst.name.clone(),
-            version: inst.version.clone(),
-            started_at: procs::filetime_to_unix(created),
-            private_bytes: procs::query(pid).map(|p| p.private_bytes).unwrap_or(0),
-            window: windows.contains(&pid),
+            // What it is running, which an edit made since does not change.
+            version: r.version.clone().unwrap_or_else(|| inst.version.clone()),
+            started_at: procs::filetime_to_unix(r.created),
+            private_bytes: procs::query(r.pid).map(|p| p.private_bytes).unwrap_or(0),
+            window: windows.contains(&r.pid),
         })
         .into_iter()
         .collect();
