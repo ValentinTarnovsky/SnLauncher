@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="docs/brand/logo-256.png" width="128" alt="SnLauncher" />
+
 # SnLauncher
 
 **Un launcher simple para el Minecraft de Lunar Client: varios clientes a la vez, mods con drag and drop y un guardián de RAM.**
