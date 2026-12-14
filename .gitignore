@@ -5,6 +5,8 @@ dist-ssr
 /target
 src-tauri/target
 src-tauri/gen/schemas
+# snl.exe staged by the release workflow as a Tauri sidecar
+src-tauri/binaries
 
 # Logs
 logs

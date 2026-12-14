@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "SnLauncher",
-  "version": "0.0.0",
+  "version": "0.1.0",
   "identifier": "com.sndevelopment.snlauncher",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -30,6 +30,11 @@
     "publisher": "SnDevelopment",
     "copyright": "Copyright (c) 2026 Valentin Tarnovsky (SnDevelopment)",
     "shortDescription": "Launcher para el Minecraft de Lunar Client",
+    "windows": {
+      "nsis": {
+        "installerHooks": "./windows/hooks.nsh"
+      }
+    },
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
