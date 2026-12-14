@@ -86,7 +86,10 @@ impl LunarInstall {
         if !self.java(meta).is_ok_and(|j| j.is_file()) {
             missing.push("Java de Lunar".into());
         }
-        if !self.ui_dir(meta).is_ok_and(|u| u.is_dir()) {
+        if !self
+            .ui_dir(meta)
+            .is_ok_and(|u| u.join("index.html").is_file())
+        {
             missing.push("interfaz de Lunar".into());
         }
         missing

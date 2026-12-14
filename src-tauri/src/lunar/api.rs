@@ -100,29 +100,50 @@ pub async fn fetch(
     installation_id: &str,
     cache_dir: &Path,
 ) -> Result<Fetched> {
-    let cache = cache_dir.join(format!("launch-{version}.json"));
-    let text = match fetch_live(client, version, module, installation_id).await {
-        Ok(raw) => {
-            std::fs::create_dir_all(cache_dir)?;
-            std::fs::write(&cache, &raw)?;
-            raw
+    let (text, live) = match fetch_live(client, version, module, installation_id).await {
+        Ok(raw) => (raw, true),
+        Err(live_err) => {
+            let cached =
+                std::fs::read_to_string(cache_path(cache_dir, version)).map_err(
+                    |_| match live_err {
+                        Error::Http(_) => Error::MetaUnavailable(version.to_string()),
+                        other => other,
+                    },
+                )?;
+            (cached, false)
         }
-        Err(live_err) => std::fs::read_to_string(&cache).map_err(|_| match live_err {
-            Error::Http(_) => Error::MetaUnavailable(version.to_string()),
-            other => other,
-        })?,
     };
     let meta = parse(&text).ok_or_else(|| Error::UnknownVersion(version.to_string()))?;
     Ok(Fetched {
         meta,
         raw: serde_json::from_str(&text)?,
+        text,
+        live,
     })
+}
+
+fn cache_path(cache_dir: &Path, version: &str) -> std::path::PathBuf {
+    cache_dir.join(format!("launch-{version}.json"))
 }
 
 /// The parsed answer plus the raw JSON, which still holds the download URLs.
 pub struct Fetched {
     pub meta: LaunchMeta,
     pub raw: serde_json::Value,
+    text: String,
+    /// `false` when it came from the cache (no network).
+    pub live: bool,
+}
+
+impl Fetched {
+    /// Saves this answer as the last one whose files are all on disk. Call it only after the
+    /// install succeeded, so an offline launch never picks a build that is half downloaded.
+    pub fn remember(&self, version: &str, cache_dir: &Path) -> Result<()> {
+        if self.live {
+            crate::download::write_atomic(&cache_path(cache_dir, version), self.text.as_bytes())?;
+        }
+        Ok(())
+    }
 }
 
 async fn fetch_live(

@@ -42,10 +42,10 @@ struct Wanted {
     url: String,
 }
 
-/// SHA-1 cache: path -> (length, mtime seconds, sha1).
+/// SHA-1 cache: path -> (length, mtime in nanoseconds, sha1).
 #[derive(Default, Serialize, Deserialize)]
 pub struct HashCache {
-    entries: HashMap<String, (u64, u64, String)>,
+    entries: HashMap<String, (u64, u128, String)>,
 }
 
 impl HashCache {
@@ -63,24 +63,38 @@ impl HashCache {
     /// SHA-1 of the file, from the cache when length and mtime did not change. `None` when the
     /// file does not exist.
     pub fn sha1_of(&mut self, file: &Path) -> Option<String> {
-        let meta = std::fs::metadata(file).ok()?;
-        let mtime = meta
-            .modified()
-            .ok()?
-            .duration_since(UNIX_EPOCH)
-            .ok()?
-            .as_secs();
+        let (len, mtime) = stamp(file)?;
         let key = file.display().to_string();
-        if let Some((len, mt, sha)) = self.entries.get(&key)
-            && *len == meta.len()
+        if let Some((l, mt, sha)) = self.entries.get(&key)
+            && *l == len
             && *mt == mtime
         {
             return Some(sha.clone());
         }
         let sha = sha1_file(file).ok()?;
-        self.entries.insert(key, (meta.len(), mtime, sha.clone()));
+        self.entries.insert(key, (len, mtime, sha.clone()));
         Some(sha)
     }
+
+    /// Records the SHA-1 of a file we just wrote ourselves (already verified).
+    pub fn record(&mut self, file: &Path, sha1: &str) {
+        if let Some((len, mtime)) = stamp(file) {
+            self.entries
+                .insert(file.display().to_string(), (len, mtime, sha1.to_string()));
+        }
+    }
+}
+
+/// Length and modification time (nanoseconds) of a file.
+fn stamp(file: &Path) -> Option<(u64, u128)> {
+    let meta = std::fs::metadata(file).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
+    Some((meta.len(), mtime))
 }
 
 pub fn sha1_file(file: &Path) -> std::io::Result<String> {
@@ -166,8 +180,9 @@ pub async fn ensure_version(
             .filter_map(|k| dl.get(*k).and_then(|v| v.as_str()));
         let mut last_err = Error::Invalid("Ninguna URL de Java es confiable.".into());
         let mut bytes = None;
+        let jre_http = jre_client()?;
         for url in urls.filter(|u| jre_host_ok(u)) {
-            match get_bytes(http, url).await {
+            match get_bytes(&jre_http, url).await {
                 Ok(b) => {
                     bytes = Some(b);
                     break;
@@ -249,6 +264,25 @@ fn java_root(li: &LunarInstall, meta: &LaunchMeta) -> Result<PathBuf> {
         .join(crate::paths::check_hex(&meta.jre.folder_checksum)?))
 }
 
+/// A client for the Java download whose redirects must stay on HTTPS and on `JRE_HOSTS`.
+fn jre_client() -> Result<reqwest::Client> {
+    let policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() > 5 {
+            attempt.error("demasiadas redirecciones")
+        } else if jre_host_ok(attempt.url().as_str()) {
+            attempt.follow()
+        } else {
+            attempt.error("redirección a un host no permitido")
+        }
+    });
+    Ok(reqwest::Client::builder()
+        .user_agent(concat!("SnLauncher/", env!("CARGO_PKG_VERSION")))
+        .redirect(policy)
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .read_timeout(std::time::Duration::from_secs(60))
+        .build()?)
+}
+
 fn jre_host_ok(url: &str) -> bool {
     url.strip_prefix("https://")
         .and_then(|rest| rest.split('/').next())
@@ -272,7 +306,9 @@ async fn indexed(
     ) else {
         return Ok(None);
     };
-    let saved = cache_dir.join(format!("{name}.txt"));
+    // One saved copy per index URL, so an older build never reads a newer build's index.
+    let url_key = &sha1_bytes(index_url.as_bytes())[..16];
+    let saved = cache_dir.join(format!("{name}-{url_key}.txt"));
     let text = match get_text(http, index_url).await {
         Ok(t) => {
             write_atomic(&saved, t.as_bytes())?;
@@ -311,6 +347,7 @@ async fn fetch_all(
     if total == 0 {
         return Ok(());
     }
+    let recorded = todo.clone();
     on(Progress {
         stage,
         done: 0,
@@ -348,10 +385,13 @@ async fn fetch_all(
             }
         }
     }
-    match first_err {
-        Some(e) => Err(e),
-        None => Ok(()),
+    if let Some(e) = first_err {
+        return Err(e);
     }
+    for w in &recorded {
+        cache.record(&w.path, &w.sha1);
+    }
+    Ok(())
 }
 
 async fn fetch_one(http: &reqwest::Client, w: &Wanted) -> Result<()> {
@@ -417,33 +457,41 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 /// Extracts `bytes` (a zip) into a staging folder next to `dest`, lets `check` validate it, and
-/// only then moves it to `dest`. An interrupted install leaves no half-filled `dest`.
-fn install_archive(
-    bytes: &[u8],
-    dest: &Path,
-    check: impl FnOnce(&Path) -> Result<()>,
-) -> Result<()> {
+/// only then moves it to `dest`. An interrupted install leaves no half-filled `dest`. When
+/// `dest` already exists it is kept only if it passes `check` too; an incomplete one (left by
+/// an interrupted install, ours or the official launcher's) is replaced.
+fn install_archive(bytes: &[u8], dest: &Path, check: impl Fn(&Path) -> Result<()>) -> Result<()> {
     let parent = dest
         .parent()
         .ok_or_else(|| Error::Invalid("Ruta sin carpeta.".into()))?;
     std::fs::create_dir_all(parent)?;
+    let label = file_label(dest);
     let staged = parent.join(format!(
-        ".{}.{}.snl-staging",
-        file_label(dest),
+        ".{label}.{}.snl-staging",
         uuid::Uuid::new_v4().simple()
     ));
     let result = extract_zip(bytes, &staged)
         .and_then(|()| check(&staged))
         .and_then(|()| {
             if dest.exists() {
-                // Someone else (another launch, the official launcher) finished first.
-                std::fs::remove_dir_all(&staged)?;
+                if check(dest).is_ok() {
+                    // Someone else (another launch, the official launcher) finished first.
+                    std::fs::remove_dir_all(&staged)?;
+                    return Ok(());
+                }
+                let old = parent.join(format!(
+                    ".{label}.{}.snl-old",
+                    uuid::Uuid::new_v4().simple()
+                ));
+                std::fs::rename(dest, &old)?;
+                std::fs::rename(&staged, dest)?;
+                let _ = std::fs::remove_dir_all(&old);
                 Ok(())
             } else {
                 std::fs::rename(&staged, dest).map_err(Error::from)
             }
         });
-    if result.is_err() && staged.exists() {
+    if staged.exists() {
         let _ = std::fs::remove_dir_all(&staged);
     }
     result
@@ -592,5 +640,45 @@ mod tests {
             b"js"
         );
         assert_eq!(std::fs::read_dir(d.path().join("ui")).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn incomplete_destination_is_replaced_and_complete_one_kept() {
+        let d = tempfile::tempdir().unwrap();
+        let dest = d.path().join("ui").join("abc");
+        let check = |p: &Path| {
+            if p.join("index.html").is_file() {
+                Ok(())
+            } else {
+                Err(Error::Invalid("incompleta".into()))
+            }
+        };
+        std::fs::create_dir_all(dest.join("static")).unwrap(); // interrupted install: no index.html
+        install_archive(&zip_with(&[("index.html", b"new")]), &dest, check).unwrap();
+        assert_eq!(std::fs::read(dest.join("index.html")).unwrap(), b"new");
+
+        install_archive(&zip_with(&[("index.html", b"newer")]), &dest, check).unwrap();
+        assert_eq!(
+            std::fs::read(dest.join("index.html")).unwrap(),
+            b"new",
+            "complete one is kept"
+        );
+        assert_eq!(
+            std::fs::read_dir(d.path().join("ui")).unwrap().count(),
+            1,
+            "no leftovers"
+        );
+    }
+
+    #[test]
+    fn record_updates_the_cache_after_a_download() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("a.bin");
+        std::fs::write(&f, b"old").unwrap();
+        let mut c = HashCache::default();
+        c.sha1_of(&f).unwrap();
+        write_atomic(&f, b"new").unwrap();
+        c.record(&f, "manual-entry");
+        assert_eq!(c.sha1_of(&f).unwrap(), "manual-entry");
     }
 }

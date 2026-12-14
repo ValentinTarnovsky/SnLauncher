@@ -78,6 +78,50 @@ pub struct Started {
 /// would otherwise download, extract and link them at the same moment.
 static PREPARE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// Instances being started right now (between the first check and the spawned process).
+static STARTING: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Holds an instance as "starting" until dropped.
+struct Claim(String);
+
+impl Claim {
+    fn take(id: &str, inst_dir: &Path) -> Result<Self> {
+        if running_client(inst_dir).is_some() {
+            return Err(Error::Invalid(format!(
+                "La instancia {id} ya está abierta."
+            )));
+        }
+        let mut starting = STARTING.lock().expect("not poisoned");
+        if starting.iter().any(|s| s == id) {
+            return Err(Error::Invalid(format!(
+                "La instancia {id} ya se está abriendo."
+            )));
+        }
+        starting.push(id.to_string());
+        Ok(Self(id.to_string()))
+    }
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        STARTING
+            .lock()
+            .expect("not poisoned")
+            .retain(|s| s != &self.0);
+    }
+}
+
+const RUNNING_FILE: &str = "running.json";
+
+/// PID and creation time of the client this instance has open, if it is still the same process.
+pub fn running_client(inst_dir: &Path) -> Option<(u32, u64)> {
+    let text = std::fs::read_to_string(inst_dir.join(RUNNING_FILE)).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let pid = u32::try_from(v.get("pid")?.as_u64()?).ok()?;
+    let created = v.get("created")?.as_u64()?;
+    procs::is_same(pid, created).then_some((pid, created))
+}
+
 pub async fn launch(ctx: &Ctx, req: &Request<'_>) -> Result<Started> {
     let li = &ctx.install;
     let instance_id = req.instance_id;
@@ -88,48 +132,56 @@ pub async fn launch(ctx: &Ctx, req: &Request<'_>) -> Result<Started> {
             "Para elegir una cuenta la instancia tiene que tener carpeta propia; en las carpetas de Lunar el juego usa la cuenta activa de Lunar.".into(),
         ));
     }
-    let lunar_accounts = Accounts::read(&li.accounts_path()).map_err(|_| Error::NoAccount)?;
+    let inst_dir = ctx.instance_dir(instance_id)?;
+    let _claim = Claim::take(instance_id, &inst_dir)?;
+
     let account_id = match req.account {
-        Some(name) => Some(
-            lunar_accounts
-                .id_by_name(name)
-                .ok_or_else(|| Error::Invalid(format!("Lunar no tiene la cuenta {name}.")))?,
-        ),
+        Some(name) => {
+            let lunar_accounts =
+                Accounts::read(&li.accounts_path()).map_err(|_| Error::NoAccount)?;
+            Some(
+                lunar_accounts
+                    .id_by_name(name)
+                    .ok_or_else(|| Error::Invalid(format!("Lunar no tiene la cuenta {name}.")))?,
+            )
+        }
         None => None,
     };
 
     let cache_dir = ctx.app_dir.join("cache");
-    let inst_dir = ctx.instance_dir(instance_id)?;
     let major = versions::profile_major(req.version);
+    let installation_id = li.installation_id();
 
-    let prepared = {
+    let (meta, natives_dir, data_dir) = {
         let _lock = PREPARE.lock().await;
         let fetched = api::fetch(
             &ctx.http,
             req.version,
             loader.module(),
-            &li.installation_id(),
+            &installation_id,
             &cache_dir,
         )
         .await?;
-        let meta = fetched.meta;
         download::ensure_version(
             &ctx.http,
             li,
-            &meta,
+            &fetched.meta,
             &fetched.raw,
             &cache_dir,
             &req.on_progress,
         )
         .await?;
-        let missing = li.missing_files(&meta);
+        let missing = li.missing_files(&fetched.meta);
         if !missing.is_empty() {
             return Err(Error::MissingFiles {
                 version: req.version.into(),
                 missing: missing.join(", "),
             });
         }
-        let natives_dir = natives::ensure(&meta, &li.multiver(), &ctx.app_dir.join("natives"))?;
+        // Only now, with every file in place, does this answer become the offline fallback.
+        fetched.remember(req.version, &cache_dir)?;
+        let natives_dir =
+            natives::ensure(&fetched.meta, &li.multiver(), &ctx.app_dir.join("natives"))?;
         let data_dir = if req.isolated {
             let data = inst_dir.join("data");
             isolation::prepare(&li.root, &data, &major, account_id.as_deref())?;
@@ -137,18 +189,15 @@ pub async fn launch(ctx: &Ctx, req: &Request<'_>) -> Result<Started> {
         } else {
             li.root.clone()
         };
-        (meta, natives_dir, data_dir)
+        (fetched.meta, natives_dir, data_dir)
     };
-    let (meta, natives_dir, data_dir) = prepared;
     let asset_index = li.asset_index(req.version)?;
 
     // The game logs in with the active account of the file in ITS data dir, so the session and
-    // the expiry check come from that file (the isolated copy may hold a fresher token).
-    let game_accounts = if req.isolated {
-        Accounts::read(&data_dir.join("settings").join("game").join("accounts.json"))?
-    } else {
-        lunar_accounts
-    };
+    // the expiry check come from that file, read now (after the wait above), not earlier.
+    let game_accounts =
+        Accounts::read(&data_dir.join("settings").join("game").join("accounts.json"))
+            .map_err(|_| Error::NoAccount)?;
     let session = game_accounts.session(None).ok_or(Error::NoAccount)?;
     if accounts::is_expired(&session.expires_at, &accounts::iso_in(120))
         && !install::official_launcher_open()
@@ -190,7 +239,7 @@ pub async fn launch(ctx: &Ctx, req: &Request<'_>) -> Result<Started> {
         instance_id,
         ram_mb: req.ram_mb,
         session: &session,
-        installation_id: &li.installation_id(),
+        installation_id: &installation_id,
         data_dir: &data_dir,
         game_dir: &game_dir,
         multiver: &li.multiver(),
@@ -211,24 +260,37 @@ pub async fn launch(ctx: &Ctx, req: &Request<'_>) -> Result<Started> {
 
     // When the official launcher refreshes this account's token it also makes it active in
     // Lunar's real file (docs/lunar-launch.md). Watch for exactly that and undo it.
-    let real = Accounts::read(&li.accounts_path()).ok();
-    let guard = match (
-        req.isolated,
-        real.as_ref()
-            .and_then(|r| r.active_id().map(str::to_string)),
-    ) {
-        (true, Some(prev)) if prev != session.local_id => Some(guard_active_account(
-            li.accounts_path(),
-            session.local_id.clone(),
-            prev,
-            real.as_ref().and_then(|r| r.expires_at(&session.local_id)),
-        )),
-        _ => None,
+    let guard = if req.isolated {
+        Accounts::read(&li.accounts_path()).ok().and_then(|real| {
+            let current = real.active_id()?.to_string();
+            let original = guards::begin(current);
+            (original != session.local_id)
+                .then(|| {
+                    guard_active_account(
+                        li.accounts_path(),
+                        session.local_id.clone(),
+                        original,
+                        real.expires_at(&session.local_id),
+                    )
+                })
+                .or_else(|| {
+                    guards::end();
+                    None
+                })
+        })
+    } else {
+        None
     };
 
     let stdout_log = inst_dir.join("logs").join("stdout.log");
     let pid = launch::spawn(&plan, &stdout_log)?;
     let created = procs::query(pid).map(|p| p.created).unwrap_or_default();
+    download::write_atomic(
+        &inst_dir.join(RUNNING_FILE),
+        serde_json::json!({ "pid": pid, "created": created })
+            .to_string()
+            .as_bytes(),
+    )?;
     Ok(Started {
         pid,
         created,
@@ -247,10 +309,43 @@ pub fn minecraft_dir() -> PathBuf {
         .join(".minecraft")
 }
 
+/// Account guards running at the same time share Lunar's ORIGINAL active account: a guard that
+/// starts while another one runs must not take a temporary switch as the account to restore.
+mod guards {
+    use std::sync::Mutex;
+
+    struct State {
+        original: Option<String>,
+        active: usize,
+    }
+
+    static STATE: Mutex<State> = Mutex::new(State {
+        original: None,
+        active: 0,
+    });
+
+    /// Registers a guard; returns the account to restore (the first guard's view of Lunar).
+    pub fn begin(current_active: String) -> String {
+        let mut s = STATE.lock().expect("not poisoned");
+        if s.active == 0 || s.original.is_none() {
+            s.original = Some(current_active);
+        }
+        s.active += 1;
+        s.original.clone().expect("set above")
+    }
+
+    pub fn end() {
+        let mut s = STATE.lock().expect("not poisoned");
+        s.active = s.active.saturating_sub(1);
+        if s.active == 0 {
+            s.original = None;
+        }
+    }
+}
+
 /// For three minutes, watches Lunar's real `accounts.json`. Acts only on the signature of a
 /// refresh by the official launcher: `instance_account` got a new token AND became active.
-/// Then it puts `previous` back as active (only if that account still exists), rewriting just
-/// that value on the freshest text and only if the file did not change in between.
+/// Then it puts `previous` back as active (only if that account still exists).
 fn guard_active_account(
     path: PathBuf,
     instance_account: String,
@@ -266,27 +361,42 @@ fn guard_active_account(
                 &previous,
                 baseline_expiry.as_deref(),
             ) {
-                return;
+                break;
             }
         }
+        guards::end();
     })
 }
 
 #[derive(Debug, PartialEq, Eq)]
 enum GuardStep {
-    /// Nothing happened yet: keep watching.
+    /// Nothing happened yet, or the file is busy: keep watching.
     Wait,
     /// Restored, or a refresh happened that needs no fix: stop.
     Done,
 }
 
+/// One check, done while holding the file open with no sharing: nobody else can read, write,
+/// rename or delete `accounts.json` between our read and our write, so no update of Lunar's is
+/// lost. If someone else has it open, the open fails and we try again on the next tick.
 fn guard_step(
     path: &Path,
     instance_account: &str,
     previous: &str,
     baseline_expiry: Option<&str>,
 ) -> Option<GuardStep> {
-    let text = std::fs::read_to_string(path).ok()?;
+    use std::io::{Read, Seek, SeekFrom, Write};
+    use std::os::windows::fs::OpenOptionsExt;
+    let Ok(mut f) = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .share_mode(0)
+        .open(path)
+    else {
+        return Some(GuardStep::Wait);
+    };
+    let mut text = String::new();
+    f.read_to_string(&mut text).ok()?;
     let acc = Accounts::parse(&text).ok()?;
     let refreshed = acc.expires_at(instance_account).as_deref() != baseline_expiry;
     if !refreshed {
@@ -296,11 +406,10 @@ fn guard_step(
         return Some(GuardStep::Done);
     }
     let fixed = accounts::replace_active_in_text(&text, previous).ok()?;
-    // Compare and swap: if Lunar wrote again meanwhile, try on the next tick with fresh text.
-    if std::fs::read_to_string(path).ok()? != text {
-        return Some(GuardStep::Wait);
-    }
-    download::write_atomic(path, fixed.as_bytes()).ok()?;
+    f.seek(SeekFrom::Start(0)).ok()?;
+    f.write_all(fixed.as_bytes()).ok()?;
+    f.set_len(fixed.len() as u64).ok()?;
+    f.sync_all().ok()?;
     Some(GuardStep::Done)
 }
 
@@ -351,6 +460,84 @@ mod tests {
             after.contains("2031-01-01T00:00:00.000Z"),
             "the fresh token stays"
         );
+    }
+
+    #[test]
+    fn guard_waits_while_someone_else_has_the_file_open() {
+        let refreshed = REAL
+            .replace(
+                r#""activeAccountLocalId":"aaaa1111""#,
+                r#""activeAccountLocalId":"bbbb2222""#,
+            )
+            .replace("2020-01-01T00:00:00.000Z", "2031-01-01T00:00:00.000Z");
+        let (_d, p) = file(&refreshed);
+        let held = {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&p)
+                .unwrap()
+        };
+        assert_eq!(
+            guard_step(&p, "bbbb2222", "aaaa1111", Some("2020-01-01T00:00:00.000Z")),
+            Some(GuardStep::Wait)
+        );
+        drop(held);
+        assert_eq!(
+            guard_step(&p, "bbbb2222", "aaaa1111", Some("2020-01-01T00:00:00.000Z")),
+            Some(GuardStep::Done)
+        );
+    }
+
+    #[test]
+    fn overlapping_guards_share_the_original_account() {
+        let first = guards::begin("orig".into());
+        let second = guards::begin("temporary-switch".into());
+        assert_eq!((first.as_str(), second.as_str()), ("orig", "orig"));
+        guards::end();
+        guards::end();
+        assert_eq!(guards::begin("later".into()), "later");
+        guards::end();
+    }
+
+    #[test]
+    fn a_claimed_instance_cannot_be_claimed_twice() {
+        let d = tempfile::tempdir().unwrap();
+        let c = Claim::take("dup-test", d.path()).unwrap();
+        assert!(Claim::take("dup-test", d.path()).is_err());
+        drop(c);
+        assert!(Claim::take("dup-test", d.path()).is_ok());
+    }
+
+    #[test]
+    fn running_file_must_match_a_live_process() {
+        let d = tempfile::tempdir().unwrap();
+        assert!(running_client(d.path()).is_none());
+        let me = crate::procs::query(std::process::id()).unwrap();
+        std::fs::write(
+            d.path().join(RUNNING_FILE),
+            format!(
+                r#"{{"pid":{},"created":{}}}"#,
+                std::process::id(),
+                me.created
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            running_client(d.path()),
+            Some((std::process::id(), me.created))
+        );
+        std::fs::write(
+            d.path().join(RUNNING_FILE),
+            format!(r#"{{"pid":{},"created":1}}"#, std::process::id()),
+        )
+        .unwrap();
+        assert!(
+            running_client(d.path()).is_none(),
+            "PID reused by another process"
+        );
+        assert!(Claim::take("running-test", d.path()).is_ok());
     }
 
     #[test]
