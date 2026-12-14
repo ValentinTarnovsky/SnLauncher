@@ -8,8 +8,9 @@ use std::path::Path;
 /// Copies `snl.exe` from next to the app to `<app_dir>\bin` when it is new or changed, and
 /// makes sure that folder is on the user PATH. Best effort: the app works without it.
 pub fn ensure(app_dir: &Path) {
-    // A relative folder would resolve differently from every working directory.
-    if !app_dir.is_absolute() {
+    // A relative folder would resolve differently from every working directory, and a `;` in
+    // the folder name would split into several PATH entries.
+    if !app_dir.is_absolute() || app_dir.to_string_lossy().contains(';') {
         return;
     }
     let Ok(exe) = std::env::current_exe() else {
@@ -40,16 +41,19 @@ pub fn ensure(app_dir: &Path) {
 /// Undoes `ensure` for an uninstall, only when this installation is the one `snl` uses
 /// (`app-path.txt` names this executable, or nothing): another installation keeps its CLI.
 pub fn remove(app_dir: &Path) {
-    if !app_dir.is_absolute() {
+    if !app_dir.is_absolute() || app_dir.to_string_lossy().contains(';') {
         return;
     }
     let app_path = app_dir.join(snl_protocol::APP_PATH_FILE);
+    // Anything uncertain (a file that cannot be read, a path that cannot be checked) leaves the
+    // shared CLI alone: it may belong to another installation.
     let ours = match (std::fs::read_to_string(&app_path), std::env::current_exe()) {
         (Ok(recorded), Ok(exe)) => {
             let recorded = recorded.trim();
-            recorded.eq_ignore_ascii_case(&exe.to_string_lossy()) || !Path::new(recorded).exists()
+            recorded.eq_ignore_ascii_case(&exe.to_string_lossy())
+                || matches!(Path::new(recorded).try_exists(), Ok(false))
         }
-        (Err(_), _) => true,
+        (Err(e), _) => e.kind() == std::io::ErrorKind::NotFound,
         (Ok(_), Err(_)) => false,
     };
     if !ours {

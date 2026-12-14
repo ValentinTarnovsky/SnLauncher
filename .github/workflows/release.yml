@@ -44,10 +44,15 @@ jobs:
       - name: Refuse a published release
         env:
           GH_TOKEN: ${{ github.token }}
+        # Fails closed: only a confirmed draft or a confirmed missing release lets the run go on.
         run: |
-          draft=$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json isDraft -q .isDraft 2>/dev/null || echo none)
-          if [ "$draft" = "false" ]; then
-            echo "$TAG is already published; release a new version instead."
+          if out=$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json isDraft -q .isDraft 2>&1); then
+            if [ "$out" != "true" ]; then
+              echo "$TAG is already published; release a new version instead."
+              exit 1
+            fi
+          elif ! grep -qi "release not found" <<< "$out"; then
+            echo "Could not check the release for $TAG: $out"
             exit 1
           fi
 
@@ -72,7 +77,9 @@ jobs:
         run: |
           version=$(node -p "require('./package.json').version")
           conf=$(node -p "require('./src-tauri/tauri.conf.json').version")
-          [ "$TAG" = "v$version" ] && [ "$conf" = "$version" ] || { echo "Tag $TAG, package.json $version, tauri.conf.json $conf"; exit 1; }
+          crate=$(cargo metadata --no-deps --format-version 1 | node -e "let s='';process.stdin.on('data',d=>s+=d).on('end',()=>console.log(JSON.parse(s).packages.find(p=>p.name==='snlauncher').version))")
+          [ "$TAG" = "v$version" ] && [ "$conf" = "$version" ] && [ "$crate" = "$version" ] \
+            || { echo "Tag $TAG, package.json $version, tauri.conf.json $conf, Cargo $crate"; exit 1; }
 
       - name: Type-check
         run: npm run typecheck
