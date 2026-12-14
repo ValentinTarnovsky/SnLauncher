@@ -17,9 +17,10 @@ export default function App() {
   const [dialog, setDialog] = useState<{ open: boolean; inst: InstanceView | null }>({ open: false, inst: null });
 
   useEffect(() => {
-    const { refresh, onProgress } = useStore.getState();
+    const { refresh, onProgress, onFinished } = useStore.getState();
     void refresh();
     const unlisten = api.onLaunchProgress(onProgress);
+    const unlistenFinished = api.onLaunchFinished(onFinished);
     const timer = window.setInterval(() => {
       if (document.visibilityState === "visible") {
         setNow(Date.now());
@@ -29,6 +30,7 @@ export default function App() {
     return () => {
       window.clearInterval(timer);
       void unlisten.then((f) => f());
+      void unlistenFinished.then((f) => f());
     };
   }, []);
 

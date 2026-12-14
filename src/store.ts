@@ -4,6 +4,7 @@ import {
   asUiError,
   type AppView,
   type InstanceDraft,
+  type LaunchFinished,
   type LaunchProgress,
   type UiError,
 } from "./lib/api";
@@ -21,6 +22,8 @@ export interface CardState {
   stopPid?: number;
   /** Windows refused the close request (keeps Forzar cierre on even with a window). */
   refused?: boolean;
+  /** Launch attempt started elsewhere (the `snl` CLI) that this card follows. */
+  external?: string;
 }
 
 interface Store {
@@ -36,6 +39,7 @@ interface Store {
   clearError: (id: string) => void;
   setError: (id: string, error: UiError) => void;
   onProgress: (p: LaunchProgress) => void;
+  onFinished: (f: LaunchFinished) => void;
 }
 
 const card = (s: Store, id: string): CardState => s.cards[id] ?? { phase: "idle" };
@@ -140,8 +144,27 @@ export const useStore = create<Store>((set, get) => {
 
     setError: (id, error) => patch(id, { error }),
 
+    // A launch started elsewhere (the `snl` CLI) shows its progress on the card too. Only its
+    // own attempt drives the card: a second attempt the launcher rejects never touches it.
     onProgress: (p) => {
-      if (card(get(), p.instance_id).phase === "launching") patch(p.instance_id, { progress: p });
+      const c = card(get(), p.instance_id);
+      // A new attempt also supersedes a close still pending from before (that client is gone:
+      // the launcher only accepts a launch when the instance has no client).
+      const fresh = c.phase === "idle" || (c.phase === "stopping" && c.external !== p.attempt);
+      if (fresh) {
+        patch(p.instance_id, null);
+        patch(p.instance_id, { phase: "launching", progress: p, external: p.attempt });
+      } else if (c.phase === "launching" && (!c.external || c.external === p.attempt)) {
+        patch(p.instance_id, { progress: p });
+      }
+    },
+
+    // The window's own launches end when their call returns; this ends the external ones.
+    onFinished: (f) => {
+      const c = card(get(), f.instance_id);
+      if (c.phase !== "launching" || c.external !== f.attempt) return;
+      patch(f.instance_id, { phase: "idle", progress: undefined, external: undefined, error: f.error ?? undefined });
+      void get().refresh();
     },
   };
 });

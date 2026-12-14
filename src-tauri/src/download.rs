@@ -26,7 +26,7 @@ const PARALLEL: usize = 6;
 const JRE_HOSTS: &[&str] = &["cdn.azul.com", "jre-cache.lunarclientprod.com"];
 
 /// Progress for the UI: a stage label and counts.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Copy, Serialize)]
 pub struct Progress {
     pub stage: &'static str,
     pub done: usize,
@@ -179,6 +179,11 @@ pub async fn ensure_version(
             url: a.url.clone(),
         });
     }
+    on(Progress {
+        stage: "Revisando archivos del juego",
+        done: total,
+        total,
+    });
     fetch_all(
         http,
         &mut cache,

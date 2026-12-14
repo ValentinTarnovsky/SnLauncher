@@ -1,0 +1,227 @@
+//! Human-readable output (Spanish, like the app). `--json` skips all of this.
+
+use serde_json::Value;
+use std::cell::RefCell;
+
+fn s(v: &Value) -> &str {
+    v.as_str().unwrap_or("")
+}
+
+fn n(v: &Value) -> u64 {
+    v.as_u64().unwrap_or(0)
+}
+
+/// 4096 -> "4 GB", 4608 -> "4,5 GB".
+pub fn gb_from_mb(mb: u64) -> String {
+    one_decimal(mb as f64 / 1024.0)
+}
+
+/// Bytes -> "3,7 GB".
+pub fn gb_from_bytes(b: u64) -> String {
+    one_decimal(((b as f64 / 1024f64.powi(3)) * 10.0).floor() / 10.0)
+}
+
+fn one_decimal(x: f64) -> String {
+    let t = format!("{:.1}", (x * 10.0).round() / 10.0);
+    let t = t.strip_suffix(".0").unwrap_or(&t).replace('.', ",");
+    format!("{t} GB")
+}
+
+pub fn uptime(secs: u64) -> String {
+    let min = secs / 60;
+    match min {
+        0 => "menos de 1 min".into(),
+        1..=59 => format!("{min} min"),
+        _ if min < 24 * 60 => match min % 60 {
+            0 => format!("{} h", min / 60),
+            m => format!("{} h {m} min", min / 60),
+        },
+        _ => match (min / 60) % 24 {
+            0 => format!("{} d", min / 1440),
+            h => format!("{} d {h} h", min / 1440),
+        },
+    }
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn table(rows: &[Vec<String>]) {
+    let cols = rows.iter().map(Vec::len).max().unwrap_or(0);
+    let widths: Vec<usize> = (0..cols)
+        .map(|c| {
+            rows.iter()
+                .filter_map(|r| r.get(c))
+                .map(|x| x.chars().count())
+                .max()
+                .unwrap_or(0)
+        })
+        .collect();
+    for r in rows {
+        let line: Vec<String> = r
+            .iter()
+            .enumerate()
+            .map(|(i, x)| {
+                if i + 1 == r.len() {
+                    x.clone()
+                } else {
+                    format!("{x}{}", " ".repeat(widths[i] - x.chars().count()))
+                }
+            })
+            .collect();
+        println!("{}", line.join("   ").trim_end());
+    }
+}
+
+/// A client without a window is starting during its first minute and a half; later it is
+/// stuck (the app's card says the same).
+fn client_state(window: bool, up_secs: u64) -> &'static str {
+    match (window, up_secs) {
+        (true, _) => "abierta",
+        (false, 0..90) => "arrancando",
+        (false, _) => "abierta sin ventana",
+    }
+}
+
+pub fn status(v: &Value) {
+    let lunar = &v["lunar"];
+    if lunar["found"] == true {
+        let official = if lunar["official_launcher_open"] == true {
+            "abierto"
+        } else {
+            "cerrado"
+        };
+        println!("Lunar Client: encontrado · launcher oficial {official}");
+    } else {
+        println!("Lunar Client: no encontrado");
+    }
+    println!();
+    instances(v);
+}
+
+pub fn instances(v: &Value) {
+    let mut rows = vec![vec![
+        "ID".to_string(),
+        "NOMBRE".into(),
+        "VERSIÓN".into(),
+        "RAM".into(),
+        "ESTADO".into(),
+    ]];
+    let empty = Vec::new();
+    let list = v["instances"].as_array().unwrap_or(&empty);
+    for i in list {
+        let state = match i["clients"].as_array().and_then(|c| c.first()) {
+            Some(c) => {
+                let up = now().saturating_sub(n(&c["started_at"]));
+                format!(
+                    "{} · {} · {} · pid {}",
+                    client_state(c["window"] == true, up),
+                    gb_from_bytes(n(&c["private_bytes"])),
+                    uptime(up),
+                    n(&c["pid"]),
+                )
+            }
+            None => "cerrada".into(),
+        };
+        let mut name = s(&i["name"]).to_string();
+        if i["isolated"] == true {
+            name.push_str(" (carpeta propia)");
+        }
+        rows.push(vec![
+            s(&i["id"]).into(),
+            name,
+            s(&i["version"]).into(),
+            gb_from_mb(n(&i["ram_mb"])),
+            state,
+        ]);
+    }
+    if list.is_empty() {
+        println!("No hay instancias. Creá una en la ventana de SnLauncher.");
+    } else {
+        table(&rows);
+    }
+}
+
+pub fn versions(v: &Value) {
+    let empty = Vec::new();
+    let rows: Vec<Vec<String>> = v["versions"]
+        .as_array()
+        .unwrap_or(&empty)
+        .iter()
+        .map(|x| {
+            let loader = if x["loader"] == "fabric" {
+                "Fabric"
+            } else {
+                "OptiFine"
+            };
+            vec![s(&x["id"]).to_string(), loader.into()]
+        })
+        .collect();
+    table(&rows);
+}
+
+thread_local! {
+    static LAST_STAGE: RefCell<String> = const { RefCell::new(String::new()) };
+}
+
+/// One stderr line per stage, so a log or an agent reads it fine.
+pub fn progress(ev: &Value) {
+    let stage = s(&ev["stage"]).to_string();
+    LAST_STAGE.with(|last| {
+        if *last.borrow() != stage {
+            eprintln!("{stage}...");
+            *last.borrow_mut() = stage;
+        }
+    });
+}
+
+pub fn launched(v: &Value) {
+    println!(
+        "Abierta {} (pid {}) con la cuenta {}.",
+        s(&v["instance"]),
+        n(&v["pid"]),
+        s(&v["account"])
+    );
+}
+
+/// `v.instance` is the resolved id, safe to paste into the suggested command.
+pub fn stopped(v: &Value) {
+    let inst = s(&v["instance"]);
+    match s(&v["outcome"]) {
+        "closing" => println!("Le pedí a {inst} que se cierre; Minecraft guarda y se cierra solo."),
+        "no_window" => println!(
+            "{inst} no tiene ventana (trabada al cerrar o todavía arrancando). Para cerrarla igual: snl stop {inst} --force"
+        ),
+        "refused" => println!(
+            "Windows no dejó pedirle a {inst} que se cierre. Para cerrarla igual: snl stop {inst} --force"
+        ),
+        "killed" => println!("{inst} se cerró a la fuerza."),
+        _ => println!("{inst} no está abierta."),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sizes_and_times_read_like_the_app() {
+        assert_eq!(gb_from_mb(4096), "4 GB");
+        assert_eq!(gb_from_mb(4608), "4,5 GB");
+        assert_eq!(
+            gb_from_bytes(3 * 1024u64.pow(3) + 800 * 1024u64.pow(2)),
+            "3,7 GB"
+        );
+        assert_eq!(uptime(30), "menos de 1 min");
+        assert_eq!(uptime(12 * 60), "12 min");
+        assert_eq!(uptime(3 * 3600 + 300), "3 h 5 min");
+        assert_eq!(uptime(2 * 86400 + 4 * 3600), "2 d 4 h");
+        assert_eq!(client_state(true, 5), "abierta");
+        assert_eq!(client_state(false, 5), "arrancando");
+        assert_eq!(client_state(false, 300), "abierta sin ventana");
+    }
+}

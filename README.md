@@ -25,6 +25,18 @@ SnLauncher reemplaza solo el **launcher** de Lunar Client. El juego que abre es 
 - **Mods:** arrastrá un `.jar` y listo; prendelos y apagalos con un switch.
 - **Guardián de RAM:** vigila cuánta memoria usa cada Minecraft, avisa antes de que llene la PC y, si hace falta, cierra solo ese cliente en vez de dejar que se cuelgue todo.
 - **Liviano:** sin publicidad, sin overlays y sin procesos de fondo de terceros.
+- **CLI `snl`:** cualquier agente (Claude, Codex) o script abre, mira y cierra clientes desde la terminal.
+
+## CLI
+
+```bash
+snl status                 # Lunar y cada instancia con su cliente (RAM, tiempo abierto)
+snl launch "Test Gens"     # abre una instancia, por id o por nombre
+snl stop test-gens         # la cierra como la X de la ventana (--force si quedó trabada)
+snl help --agent           # guía para agentes; --json en cualquier comando
+```
+
+Si SnLauncher está cerrado, `snl` lo abre. Solo tu usuario de Windows puede hablarle a la app.
 
 ## Requisitos
 
@@ -41,6 +53,7 @@ npm run tauri dev     # app en modo desarrollo
 npm test              # tests del frontend
 cargo test --workspace   # tests de Rust
 cargo run -p snlauncher --example launch -- 1.21.11   # abre un cliente sin la interfaz
+cargo run -p snl -- status   # CLI contra la app abierta
 ```
 
 ## English summary

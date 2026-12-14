@@ -1,6 +1,7 @@
 //! SnLauncher core: launches Lunar Client's Minecraft without the official launcher.
 
 mod commands;
+mod ctl;
 pub mod download;
 pub mod error;
 pub mod instances;
@@ -18,12 +19,32 @@ pub mod store;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    use tauri::Manager;
     let app_dir = snl_protocol::app_data_dir()
         .unwrap_or_else(|| std::path::PathBuf::from(snl_protocol::APP_DIR_NAME));
     let service = std::sync::Arc::new(service::Service::new(app_dir));
-    tauri::Builder::default()
+    let ctl_service = service.clone();
+    let runtime_file = std::sync::Arc::new(std::sync::Mutex::new(None::<std::path::PathBuf>));
+    let runtime_slot = runtime_file.clone();
+    let app = tauri::Builder::default()
+        // First: a second SnLauncher only brings this one to the front.
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            if let Some(w) = app.get_webview_window("main") {
+                let _ = w.unminimize();
+                let _ = w.show();
+                let _ = w.set_focus();
+            }
+        }))
         .plugin(tauri_plugin_opener::init())
         .manage(service)
+        .setup(move |app| {
+            // Without the pipe the app still works; only `snl` cannot reach it.
+            match ctl::start(app.handle().clone(), ctl_service) {
+                Ok(path) => *runtime_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(path),
+                Err(e) => eprintln!("snl control pipe unavailable: {e}"),
+            }
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             commands::app_view,
             commands::create_instance,
@@ -34,6 +55,16 @@ pub fn run() {
             commands::open_official_launcher,
             commands::open_instance_folder,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running SnLauncher");
+        .build(tauri::generate_context!())
+        .expect("error while building SnLauncher");
+    app.run(move |_, event| {
+        if let tauri::RunEvent::Exit = event
+            && let Some(path) = runtime_file
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+        {
+            ctl::stop(path);
+        }
+    });
 }

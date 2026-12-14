@@ -172,6 +172,13 @@ pub async fn launch(ctx: &Ctx, req: &Request<'_>) -> Result<Started> {
     if req.config.is_some_and(|f| !f.is_file()) {
         return Err(Error::UnknownInstance(instance_id.into()));
     }
+    // This attempt owns the instance now: say so before any wait (another launch may hold the
+    // preparation lock), so the window shows it at once. A rejected attempt never gets here.
+    (req.on_progress)(download::Progress {
+        stage: "Preparando",
+        done: 0,
+        total: 0,
+    });
 
     let account_id = match req.account {
         Some(name) => {
