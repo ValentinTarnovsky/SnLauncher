@@ -1,0 +1,355 @@
+//! Instances: a named way to start one version, saved as `instances/<id>/instance.json` in the
+//! app folder. The same folder holds what the runner keeps for it (logs, mods, data).
+
+use crate::download::write_atomic;
+use crate::error::{Error, Result};
+use crate::lunar::versions;
+use crate::paths::check_id;
+use serde::{Deserialize, Serialize};
+use snl_protocol::InstanceDraft;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+const FILE: &str = "instance.json";
+
+/// The first instance, made on the very first start: Lunar's own folders and mods.
+pub const DEFAULT_ID: &str = "principal";
+pub const DEFAULT_NAME: &str = "Principal";
+pub const DEFAULT_VERSION: &str = "1.21.11";
+pub const DEFAULT_RAM_MB: u32 = 4096;
+pub const DEFAULT_WIDTH: u32 = 1280;
+pub const DEFAULT_HEIGHT: u32 = 720;
+
+pub const MIN_RAM_MB: u32 = 1024;
+pub const MAX_RAM_MB: u32 = 32768;
+
+/// Creating and editing go one at a time, so two new instances never pick the same id.
+static WRITE: Mutex<()> = Mutex::new(());
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Instance {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub ram_mb: u32,
+    #[serde(default)]
+    pub isolated: bool,
+    #[serde(default)]
+    pub account: Option<String>,
+    #[serde(default = "default_width")]
+    pub width: u32,
+    #[serde(default = "default_height")]
+    pub height: u32,
+    /// Unix seconds; keeps the home screen in creation order.
+    #[serde(default)]
+    pub created_at: u64,
+}
+
+fn default_width() -> u32 {
+    DEFAULT_WIDTH
+}
+
+fn default_height() -> u32 {
+    DEFAULT_HEIGHT
+}
+
+fn root(app_dir: &Path) -> PathBuf {
+    app_dir.join("instances")
+}
+
+fn file_of(app_dir: &Path, id: &str) -> Result<PathBuf> {
+    Ok(root(app_dir).join(check_id(id)?).join(FILE))
+}
+
+/// Every saved instance, oldest first. Folders without a readable `instance.json` are skipped.
+pub fn list(app_dir: &Path) -> Vec<Instance> {
+    let Ok(entries) = std::fs::read_dir(root(app_dir)) else {
+        return Vec::new();
+    };
+    let mut out: Vec<Instance> = entries
+        .flatten()
+        .filter_map(|e| {
+            let id = e.file_name().to_str()?.to_string();
+            get(app_dir, &id).ok()
+        })
+        .collect();
+    out.sort_by(|a, b| (a.created_at, &a.name).cmp(&(b.created_at, &b.name)));
+    out
+}
+
+pub fn get(app_dir: &Path, id: &str) -> Result<Instance> {
+    let file = file_of(app_dir, id)?;
+    let text =
+        std::fs::read_to_string(&file).map_err(|_| Error::UnknownInstance(id.to_string()))?;
+    let inst: Instance = serde_json::from_str(&text)?;
+    if inst.id != id {
+        return Err(Error::UnknownInstance(id.to_string()));
+    }
+    Ok(inst)
+}
+
+/// Checks a draft before it is saved; `total_ram_mb` is the PC's physical memory.
+pub fn validate(d: &InstanceDraft, total_ram_mb: u64) -> Result<()> {
+    let name = d.name.trim();
+    if name.is_empty() || name.chars().count() > 40 || name.chars().any(char::is_control) {
+        return Err(Error::Invalid(
+            "El nombre tiene que tener entre 1 y 40 caracteres.".into(),
+        ));
+    }
+    if versions::loader(&d.version).is_none() {
+        return Err(Error::UnknownVersion(d.version.clone()));
+    }
+    let max = u64::from(MAX_RAM_MB).min(total_ram_mb.max(u64::from(MIN_RAM_MB)));
+    if d.ram_mb < MIN_RAM_MB || u64::from(d.ram_mb) > max {
+        return Err(Error::Invalid(format!(
+            "La RAM tiene que estar entre {} y {} MB.",
+            MIN_RAM_MB, max
+        )));
+    }
+    if !(640..=7680).contains(&d.width) || !(360..=4320).contains(&d.height) {
+        return Err(Error::Invalid(
+            "El tamaño de ventana tiene que estar entre 640x360 y 7680x4320.".into(),
+        ));
+    }
+    if let Some(acc) = &d.account {
+        if !d.isolated {
+            return Err(Error::Invalid(
+                "Solo una instancia con carpeta propia puede fijar una cuenta.".into(),
+            ));
+        }
+        if !valid_mc_name(acc) {
+            return Err(Error::Invalid(format!(
+                "{acc} no es un nombre de Minecraft válido."
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Minecraft account names: 3 to 16 letters, digits or underscores.
+fn valid_mc_name(name: &str) -> bool {
+    (3..=16).contains(&name.len()) && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Folder-safe id from a name: `Test Gens 2` -> `test-gens-2`.
+pub fn slug(name: &str) -> String {
+    let mut out = String::new();
+    for c in name.trim().chars().flat_map(char::to_lowercase) {
+        let c = match c {
+            'á' | 'à' | 'ä' | 'â' => 'a',
+            'é' | 'è' | 'ë' | 'ê' => 'e',
+            'í' | 'ì' | 'ï' | 'î' => 'i',
+            'ó' | 'ò' | 'ö' | 'ô' => 'o',
+            'ú' | 'ù' | 'ü' | 'û' => 'u',
+            'ñ' => 'n',
+            c => c,
+        };
+        if c.is_ascii_alphanumeric() {
+            out.push(c);
+        } else if !out.ends_with('-') && !out.is_empty() {
+            out.push('-');
+        }
+    }
+    let out: String = out.trim_end_matches('-').chars().take(40).collect();
+    let out = out.trim_end_matches('-').to_string();
+    if out.is_empty() {
+        "instancia".into()
+    } else {
+        out
+    }
+}
+
+/// `base`, or `base-2`, `base-3`... whichever has no folder yet (case-insensitive on Windows,
+/// and ids are lowercase anyway).
+fn unique_id(app_dir: &Path, base: &str) -> String {
+    let taken = |id: &str| root(app_dir).join(id).exists();
+    if !taken(base) {
+        return base.to_string();
+    }
+    (2..)
+        .map(|n| format!("{base}-{n}"))
+        .find(|id| !taken(id))
+        .expect("some suffix is free")
+}
+
+fn save(app_dir: &Path, inst: &Instance) -> Result<()> {
+    let file = file_of(app_dir, &inst.id)?;
+    std::fs::create_dir_all(file.parent().expect("instance folder"))?;
+    write_atomic(&file, serde_json::to_string_pretty(inst)?.as_bytes())
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or_default()
+}
+
+fn apply(inst: &mut Instance, d: &InstanceDraft) {
+    inst.name = d.name.trim().to_string();
+    inst.version = d.version.clone();
+    inst.ram_mb = d.ram_mb;
+    inst.isolated = d.isolated;
+    inst.account = if d.isolated { d.account.clone() } else { None };
+    inst.width = d.width;
+    inst.height = d.height;
+}
+
+pub fn create(app_dir: &Path, d: &InstanceDraft, total_ram_mb: u64) -> Result<Instance> {
+    validate(d, total_ram_mb)?;
+    let _w = WRITE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut inst = Instance {
+        id: unique_id(app_dir, &slug(&d.name)),
+        name: String::new(),
+        version: String::new(),
+        ram_mb: 0,
+        isolated: false,
+        account: None,
+        width: DEFAULT_WIDTH,
+        height: DEFAULT_HEIGHT,
+        created_at: now(),
+    };
+    apply(&mut inst, d);
+    save(app_dir, &inst)?;
+    Ok(inst)
+}
+
+/// Changes take effect on the next launch; a running client keeps what it started with.
+pub fn update(app_dir: &Path, id: &str, d: &InstanceDraft, total_ram_mb: u64) -> Result<Instance> {
+    validate(d, total_ram_mb)?;
+    let _w = WRITE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut inst = get(app_dir, id)?;
+    apply(&mut inst, d);
+    save(app_dir, &inst)?;
+    Ok(inst)
+}
+
+/// On the very first start (no `instances` folder yet) makes "Principal": the default
+/// version in Lunar's own folders, with Lunar's mods and active account.
+pub fn ensure_default(app_dir: &Path) -> Result<()> {
+    if root(app_dir).exists() {
+        return Ok(());
+    }
+    let _w = WRITE.lock().unwrap_or_else(|e| e.into_inner());
+    save(
+        app_dir,
+        &Instance {
+            id: DEFAULT_ID.into(),
+            name: DEFAULT_NAME.into(),
+            version: DEFAULT_VERSION.into(),
+            ram_mb: DEFAULT_RAM_MB,
+            isolated: false,
+            account: None,
+            width: DEFAULT_WIDTH,
+            height: DEFAULT_HEIGHT,
+            created_at: now(),
+        },
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn draft(name: &str) -> InstanceDraft {
+        InstanceDraft {
+            name: name.into(),
+            version: "1.21.11".into(),
+            ram_mb: 4096,
+            isolated: false,
+            account: None,
+            width: 1280,
+            height: 720,
+        }
+    }
+
+    #[test]
+    fn slugs_are_folder_safe() {
+        assert_eq!(slug("Test Gens 2"), "test-gens-2");
+        assert_eq!(slug("  Ñandú PvP!! "), "nandu-pvp");
+        assert_eq!(slug("../.."), "instancia");
+        assert_eq!(slug("a".repeat(60).as_str()).len(), 40);
+        assert!(crate::paths::valid_id(&slug("Hola - Mundo")));
+    }
+
+    #[test]
+    fn create_update_list_and_unique_ids() {
+        let d = tempfile::tempdir().unwrap();
+        ensure_default(d.path()).unwrap();
+        ensure_default(d.path()).unwrap();
+        assert_eq!(list(d.path()).len(), 1);
+        assert_eq!(list(d.path())[0].id, DEFAULT_ID);
+
+        let a = create(d.path(), &draft("Test"), 16384).unwrap();
+        let b = create(d.path(), &draft("test"), 16384).unwrap();
+        assert_eq!((a.id.as_str(), b.id.as_str()), ("test", "test-2"));
+
+        let mut iso = draft("Test");
+        iso.isolated = true;
+        iso.account = Some("Alpha_1".into());
+        iso.ram_mb = 2048;
+        let a2 = update(d.path(), "test", &iso, 16384).unwrap();
+        assert_eq!(a2.id, "test");
+        assert_eq!(a2.account.as_deref(), Some("Alpha_1"));
+        assert_eq!(get(d.path(), "test").unwrap(), a2);
+        assert_eq!(list(d.path()).len(), 3);
+
+        // An account only sticks to isolated instances.
+        iso.isolated = false;
+        assert!(update(d.path(), "test", &iso, 16384).is_err());
+    }
+
+    #[test]
+    fn first_start_only_seeds_once() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d.path().join("instances")).unwrap();
+        ensure_default(d.path()).unwrap();
+        assert!(
+            list(d.path()).is_empty(),
+            "the user deleted everything: leave it so"
+        );
+    }
+
+    #[test]
+    fn drafts_are_validated() {
+        let ok = draft("Hola");
+        assert!(validate(&ok, 16384).is_ok());
+        let bad = |f: &dyn Fn(&mut InstanceDraft)| {
+            let mut d = ok.clone();
+            f(&mut d);
+            validate(&d, 16384).is_err()
+        };
+        assert!(bad(&|d| d.name = "  ".into()));
+        assert!(bad(&|d| d.name = "x".repeat(41)));
+        assert!(bad(&|d| d.version = "1.2.3".into()));
+        assert!(bad(&|d| d.ram_mb = 512));
+        assert!(bad(&|d| d.ram_mb = 20000));
+        assert!(bad(&|d| d.width = 100));
+        assert!(bad(&|d| {
+            d.isolated = true;
+            d.account = Some("no spaces".into());
+        }));
+        let mut tiny = ok.clone();
+        tiny.ram_mb = MIN_RAM_MB;
+        assert!(
+            validate(&tiny, 512).is_ok(),
+            "tiny PCs still allow the minimum"
+        );
+    }
+
+    #[test]
+    fn unknown_or_tampered_ids_are_rejected() {
+        let d = tempfile::tempdir().unwrap();
+        assert!(get(d.path(), "nope").is_err());
+        assert!(get(d.path(), "../x").is_err());
+        let inst = create(d.path(), &draft("Real"), 16384).unwrap();
+        let moved = d.path().join("instances").join("other");
+        std::fs::create_dir_all(&moved).unwrap();
+        std::fs::copy(
+            d.path().join("instances").join(&inst.id).join(FILE),
+            moved.join(FILE),
+        )
+        .unwrap();
+        assert!(get(d.path(), "other").is_err(), "id must match its folder");
+    }
+}

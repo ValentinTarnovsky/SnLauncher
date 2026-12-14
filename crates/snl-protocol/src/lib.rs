@@ -85,7 +85,35 @@ pub struct InstanceView {
     pub isolated: bool,
     /// Minecraft name of the account this instance starts with, when it has its own.
     pub account: Option<String>,
+    pub width: u32,
+    pub height: u32,
     pub clients: Vec<ClientView>,
+}
+
+/// What the user fills in to create or edit an instance.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstanceDraft {
+    pub name: String,
+    pub version: String,
+    pub ram_mb: u32,
+    #[serde(default)]
+    pub isolated: bool,
+    /// Minecraft name to always start with; only for isolated instances. `None` keeps the
+    /// account the instance used last.
+    #[serde(default)]
+    pub account: Option<String>,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Everything the home screen (and `snl status`) shows, read in one go.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppView {
+    pub lunar: LunarView,
+    pub versions: Vec<VersionView>,
+    pub instances: Vec<InstanceView>,
+    /// Physical memory of the PC, to bound the RAM slider.
+    pub total_ram_mb: u64,
 }
 
 /// A running Minecraft client started by SnLauncher.
@@ -99,6 +127,8 @@ pub struct ClientView {
     pub started_at: u64,
     /// Private bytes (commit) of the process, the number that fills the PC.
     pub private_bytes: u64,
+    /// Has a visible window; a client without one is still starting or stuck closing.
+    pub window: bool,
 }
 
 /// What SnLauncher sees of the Lunar install.

@@ -143,10 +143,14 @@ pub fn running_client(id: &str) -> Option<(u32, u64)> {
     procs::find_instance(id)
 }
 
-/// Deletes an isolated instance's folder, refusing while a client of it is open or starting.
-pub fn remove_instance(ctx: &Ctx, id: &str) -> Result<()> {
-    let dir = ctx.instance_dir(id)?;
-    let _claim = Claim::take(&ctx.app_dir, id, Some(&dir))?;
+/// Deletes an instance's folder (its settings, logs and, when isolated, its own data and mods;
+/// never Lunar's files), refusing while a client of it is open or starting.
+pub fn remove_instance(app_dir: &Path, id: &str) -> Result<()> {
+    let dir = app_dir.join("instances").join(crate::paths::check_id(id)?);
+    let _claim = Claim::take(app_dir, id, Some(&dir))?;
+    if !dir.exists() {
+        return Err(Error::UnknownInstance(id.to_string()));
+    }
     isolation::remove(&dir)
 }
 

@@ -30,7 +30,7 @@ async fn main() {
     if version == "remove" {
         // `launch -- remove <ID>`: deletes an isolated instance folder, junctions as links.
         let id = args.get(1).expect("instance id");
-        if let Err(e) = runner::remove_instance(&ctx, id) {
+        if let Err(e) = runner::remove_instance(&ctx.app_dir, id) {
             eprintln!("error: {e}");
             std::process::exit(1);
         }

@@ -1,9 +1,15 @@
-//! Process queries on Windows: is a PID still the same process, and how much it commits.
+//! Process queries on Windows: is a PID still the same process, how much it commits, which
+//! instance it belongs to, and closing it.
 
-use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
+use std::collections::{HashMap, HashSet};
+use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HWND, LPARAM};
 use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
 use windows_sys::Win32::System::Threading::{
     GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_TERMINATE, TerminateProcess,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GetWindowThreadProcessId, IsWindowVisible, PostMessageW, WM_CLOSE,
 };
 
 const STILL_ACTIVE: u32 = 259;
@@ -12,8 +18,12 @@ struct Handle(HANDLE);
 
 impl Handle {
     fn open(pid: u32) -> Option<Self> {
+        Self::open_with(pid, PROCESS_QUERY_LIMITED_INFORMATION)
+    }
+
+    fn open_with(pid: u32, access: u32) -> Option<Self> {
         // SAFETY: plain Win32 call; a null handle means failure and is checked.
-        let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        let h = unsafe { OpenProcess(access, 0, pid) };
         if h.is_null() { None } else { Some(Self(h)) }
     }
 }
@@ -36,7 +46,10 @@ pub struct ProcInfo {
 
 /// `Some` while `pid` is running.
 pub fn query(pid: u32) -> Option<ProcInfo> {
-    let h = Handle::open(pid)?;
+    info(&Handle::open(pid)?)
+}
+
+fn info(h: &Handle) -> Option<ProcInfo> {
     let mut code = 0u32;
     // SAFETY: valid handle and out pointer.
     if unsafe { GetExitCodeProcess(h.0, &mut code) } == 0 || code != STILL_ACTIVE {
@@ -134,15 +147,19 @@ pub enum Scan {
     Unsure,
 }
 
-/// The running client started for instance `id`: a process whose command line carries
-/// `-Dsnlauncher.instance=<id>`. This still works when SnLauncher was closed or crashed after
-/// starting the client.
-pub fn scan_instance(id: &str) -> Scan {
+/// Every process carrying an instance marker, read in one pass.
+struct Snapshot {
+    /// Instance id -> (pid, creation time).
+    found: HashMap<String, (u32, u64)>,
+    /// Some Java process (or one carrying a marker) could not be read: a client may hide there.
+    unsure: bool,
+}
+
+/// `None` when Windows could not list the processes at all.
+fn snapshot() -> Option<Snapshot> {
     use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
-    let marker = format!("-D{}={id}", crate::launch::INSTANCE_PROPERTY);
-    let Ok(mut sys) = System::new() else {
-        return Scan::Unsure;
-    };
+    let prefix = format!("-D{}=", crate::launch::INSTANCE_PROPERTY);
+    let mut sys = System::new().ok()?;
     // Zero means Windows could not take the process snapshot: no list proves nothing.
     if sys.refresh_processes_specifics(
         ProcessesToUpdate::All,
@@ -150,8 +167,9 @@ pub fn scan_instance(id: &str) -> Scan {
         ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always),
     ) == 0
     {
-        return Scan::Unsure;
+        return None;
     }
+    let mut found = HashMap::new();
     let mut unsure = false;
     for p in sys.processes().values() {
         let name = p.name().to_string_lossy().to_lowercase();
@@ -160,15 +178,100 @@ pub fn scan_instance(id: &str) -> Scan {
             unsure |= java;
             continue;
         }
-        if p.cmd().iter().any(|a| a.to_str() == Some(marker.as_str())) {
-            let pid = p.pid().as_u32();
-            if let Some(info) = query(pid) {
-                return Scan::Found(pid, info.created);
+        let Some(id) = p
+            .cmd()
+            .iter()
+            .find_map(|a| a.to_str()?.strip_prefix(prefix.as_str()))
+        else {
+            continue;
+        };
+        let pid = p.pid().as_u32();
+        match query(pid) {
+            Some(info) => {
+                found.insert(id.to_string(), (pid, info.created));
             }
-            unsure = true;
+            None => unsure = true,
         }
     }
-    if unsure { Scan::Unsure } else { Scan::NotFound }
+    Some(Snapshot { found, unsure })
+}
+
+/// The running client started for instance `id`: a process whose command line carries
+/// `-Dsnlauncher.instance=<id>`. This still works when SnLauncher was closed or crashed after
+/// starting the client.
+pub fn scan_instance(id: &str) -> Scan {
+    let Some(s) = snapshot() else {
+        return Scan::Unsure;
+    };
+    match s.found.get(id) {
+        Some(&(pid, created)) => Scan::Found(pid, created),
+        None if s.unsure => Scan::Unsure,
+        None => Scan::NotFound,
+    }
+}
+
+/// Every running client started by SnLauncher, by instance id (best effort, for display).
+pub fn running_instances() -> HashMap<String, (u32, u64)> {
+    snapshot().map(|s| s.found).unwrap_or_default()
+}
+
+/// Visible top-level windows with the process that owns each.
+fn top_windows() -> Vec<(HWND, u32)> {
+    unsafe extern "system" fn collect(hwnd: HWND, lp: LPARAM) -> i32 {
+        // SAFETY: `lp` is the Vec passed to EnumWindows below, alive for the whole call.
+        let out = unsafe { &mut *(lp as *mut Vec<(HWND, u32)>) };
+        // SAFETY: `hwnd` comes from EnumWindows.
+        if unsafe { IsWindowVisible(hwnd) } != 0 {
+            let mut pid = 0u32;
+            // SAFETY: valid window and out pointer.
+            unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+            out.push((hwnd, pid));
+        }
+        1
+    }
+    let mut out: Vec<(HWND, u32)> = Vec::new();
+    // SAFETY: the callback only touches `out`, which outlives the call.
+    unsafe { EnumWindows(Some(collect), &mut out as *mut Vec<(HWND, u32)> as LPARAM) };
+    out
+}
+
+/// Processes that own at least one visible top-level window. A client whose process runs
+/// without one is still starting or stuck closing (1.8.9 does that).
+pub fn pids_with_windows() -> HashSet<u32> {
+    top_windows().into_iter().map(|(_, pid)| pid).collect()
+}
+
+/// Asks `pid` to close the way the window's X button does (Minecraft saves first).
+/// `false` when it has no visible window to ask.
+pub fn close_windows(pid: u32) -> bool {
+    let mut any = false;
+    for (hwnd, owner) in top_windows() {
+        if owner == pid {
+            // SAFETY: posting to a window that closed in the meantime just fails.
+            unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) };
+            any = true;
+        }
+    }
+    any
+}
+
+/// Ends the process `pid` only if it is still the one started at `created`; identity and
+/// termination use the same handle, so a reused PID is never hit.
+pub fn terminate(pid: u32, created: u64) -> bool {
+    let Some(h) = Handle::open_with(pid, PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION)
+    else {
+        return false;
+    };
+    if info(&h).is_none_or(|i| i.created != created) {
+        return false;
+    }
+    // SAFETY: valid handle opened with PROCESS_TERMINATE.
+    unsafe { TerminateProcess(h.0, 1) != 0 }
+}
+
+/// FILETIME ticks (100 ns since 1601) to Unix seconds.
+pub fn filetime_to_unix(ft: u64) -> u64 {
+    (ft / 10_000_000).saturating_sub(11_644_473_600)
 }
 
 /// `Some` when the instance's client is certainly running.
@@ -203,5 +306,51 @@ mod tests {
         assert!(find_instance("no-such-instance-xyz").is_none());
         assert_ne!(scan_instance("no-such-instance-xyz"), Scan::Found(0, 0));
         assert_ne!(state(pid, 1), State::Alive);
+        assert!(
+            !terminate(pid, 1),
+            "never ends a process it cannot identify"
+        );
+    }
+
+    #[test]
+    fn markers_are_found_and_ended_only_with_the_right_identity() {
+        let mut child = std::process::Command::new("cmd")
+            // cmd runs `ping ... & rem <marker>`: the marker is its own argument and harmless.
+            .args([
+                "/C",
+                "ping",
+                "-n",
+                "10",
+                "127.0.0.1",
+                ">NUL",
+                "&",
+                "rem",
+                "-Dsnlauncher.instance=snl-test-marker",
+            ])
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let seen = (0..40).find_map(|_| {
+            running_instances()
+                .get("snl-test-marker")
+                .copied()
+                .or_else(|| {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    None
+                })
+        });
+        let (found_pid, created) = seen.expect("marker seen");
+        assert_eq!(found_pid, pid);
+        assert_eq!(scan_instance("snl-test-marker"), Scan::Found(pid, created));
+        assert!(!terminate(pid, created + 1));
+        assert!(terminate(pid, created));
+        child.wait().unwrap();
+    }
+
+    #[test]
+    fn filetime_converts_to_unix() {
+        // 2026-01-01T00:00:00Z
+        assert_eq!(filetime_to_unix(134_116_992_000_000_000), 1_767_225_600);
+        assert_eq!(filetime_to_unix(0), 0);
     }
 }

@@ -1,0 +1,269 @@
+//! What the app can do, in one place: the UI's Tauri commands and (later) the `snl` control
+//! pipe both call these, so they always agree.
+
+use crate::download::{OnProgress, Progress};
+use crate::error::{Error, Result};
+use crate::instances::{self, Instance};
+use crate::lunar::accounts::{self, Accounts};
+use crate::lunar::install::{self, LunarInstall};
+use crate::lunar::versions;
+use crate::procs;
+use crate::runner::{self, Ctx, Request, Started};
+use serde::Serialize;
+use snl_protocol::{AppView, ClientView, InstanceDraft, InstanceView, LunarView};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+pub struct Service {
+    app_dir: PathBuf,
+    /// Built once Lunar is found; looked for again while it is missing.
+    ctx: Mutex<Option<Arc<Ctx>>>,
+    total_ram_mb: u64,
+}
+
+/// What a stop request did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopOutcome {
+    /// The window was asked to close; Minecraft saves and exits on its own.
+    Closing,
+    /// The client has no window to ask (stuck closing, or still starting): only a forced
+    /// close ends it.
+    NoWindow,
+    /// Ended by force.
+    Killed,
+    NotRunning,
+}
+
+impl Service {
+    pub fn new(app_dir: PathBuf) -> Self {
+        // A failure here only means no "Principal" instance; the app still opens.
+        let _ = instances::ensure_default(&app_dir);
+        Self {
+            app_dir,
+            ctx: Mutex::new(None),
+            total_ram_mb: total_ram_mb(),
+        }
+    }
+
+    pub fn app_dir(&self) -> &Path {
+        &self.app_dir
+    }
+
+    fn ctx(&self) -> Result<Arc<Ctx>> {
+        let mut slot = self.ctx.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ctx) = slot.as_ref() {
+            return Ok(ctx.clone());
+        }
+        let li = LunarInstall::detect().ok_or(Error::LunarNotFound)?;
+        let ctx = Arc::new(Ctx::new(li, self.app_dir.clone())?);
+        *slot = Some(ctx.clone());
+        Ok(ctx)
+    }
+
+    pub fn snapshot(&self) -> AppView {
+        let running = procs::running_instances();
+        let windows = if running.is_empty() {
+            HashSet::new()
+        } else {
+            procs::pids_with_windows()
+        };
+        let instances = instances::list(&self.app_dir)
+            .into_iter()
+            .map(|i| view(i, &running, &windows))
+            .collect();
+        AppView {
+            lunar: self.lunar_view(),
+            versions: versions::views(),
+            instances,
+            total_ram_mb: self.total_ram_mb,
+        }
+    }
+
+    fn lunar_view(&self) -> LunarView {
+        let Ok(ctx) = self.ctx() else {
+            return LunarView {
+                found: false,
+                official_launcher_open: false,
+                accounts: Vec::new(),
+            };
+        };
+        let accounts = Accounts::read(&ctx.install.accounts_path())
+            .map(|a| a.views(&accounts::now_iso()))
+            .unwrap_or_default();
+        LunarView {
+            found: true,
+            official_launcher_open: install::official_launcher_open(),
+            accounts,
+        }
+    }
+
+    pub fn create(&self, draft: &InstanceDraft) -> Result<InstanceView> {
+        let inst = instances::create(&self.app_dir, draft, self.total_ram_mb)?;
+        Ok(view(inst, &HashMap::new(), &HashSet::new()))
+    }
+
+    pub fn update(&self, id: &str, draft: &InstanceDraft) -> Result<InstanceView> {
+        let inst = instances::update(&self.app_dir, id, draft, self.total_ram_mb)?;
+        Ok(view(inst, &HashMap::new(), &HashSet::new()))
+    }
+
+    pub fn delete(&self, id: &str) -> Result<()> {
+        runner::remove_instance(&self.app_dir, id)
+    }
+
+    pub async fn launch(&self, id: &str, on_progress: OnProgress) -> Result<Started> {
+        let inst = instances::get(&self.app_dir, id)?;
+        let ctx = self.ctx()?;
+        runner::launch(
+            &ctx,
+            &Request {
+                instance_id: &inst.id,
+                version: &inst.version,
+                ram_mb: inst.ram_mb,
+                isolated: inst.isolated,
+                account: inst.account.as_deref(),
+                width: inst.width,
+                height: inst.height,
+                on_progress,
+            },
+        )
+        .await
+    }
+
+    /// Closes the instance's client like its X button does, or by force.
+    pub fn stop(&self, id: &str, force: bool) -> Result<StopOutcome> {
+        crate::paths::check_id(id)?;
+        let Some((pid, created)) = runner::running_client(id) else {
+            return Ok(StopOutcome::NotRunning);
+        };
+        if force {
+            return Ok(if procs::terminate(pid, created) {
+                StopOutcome::Killed
+            } else {
+                StopOutcome::NotRunning
+            });
+        }
+        Ok(if procs::close_windows(pid) {
+            StopOutcome::Closing
+        } else {
+            StopOutcome::NoWindow
+        })
+    }
+
+    /// Opens the official Lunar launcher, which the game needs to refresh an expired session.
+    pub fn open_official_launcher(&self) -> Result<()> {
+        let exe = install::official_launcher_exe().ok_or_else(|| {
+            Error::Invalid("No encontré el launcher oficial de Lunar Client.".into())
+        })?;
+        std::process::Command::new(exe).spawn()?;
+        Ok(())
+    }
+}
+
+fn view(
+    inst: Instance,
+    running: &HashMap<String, (u32, u64)>,
+    windows: &HashSet<u32>,
+) -> InstanceView {
+    let clients = running
+        .get(&inst.id)
+        .map(|&(pid, created)| ClientView {
+            pid,
+            instance_id: inst.id.clone(),
+            instance_name: inst.name.clone(),
+            version: inst.version.clone(),
+            started_at: procs::filetime_to_unix(created),
+            private_bytes: procs::query(pid).map(|p| p.private_bytes).unwrap_or(0),
+            window: windows.contains(&pid),
+        })
+        .into_iter()
+        .collect();
+    InstanceView {
+        id: inst.id,
+        name: inst.name,
+        version: inst.version,
+        ram_mb: inst.ram_mb,
+        isolated: inst.isolated,
+        account: inst.account,
+        width: inst.width,
+        height: inst.height,
+        clients,
+    }
+}
+
+fn total_ram_mb() -> u64 {
+    use sysinfo::{MemoryRefreshKind, RefreshKind, System};
+    System::new_with_specifics(
+        RefreshKind::nothing().with_memory(MemoryRefreshKind::nothing().with_ram()),
+    )
+    .map(|s| s.total_memory() / (1024 * 1024))
+    .unwrap_or(u64::from(instances::MAX_RAM_MB))
+}
+
+/// Progress callback that forwards at most ~10 updates a second (plus the first and last of
+/// each stage), so thousands of small files do not flood the UI.
+pub fn throttled(forward: impl Fn(Progress) + Send + Sync + 'static) -> OnProgress {
+    let last = Mutex::new((None::<&'static str>, std::time::Instant::now()));
+    Arc::new(move |p: Progress| {
+        let mut l = last.lock().unwrap_or_else(|e| e.into_inner());
+        let edge = l.0 != Some(p.stage) || p.done == 0 || p.done == p.total;
+        if edge || l.1.elapsed() >= std::time::Duration::from_millis(100) {
+            *l = (Some(p.stage), std::time::Instant::now());
+            drop(l);
+            forward(p);
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn throttle_keeps_edges_and_drops_bursts() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let s2 = seen.clone();
+        let on = throttled(move |p| s2.lock().unwrap().push(p.done));
+        for done in 0..=1000 {
+            on(Progress {
+                stage: "x",
+                done,
+                total: 1000,
+            });
+        }
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.first(), Some(&0));
+        assert_eq!(seen.last(), Some(&1000));
+        assert!(seen.len() < 50, "burst was throttled: {}", seen.len());
+    }
+
+    #[test]
+    fn snapshot_and_crud_without_lunar_data() {
+        let d = tempfile::tempdir().unwrap();
+        let s = Service::new(d.path().to_path_buf());
+        let v = s.snapshot();
+        assert_eq!(v.instances.len(), 1);
+        assert_eq!(v.instances[0].id, instances::DEFAULT_ID);
+        assert!(v.instances[0].clients.is_empty());
+        assert!(!v.versions.is_empty());
+        assert!(v.total_ram_mb > 0);
+
+        let draft = InstanceDraft {
+            name: "Test".into(),
+            version: "1.8.9".into(),
+            ram_mb: 2048,
+            isolated: true,
+            account: None,
+            width: 854,
+            height: 480,
+        };
+        let created = s.create(&draft).unwrap();
+        assert_eq!(created.id, "test");
+        assert_eq!(s.stop("test", false).unwrap(), StopOutcome::NotRunning);
+        s.delete("test").unwrap();
+        assert!(s.delete("test").is_err());
+        assert_eq!(s.snapshot().instances.len(), 1);
+    }
+}
