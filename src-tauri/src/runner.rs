@@ -85,12 +85,11 @@ static STARTING: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new(
 /// (app, CLI, dev example), plus an in-process list for the same process.
 pub struct Claim {
     id: String,
-    _lock: std::fs::File,
+    _lock: crate::lock::FileLock,
 }
 
 impl Claim {
-    pub fn take(id: &str, inst_dir: &Path) -> Result<Self> {
-        use std::os::windows::fs::OpenOptionsExt;
+    pub fn take(app_dir: &Path, id: &str, inst_dir: &Path) -> Result<Self> {
         let busy = || Error::Invalid(format!("La instancia {id} ya se está abriendo o cerrando."));
         std::fs::create_dir_all(inst_dir)?;
         {
@@ -99,15 +98,12 @@ impl Claim {
                 return Err(busy());
             }
         }
-        // share_mode(0): a second process cannot open the lock file while we hold it.
-        let lock = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .share_mode(0)
-            .open(inst_dir.join(".lock"))
-            .map_err(|_| busy())?;
+        // Kept outside the instance folder so removing the folder never fights the lock.
+        let lock = crate::lock::FileLock::try_acquire(&crate::lock::lock_path(
+            app_dir,
+            &format!("instance-{id}"),
+        ))
+        .ok_or_else(busy)?;
         if running_client(inst_dir).is_some() {
             return Err(Error::Invalid(format!(
                 "La instancia {id} ya está abierta."
@@ -140,9 +136,7 @@ pub fn remove_instance(ctx: &Ctx, id: &str) -> Result<()> {
     if !dir.exists() {
         return Ok(());
     }
-    {
-        let _claim = Claim::take(id, &dir)?;
-    }
+    let _claim = Claim::take(&ctx.app_dir, id, &dir)?;
     isolation::remove(&dir)
 }
 
@@ -168,7 +162,8 @@ pub async fn launch(ctx: &Ctx, req: &Request<'_>) -> Result<Started> {
         ));
     }
     let inst_dir = ctx.instance_dir(instance_id)?;
-    let _claim = Claim::take(instance_id, &inst_dir)?;
+    let _claim = Claim::take(&ctx.app_dir, instance_id, &inst_dir)?;
+    accounts::recover_backup(&li.accounts_path());
 
     let account_id = match req.account {
         Some(name) => {
@@ -187,8 +182,7 @@ pub async fn launch(ctx: &Ctx, req: &Request<'_>) -> Result<Started> {
     let major = versions::profile_major(req.version);
     let installation_id = li.installation_id();
 
-    accounts::recover_backup(&li.accounts_path());
-    let (meta, natives_dir, data_dir, build_dir, fabric_loader) = {
+    let (meta, natives_dir, data_dir, build_dir, fabric_loader, asset_index) = {
         let _lock = PREPARE.lock().await;
         let fetched = api::fetch(
             &ctx.http,
@@ -214,13 +208,16 @@ pub async fn launch(ctx: &Ctx, req: &Request<'_>) -> Result<Started> {
                 missing: missing.join(", "),
             });
         }
-        // Only now, with every file in place, does this answer become the offline fallback.
-        fetched.remember(req.version, &cache_dir)?;
+
         let natives_dir = natives::ensure(&fetched.meta, &build_dir, &ctx.app_dir.join("natives"))?;
         let fabric_loader = match loader {
             Loader::Fabric => Some(fabric_loader(ctx, &fetched.meta, req.version, &major).await?),
             Loader::OptiFine => None,
         };
+        let asset_index = li.asset_index(req.version)?;
+        // Only now, with every file, the loader and the assets in place, does this answer
+        // become the offline fallback.
+        fetched.remember(req.version, &cache_dir)?;
         let data_dir = if req.isolated {
             let data = inst_dir.join("data");
             isolation::prepare(&li.root, &data, &major, account_id.as_deref())?;
@@ -234,9 +231,9 @@ pub async fn launch(ctx: &Ctx, req: &Request<'_>) -> Result<Started> {
             data_dir,
             build_dir,
             fabric_loader,
+            asset_index,
         )
     };
-    let asset_index = li.asset_index(req.version)?;
 
     // The game logs in with the active account of the file in ITS data dir, so the session and
     // the expiry check come from that file, read now (after the wait above), not earlier.
@@ -334,6 +331,10 @@ pub async fn launch(ctx: &Ctx, req: &Request<'_>) -> Result<Started> {
             None
         })
     }) else {
+        // Could not identify it: never leave it running untracked.
+        if matches!(child.try_wait(), Ok(None)) {
+            let _ = child.kill();
+        }
         return Err(Error::Invalid(format!(
             "El juego se cerró apenas arrancó. Mirá el log: {}",
             stdout_log.display()
@@ -379,7 +380,10 @@ async fn fabric_loader(
         .app_dir
         .join("cache")
         .join(format!("modpack-{}.mrpack", &hash[..16.min(hash.len())]));
-    if !file.is_file() {
+    let cached_ok = std::fs::read(&file)
+        .ok()
+        .is_some_and(|b| download::sha256_hex(&b) == hash);
+    if !cached_ok {
         let bytes = ctx
             .http
             .get(url)
@@ -436,6 +440,11 @@ mod guards {
         s.original.clone().expect("set above")
     }
 
+    /// The account to restore right now (a later deliberate choice wins over an old snapshot).
+    pub fn original() -> Option<String> {
+        STATE.lock().expect("not poisoned").original.clone()
+    }
+
     pub fn end(instance_account: &str) {
         let mut s = STATE.lock().expect("not poisoned");
         if let Some(i) = s.watched.iter().position(|w| w == instance_account) {
@@ -459,10 +468,11 @@ fn guard_active_account(
     std::thread::spawn(move || {
         for _ in 0..90 {
             std::thread::sleep(Duration::from_secs(2));
+            let target = guards::original().unwrap_or_else(|| previous.clone());
             if let Some(GuardStep::Done) = guard_step(
                 &path,
                 &instance_account,
-                &previous,
+                &target,
                 baseline_expiry.as_deref(),
             ) {
                 break;
@@ -620,10 +630,10 @@ mod tests {
     #[test]
     fn a_claimed_instance_cannot_be_claimed_twice() {
         let d = tempfile::tempdir().unwrap();
-        let c = Claim::take("dup-test", d.path()).unwrap();
-        assert!(Claim::take("dup-test", d.path()).is_err());
+        let c = Claim::take(d.path(), "dup-test", d.path()).unwrap();
+        assert!(Claim::take(d.path(), "dup-test", d.path()).is_err());
         drop(c);
-        assert!(Claim::take("dup-test", d.path()).is_ok());
+        assert!(Claim::take(d.path(), "dup-test", d.path()).is_ok());
     }
 
     #[test]
@@ -653,7 +663,7 @@ mod tests {
             running_client(d.path()).is_none(),
             "PID reused by another process"
         );
-        assert!(Claim::take("running-test", d.path()).is_ok());
+        assert!(Claim::take(d.path(), "running-test", d.path()).is_ok());
     }
 
     #[test]

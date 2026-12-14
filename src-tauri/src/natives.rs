@@ -2,9 +2,11 @@
 //! by their checksums, instead of guessing which `natives/<hash>` folder Lunar made.
 
 use crate::error::Result;
+use crate::lock::{FileLock, lock_path};
 use crate::lunar::api::{ArtifactKind, LaunchMeta};
 use crate::paths::join_under;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 const DONE_MARKER: &str = ".snl-complete";
 
@@ -28,6 +30,15 @@ pub fn ensure(meta: &LaunchMeta, multiver: &Path, root: &Path) -> Result<PathBuf
         return Ok(dir);
     }
     std::fs::create_dir_all(root)?;
+    // Publication is shared by every SnLauncher process: one at a time per natives set.
+    let app_dir = root.parent().unwrap_or(root);
+    let _lock = FileLock::acquire(
+        &lock_path(app_dir, &format!("natives-{key}")),
+        Duration::from_secs(120),
+    )?;
+    if dir.join(DONE_MARKER).is_file() {
+        return Ok(dir);
+    }
     let staged = root.join(format!(
         ".{key}.{}.snl-staging",
         uuid::Uuid::new_v4().simple()

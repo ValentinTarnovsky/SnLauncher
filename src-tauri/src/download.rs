@@ -171,7 +171,7 @@ pub async fn ensure_version(
         on,
     )
     .await?;
-    let build_dir = store.build_dir(&app_dir.join("builds"), meta)?;
+    let build_dir = store.build_dir(&mut cache, &app_dir.join("builds"), meta)?;
 
     // 2. Java.
     let java = li.java(meta)?;
@@ -253,8 +253,9 @@ pub async fn ensure_version(
     Ok(build_dir)
 }
 
-/// A runtime is usable when javaw.exe, java.exe and the server jvm.dll are there and all three
-/// carry Azul Systems' signature (true of every JRE Lunar ships).
+/// A runtime is usable when javaw.exe, java.exe and the server jvm.dll are there and carry
+/// Azul Systems' signature (true of every JRE Lunar ships), and the class library
+/// (`lib/modules`) and `release` file an interrupted extraction would miss are present.
 fn java_ok(javaw: &Path) -> Result<()> {
     let bin = javaw
         .parent()
@@ -264,7 +265,12 @@ fn java_ok(javaw: &Path) -> Result<()> {
         bin.join("java.exe"),
         bin.join("server").join("jvm.dll"),
     ];
-    if files.iter().all(|f| f.is_file() && signature::is_azul(f)) {
+    let home = bin
+        .parent()
+        .ok_or_else(|| Error::Invalid("Ruta de Java inesperada.".into()))?;
+    let layout = home.join("release").is_file()
+        && std::fs::metadata(home.join("lib").join("modules")).is_ok_and(|m| m.len() > 1_000_000);
+    if layout && files.iter().all(|f| f.is_file() && signature::is_azul(f)) {
         Ok(())
     } else {
         Err(Error::Invalid(

@@ -4,6 +4,7 @@ pub mod download;
 pub mod error;
 pub mod isolation;
 pub mod launch;
+pub mod lock;
 pub mod lunar;
 pub mod natives;
 pub mod paths;
