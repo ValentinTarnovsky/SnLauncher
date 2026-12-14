@@ -30,7 +30,10 @@ async fn main() {
     if version == "remove" {
         // `launch -- remove <ID>`: deletes an isolated instance folder, junctions as links.
         let id = args.get(1).expect("instance id");
-        snlauncher_lib::isolation::remove(&ctx.instance_dir(id).unwrap()).unwrap();
+        if let Err(e) = runner::remove_instance(&ctx, id) {
+            eprintln!("error: {e}");
+            std::process::exit(1);
+        }
         println!("removed {id}");
         return;
     }

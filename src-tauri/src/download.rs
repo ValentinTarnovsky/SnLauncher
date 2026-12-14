@@ -12,6 +12,7 @@ use crate::lunar::api::{ArtifactKind, LaunchMeta};
 use crate::lunar::install::LunarInstall;
 use crate::paths::join_under;
 use crate::signature;
+use crate::store::Store;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -134,13 +135,16 @@ pub async fn ensure_version(
     li: &LunarInstall,
     meta: &LaunchMeta,
     raw_meta: &serde_json::Value,
-    cache_dir: &Path,
+    app_dir: &Path,
     on: &OnProgress,
-) -> Result<()> {
+) -> Result<PathBuf> {
+    let cache_dir = app_dir.join("cache");
     let cache_file = cache_dir.join("sha1-cache.json");
     let mut cache = HashCache::load(&cache_file);
 
-    // 1. Artifacts: class path, natives and external files, all in multiver.
+    // 1. Artifacts (class path, natives, external files) into the content-addressed store:
+    // linked from Lunar's own folder when it already has the right file, else downloaded.
+    let store = Store::new(app_dir);
     let mv = li.multiver();
     let mut wanted = Vec::new();
     for a in meta
@@ -149,8 +153,12 @@ pub async fn ensure_version(
         .iter()
         .filter(|a| a.kind != ArtifactKind::Other)
     {
+        let existing = join_under(&mv, &a.name)?;
+        if store.adopt(&mut cache, &existing, &a.sha1)? {
+            continue;
+        }
         wanted.push(Wanted {
-            path: join_under(&mv, &a.name)?,
+            path: store.path_of(&a.sha1)?,
             sha1: a.sha1.clone(),
             url: a.url.clone(),
         });
@@ -163,10 +171,11 @@ pub async fn ensure_version(
         on,
     )
     .await?;
+    let build_dir = store.build_dir(&app_dir.join("builds"), meta)?;
 
     // 2. Java.
     let java = li.java(meta)?;
-    if !java.is_file() {
+    if java_ok(&java).is_err() {
         on(Progress {
             stage: "Descargando Java",
             done: 0,
@@ -192,25 +201,11 @@ pub async fn ensure_version(
         }
         let bytes = bytes.ok_or(last_err)?;
         let dest = java_root(li, meta)?;
-        install_archive(&bytes, &dest, |staged| {
-            let rel = java
-                .strip_prefix(&dest)
-                .map_err(|_| Error::Invalid("Ruta de Java inesperada.".into()))?;
-            let exe = staged.join(rel);
-            let jvm = exe.parent().map(|bin| bin.join("server").join("jvm.dll"));
-            let signed = signature::is_azul(&exe)
-                && exe
-                    .parent()
-                    .is_some_and(|bin| signature::is_azul(&bin.join("java.exe")))
-                && jvm.is_some_and(|j| signature::is_azul(&j));
-            if signed {
-                Ok(())
-            } else {
-                Err(Error::Invalid(
-                    "El Java descargado no tiene la firma de Azul Systems; no lo uso.".into(),
-                ))
-            }
-        })?;
+        let rel = java
+            .strip_prefix(&dest)
+            .map_err(|_| Error::Invalid("Ruta de Java inesperada.".into()))?
+            .to_path_buf();
+        install_archive(&bytes, &dest, |root| java_ok(&root.join(&rel)))?;
     }
 
     // 3. Game UI: source zip, then its assets.
@@ -241,20 +236,41 @@ pub async fn ensure_version(
             }
         })?;
     }
-    if let Some(entries) = indexed(http, raw_meta, "ui/assets", cache_dir, "ui-index").await? {
+    if let Some(entries) = indexed(http, raw_meta, "ui/assets", &cache_dir, "ui-index").await? {
         let assets = ui_dir.join("assets");
         let wanted = to_wanted(&assets, entries)?;
         fetch_all(http, &mut cache, wanted, "Actualizando la interfaz", on).await?;
     }
 
     // 4. Textures (cosmetics and the like).
-    if let Some(entries) = indexed(http, raw_meta, "textures", cache_dir, "textures-index").await? {
+    if let Some(entries) = indexed(http, raw_meta, "textures", &cache_dir, "textures-index").await?
+    {
         let wanted = to_wanted(&li.textures_dir(), entries)?;
         fetch_all(http, &mut cache, wanted, "Actualizando texturas", on).await?;
     }
 
     cache.save(&cache_file)?;
-    Ok(())
+    Ok(build_dir)
+}
+
+/// A runtime is usable when javaw.exe, java.exe and the server jvm.dll are there and all three
+/// carry Azul Systems' signature (true of every JRE Lunar ships).
+fn java_ok(javaw: &Path) -> Result<()> {
+    let bin = javaw
+        .parent()
+        .ok_or_else(|| Error::Invalid("Ruta de Java inesperada.".into()))?;
+    let files = [
+        javaw.to_path_buf(),
+        bin.join("java.exe"),
+        bin.join("server").join("jvm.dll"),
+    ];
+    if files.iter().all(|f| f.is_file() && signature::is_azul(f)) {
+        Ok(())
+    } else {
+        Err(Error::Invalid(
+            "El Java no está completo o no tiene la firma de Azul Systems.".into(),
+        ))
+    }
 }
 
 fn java_root(li: &LunarInstall, meta: &LaunchMeta) -> Result<PathBuf> {
@@ -306,15 +322,35 @@ async fn indexed(
     ) else {
         return Ok(None);
     };
+    let want_sha = raw
+        .pointer(&format!("/{key}/indexSha1"))
+        .and_then(|v| v.as_str())
+        .map(str::to_lowercase);
+    let valid = |t: &str| {
+        want_sha
+            .as_deref()
+            .is_none_or(|w| sha1_bytes(t.as_bytes()) == w)
+    };
     // One saved copy per index URL, so an older build never reads a newer build's index.
     let url_key = &sha1_bytes(index_url.as_bytes())[..16];
     let saved = cache_dir.join(format!("{name}-{url_key}.txt"));
     let text = match get_text(http, index_url).await {
-        Ok(t) => {
+        Ok(t) if valid(&t) => {
             write_atomic(&saved, t.as_bytes())?;
             t
         }
-        Err(e) => std::fs::read_to_string(&saved).map_err(|_| e)?,
+        live => {
+            let cached = std::fs::read_to_string(&saved).ok().filter(|t| valid(t));
+            match (cached, live) {
+                (Some(t), _) => t,
+                (None, Err(e)) => return Err(e),
+                (None, Ok(_)) => {
+                    return Err(Error::Invalid(format!(
+                        "El índice {name} llegó dañado (sha1 distinto)."
+                    )));
+                }
+            }
+        }
     };
     Ok(Some((base.to_string(), parse_index(&text))))
 }
@@ -432,6 +468,14 @@ async fn get_text(http: &reqwest::Client, url: &str) -> Result<String> {
         .await?)
 }
 
+pub fn sha256_hex(b: &[u8]) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(b)
+        .iter()
+        .map(|x| format!("{x:02x}"))
+        .collect()
+}
+
 fn sha1_bytes(b: &[u8]) -> String {
     sha1_smol::Sha1::from(b).digest().to_string()
 }
@@ -523,6 +567,14 @@ fn extract_zip(bytes: &[u8], dest: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn sha256_matches_a_known_value() {
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
 
     #[test]
     fn index_parsing_skips_bad_lines() {

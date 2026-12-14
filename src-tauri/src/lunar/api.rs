@@ -72,6 +72,9 @@ pub struct BaseModpack {
     pub version: String,
     #[serde(default)]
     pub mrpack_url: Option<String>,
+    /// SHA-256 of the `.mrpack`.
+    #[serde(default)]
+    pub hash: Option<String>,
 }
 
 impl LaunchMeta {

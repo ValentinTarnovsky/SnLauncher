@@ -3,13 +3,14 @@
 use crate::error::{Error, Result};
 use std::path::{Component, Path, PathBuf};
 
-/// Instance ids are single folder names: letters, digits, `-` and `_`, 1 to 64 long.
+/// Instance ids are single folder names: lowercase letters, digits, `-` and `_`, 1 to 64 long.
+/// Lowercase only, because Windows folder names ignore case (`Main` and `main` are one folder).
 pub fn valid_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 64
         && id
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
 }
 
 pub fn check_id(id: &str) -> Result<&str> {
@@ -69,6 +70,7 @@ mod tests {
             r"C:\x",
             "a b",
             "ñ",
+            "Main",
             &"x".repeat(65),
         ] {
             assert!(!valid_id(bad), "{bad:?}");

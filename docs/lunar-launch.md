@@ -69,8 +69,14 @@ Versions need different Java versions:
 | 1.21.11 | `fabric` | Zulu 21 | |
 | 26.2 | `fabric` | Zulu 25 | Its flags add `-XX:+UseZGC -XX:+AlwaysPreTouch`. AlwaysPreTouch touches the heap that is committed at start (`-Xms`, or the JVM default when no `-Xms` is given), not the whole `-Xmx`. The guardian must not assume either amount: it reads what is really committed. |
 
+**Same names, different files.** 26.x ships its own `lunar.jar`, `genesis`, `common`, `modern` and mixin jars under the same names as 1.x. One shared folder therefore breaks two versions running at once. SnLauncher keeps every file once in a content-addressed store (`store/<sha1>`) and gives each build its own folder of hard links named the way the game expects (`builds/<key>`, `src-tauri/src/store.rs`). That folder is the class path and `--classpathDir`. A file Lunar already has with the right SHA-1 is linked from `offline/multiver` instead of downloaded, and SnLauncher never writes into `offline/multiver`.
+
+The **working directory stays `offline/multiver`**: Fabric mods keep their configs in `offline/multiver/config` (for example `disablefog`), and the class cache and `jfr` live there too.
+
+**Base modpack names differ too.** 1.21.x uses `profiles/1.21/lunar-modpack-fabric-<version>.mrpack`, while 26.x uses `profiles/26/lunar-modpack.mrpack`. SnLauncher reads any `.mrpack` of the profile whose `dependencies.minecraft` matches. Otherwise it downloads the API's `baseModpack.mrpackUrl`, checked against its SHA-256 `hash`.
+
 **Builds change often.** Between the spike and the first real launch (the same day) Lunar shipped a new build: different jars and a new UI. The API always answers the newest build, and the official launcher only downloads it when it is opened. SnLauncher therefore downloads what changed itself, into the same folders (`src-tauri/src/download.rs`):
-- **Artifacts:** into `offline/multiver`.
+- **Artifacts:** into the store described above.
 - **JRE zip:** into `jre/<folderChecksum>`.
 - **UI:** `ui.sourceUrl` into `ui/<sourceSha1>`, plus the UI assets.
 - **Textures.**

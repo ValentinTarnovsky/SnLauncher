@@ -81,11 +81,33 @@ static PREPARE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 /// Instances being started right now (between the first check and the spawned process).
 static STARTING: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
-/// Holds an instance as "starting" until dropped.
-struct Claim(String);
+/// Holds an instance until dropped: an exclusive lock file shared by every SnLauncher process
+/// (app, CLI, dev example), plus an in-process list for the same process.
+pub struct Claim {
+    id: String,
+    _lock: std::fs::File,
+}
 
 impl Claim {
-    fn take(id: &str, inst_dir: &Path) -> Result<Self> {
+    pub fn take(id: &str, inst_dir: &Path) -> Result<Self> {
+        use std::os::windows::fs::OpenOptionsExt;
+        let busy = || Error::Invalid(format!("La instancia {id} ya se está abriendo o cerrando."));
+        std::fs::create_dir_all(inst_dir)?;
+        {
+            let starting = STARTING.lock().expect("not poisoned");
+            if starting.iter().any(|s| s == id) {
+                return Err(busy());
+            }
+        }
+        // share_mode(0): a second process cannot open the lock file while we hold it.
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .share_mode(0)
+            .open(inst_dir.join(".lock"))
+            .map_err(|_| busy())?;
         if running_client(inst_dir).is_some() {
             return Err(Error::Invalid(format!(
                 "La instancia {id} ya está abierta."
@@ -93,12 +115,13 @@ impl Claim {
         }
         let mut starting = STARTING.lock().expect("not poisoned");
         if starting.iter().any(|s| s == id) {
-            return Err(Error::Invalid(format!(
-                "La instancia {id} ya se está abriendo."
-            )));
+            return Err(busy());
         }
         starting.push(id.to_string());
-        Ok(Self(id.to_string()))
+        Ok(Self {
+            id: id.to_string(),
+            _lock: lock,
+        })
     }
 }
 
@@ -107,8 +130,20 @@ impl Drop for Claim {
         STARTING
             .lock()
             .expect("not poisoned")
-            .retain(|s| s != &self.0);
+            .retain(|s| s != &self.id);
     }
+}
+
+/// Deletes an isolated instance's folder, refusing while a client of it is open or starting.
+pub fn remove_instance(ctx: &Ctx, id: &str) -> Result<()> {
+    let dir = ctx.instance_dir(id)?;
+    if !dir.exists() {
+        return Ok(());
+    }
+    {
+        let _claim = Claim::take(id, &dir)?;
+    }
+    isolation::remove(&dir)
 }
 
 const RUNNING_FILE: &str = "running.json";
@@ -152,7 +187,8 @@ pub async fn launch(ctx: &Ctx, req: &Request<'_>) -> Result<Started> {
     let major = versions::profile_major(req.version);
     let installation_id = li.installation_id();
 
-    let (meta, natives_dir, data_dir) = {
+    accounts::recover_backup(&li.accounts_path());
+    let (meta, natives_dir, data_dir, build_dir, fabric_loader) = {
         let _lock = PREPARE.lock().await;
         let fetched = api::fetch(
             &ctx.http,
@@ -162,16 +198,16 @@ pub async fn launch(ctx: &Ctx, req: &Request<'_>) -> Result<Started> {
             &cache_dir,
         )
         .await?;
-        download::ensure_version(
+        let build_dir = download::ensure_version(
             &ctx.http,
             li,
             &fetched.meta,
             &fetched.raw,
-            &cache_dir,
+            &ctx.app_dir,
             &req.on_progress,
         )
         .await?;
-        let missing = li.missing_files(&fetched.meta);
+        let missing = li.missing_files(&fetched.meta, &build_dir);
         if !missing.is_empty() {
             return Err(Error::MissingFiles {
                 version: req.version.into(),
@@ -180,8 +216,11 @@ pub async fn launch(ctx: &Ctx, req: &Request<'_>) -> Result<Started> {
         }
         // Only now, with every file in place, does this answer become the offline fallback.
         fetched.remember(req.version, &cache_dir)?;
-        let natives_dir =
-            natives::ensure(&fetched.meta, &li.multiver(), &ctx.app_dir.join("natives"))?;
+        let natives_dir = natives::ensure(&fetched.meta, &build_dir, &ctx.app_dir.join("natives"))?;
+        let fabric_loader = match loader {
+            Loader::Fabric => Some(fabric_loader(ctx, &fetched.meta, req.version, &major).await?),
+            Loader::OptiFine => None,
+        };
         let data_dir = if req.isolated {
             let data = inst_dir.join("data");
             isolation::prepare(&li.root, &data, &major, account_id.as_deref())?;
@@ -189,7 +228,13 @@ pub async fn launch(ctx: &Ctx, req: &Request<'_>) -> Result<Started> {
         } else {
             li.root.clone()
         };
-        (fetched.meta, natives_dir, data_dir)
+        (
+            fetched.meta,
+            natives_dir,
+            data_dir,
+            build_dir,
+            fabric_loader,
+        )
     };
     let asset_index = li.asset_index(req.version)?;
 
@@ -221,13 +266,10 @@ pub async fn launch(ctx: &Ctx, req: &Request<'_>) -> Result<Started> {
     } else {
         li.profile_dir(&major).join("mods")
     };
-    let loader_version = match loader {
-        Loader::Fabric => {
-            std::fs::create_dir_all(&mods_dir)?;
-            Some(li.fabric_loader_version(req.version, &major)?)
-        }
-        Loader::OptiFine => None,
-    };
+    if fabric_loader.is_some() {
+        std::fs::create_dir_all(&mods_dir)?;
+    }
+    let loader_version = fabric_loader;
 
     let java = li.java(&meta)?;
     let ui_dir = li.ui_dir(&meta)?;
@@ -243,6 +285,7 @@ pub async fn launch(ctx: &Ctx, req: &Request<'_>) -> Result<Started> {
         data_dir: &data_dir,
         game_dir: &game_dir,
         multiver: &li.multiver(),
+        classpath_dir: &build_dir,
         natives_dir: &natives_dir,
         ui_dir: &ui_dir,
         assets_dir: &li.assets_dir(),
@@ -263,7 +306,7 @@ pub async fn launch(ctx: &Ctx, req: &Request<'_>) -> Result<Started> {
     let guard = if req.isolated {
         Accounts::read(&li.accounts_path()).ok().and_then(|real| {
             let current = real.active_id()?.to_string();
-            let original = guards::begin(current);
+            let original = guards::begin(current, &session.local_id);
             (original != session.local_id)
                 .then(|| {
                     guard_active_account(
@@ -274,7 +317,7 @@ pub async fn launch(ctx: &Ctx, req: &Request<'_>) -> Result<Started> {
                     )
                 })
                 .or_else(|| {
-                    guards::end();
+                    guards::end(&session.local_id);
                     None
                 })
         })
@@ -283,14 +326,25 @@ pub async fn launch(ctx: &Ctx, req: &Request<'_>) -> Result<Started> {
     };
 
     let stdout_log = inst_dir.join("logs").join("stdout.log");
-    let pid = launch::spawn(&plan, &stdout_log)?;
-    let created = procs::query(pid).map(|p| p.created).unwrap_or_default();
-    download::write_atomic(
-        &inst_dir.join(RUNNING_FILE),
-        serde_json::json!({ "pid": pid, "created": created })
-            .to_string()
-            .as_bytes(),
-    )?;
+    let mut child = launch::spawn(&plan, &stdout_log)?;
+    let pid = child.id();
+    let Some(created) = (0..20).find_map(|_| {
+        procs::query(pid).map(|p| p.created).or_else(|| {
+            std::thread::sleep(Duration::from_millis(50));
+            None
+        })
+    }) else {
+        return Err(Error::Invalid(format!(
+            "El juego se cerró apenas arrancó. Mirá el log: {}",
+            stdout_log.display()
+        )));
+    };
+    let record = serde_json::json!({ "pid": pid, "created": created }).to_string();
+    if let Err(e) = download::write_atomic(&inst_dir.join(RUNNING_FILE), record.as_bytes()) {
+        // Never leave a client SnLauncher cannot track.
+        let _ = child.kill();
+        return Err(e);
+    }
     Ok(Started {
         pid,
         created,
@@ -299,6 +353,49 @@ pub async fn launch(ctx: &Ctx, req: &Request<'_>) -> Result<Started> {
         account: session.name,
         guard,
     })
+}
+
+/// Fabric Loader for a version: from a base modpack Lunar already keeps in the profile, else from
+/// the API's base modpack, downloaded and checked against its SHA-256.
+async fn fabric_loader(
+    ctx: &Ctx,
+    meta: &api::LaunchMeta,
+    version: &str,
+    major: &str,
+) -> Result<String> {
+    if let Ok(v) = ctx.install.fabric_loader_version(version, major) {
+        return Ok(v);
+    }
+    let missing = || Error::MissingFiles {
+        version: version.into(),
+        missing: "modpack base de Fabric".into(),
+    };
+    let pack = meta.base_modpack.as_ref().ok_or_else(missing)?;
+    let (Some(url), Some(hash)) = (pack.mrpack_url.as_deref(), pack.hash.as_deref()) else {
+        return Err(missing());
+    };
+    let hash = crate::paths::check_hex(hash)?.to_lowercase();
+    let file = ctx
+        .app_dir
+        .join("cache")
+        .join(format!("modpack-{}.mrpack", &hash[..16.min(hash.len())]));
+    if !file.is_file() {
+        let bytes = ctx
+            .http
+            .get(url)
+            .send()
+            .await?
+            .error_for_status()?
+            .bytes()
+            .await?;
+        if download::sha256_hex(&bytes) != hash {
+            return Err(Error::Invalid(
+                "El modpack base llegó dañado (sha256 distinto).".into(),
+            ));
+        }
+        download::write_atomic(&file, &bytes)?;
+    }
+    install::loader_from_mrpack(&file, version)?.ok_or_else(missing)
 }
 
 /// `%APPDATA%\.minecraft`, the game dir the official launcher uses too.
@@ -316,28 +413,35 @@ mod guards {
 
     struct State {
         original: Option<String>,
-        active: usize,
+        /// Accounts watched by running guards (an instance account can be watched twice).
+        watched: Vec<String>,
     }
 
     static STATE: Mutex<State> = Mutex::new(State {
         original: None,
-        active: 0,
+        watched: Vec::new(),
     });
 
-    /// Registers a guard; returns the account to restore (the first guard's view of Lunar).
-    pub fn begin(current_active: String) -> String {
+    /// Registers a guard for `instance_account` and returns the account to restore. While
+    /// other guards run, a current active account that one of them watches is the temporary
+    /// switch of a refresh, so the shared original is kept; any other account is a deliberate
+    /// choice and becomes the new original.
+    pub fn begin(current_active: String, instance_account: &str) -> String {
         let mut s = STATE.lock().expect("not poisoned");
-        if s.active == 0 || s.original.is_none() {
+        let temporary = s.watched.contains(&current_active);
+        if s.watched.is_empty() || s.original.is_none() || !temporary {
             s.original = Some(current_active);
         }
-        s.active += 1;
+        s.watched.push(instance_account.to_string());
         s.original.clone().expect("set above")
     }
 
-    pub fn end() {
+    pub fn end(instance_account: &str) {
         let mut s = STATE.lock().expect("not poisoned");
-        s.active = s.active.saturating_sub(1);
-        if s.active == 0 {
+        if let Some(i) = s.watched.iter().position(|w| w == instance_account) {
+            s.watched.remove(i);
+        }
+        if s.watched.is_empty() {
             s.original = None;
         }
     }
@@ -364,7 +468,7 @@ fn guard_active_account(
                 break;
             }
         }
-        guards::end();
+        guards::end(&instance_account);
     })
 }
 
@@ -406,10 +510,18 @@ fn guard_step(
         return Some(GuardStep::Done);
     }
     let fixed = accounts::replace_active_in_text(&text, previous).ok()?;
+    // Crash safety: a full copy of the original sits next to the file until the new text is
+    // on disk; `accounts::recover_backup` puts it back if the write was cut short.
+    let backup = accounts::backup_path(path);
+    let mut b = std::fs::File::create(&backup).ok()?;
+    b.write_all(text.as_bytes()).ok()?;
+    b.sync_all().ok()?;
+    drop(b);
     f.seek(SeekFrom::Start(0)).ok()?;
     f.write_all(fixed.as_bytes()).ok()?;
     f.set_len(fixed.len() as u64).ok()?;
     f.sync_all().ok()?;
+    let _ = std::fs::remove_file(&backup);
     Some(GuardStep::Done)
 }
 
@@ -492,13 +604,17 @@ mod tests {
 
     #[test]
     fn overlapping_guards_share_the_original_account() {
-        let first = guards::begin("orig".into());
-        let second = guards::begin("temporary-switch".into());
-        assert_eq!((first.as_str(), second.as_str()), ("orig", "orig"));
-        guards::end();
-        guards::end();
-        assert_eq!(guards::begin("later".into()), "later");
-        guards::end();
+        // B starts while A is active; Lunar switches to B for a refresh; D starts: keep A.
+        let first = guards::begin("acc-a".into(), "acc-b");
+        let second = guards::begin("acc-b".into(), "acc-d");
+        assert_eq!((first.as_str(), second.as_str()), ("acc-a", "acc-a"));
+        // The user picks C by hand; E starts: C is a deliberate choice and becomes the original.
+        assert_eq!(guards::begin("acc-c".into(), "acc-e"), "acc-c");
+        guards::end("acc-b");
+        guards::end("acc-d");
+        guards::end("acc-e");
+        assert_eq!(guards::begin("acc-z".into(), "acc-y"), "acc-z");
+        guards::end("acc-y");
     }
 
     #[test]

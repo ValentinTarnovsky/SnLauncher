@@ -187,6 +187,36 @@ pub fn replace_active_in_text(text: &str, new_id: &str) -> Result<String> {
     Ok(format!("{}{}{}", &text[..open + 1], new_id, &text[close..]))
 }
 
+/// Where the guard keeps a full copy of Lunar's file while it rewrites it.
+pub fn backup_path(path: &Path) -> std::path::PathBuf {
+    let mut name = path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_default();
+    name.push(".snl-backup");
+    path.with_file_name(name)
+}
+
+/// If a rewrite of Lunar's `accounts.json` was cut short, puts the saved copy back. A backup
+/// next to a file that still parses is just stale and is removed.
+pub fn recover_backup(path: &Path) {
+    let backup = backup_path(path);
+    if !backup.is_file() {
+        return;
+    }
+    let current_ok = std::fs::read_to_string(path)
+        .ok()
+        .is_some_and(|t| Accounts::parse(&t).is_ok());
+    let backup_ok = std::fs::read_to_string(&backup)
+        .ok()
+        .is_some_and(|t| Accounts::parse(&t).is_ok());
+    if !current_ok && backup_ok {
+        let _ = std::fs::rename(&backup, path);
+    } else if current_ok {
+        let _ = std::fs::remove_file(&backup);
+    }
+}
+
 /// Compares ISO-8601 UTC timestamps by their `YYYY-MM-DDTHH:MM:SS` prefix.
 pub fn is_expired(expires_at: &str, now_iso: &str) -> bool {
     let n = 19;
@@ -300,6 +330,22 @@ mod tests {
         );
         assert!(replace_active_in_text(FIXTURE, "bad\"id").is_err());
         assert!(replace_active_in_text("{}", "x").is_err());
+    }
+
+    #[test]
+    fn a_cut_short_rewrite_is_recovered_from_the_backup() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("accounts.json");
+        std::fs::write(&p, &FIXTURE[..40]).unwrap(); // truncated by a crash
+        std::fs::write(backup_path(&p), FIXTURE).unwrap();
+        recover_backup(&p);
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), FIXTURE);
+        assert!(!backup_path(&p).exists());
+
+        std::fs::write(backup_path(&p), "old").unwrap(); // stale backup next to a good file
+        recover_backup(&p);
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), FIXTURE);
+        assert!(!backup_path(&p).exists());
     }
 
     #[test]

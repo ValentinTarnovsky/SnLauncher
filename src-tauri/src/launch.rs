@@ -25,7 +25,10 @@ pub struct Inputs<'a> {
     pub installation_id: &'a str,
     pub data_dir: &'a Path,
     pub game_dir: &'a Path,
+    /// Working directory: Lunar's `offline/multiver`, where the mods keep their configs.
     pub multiver: &'a Path,
+    /// This build's folder of game files (`store::build_dir`): class path and `--classpathDir`.
+    pub classpath_dir: &'a Path,
     pub natives_dir: &'a Path,
     pub ui_dir: &'a Path,
     pub assets_dir: &'a Path,
@@ -100,7 +103,7 @@ pub fn build(i: &Inputs) -> Plan {
     args.push(
         class_path
             .iter()
-            .map(|n| p(&i.multiver.join(n)))
+            .map(|n| p(&i.classpath_dir.join(n)))
             .collect::<Vec<_>>()
             .join(";"),
     );
@@ -127,7 +130,7 @@ pub fn build(i: &Inputs) -> Plan {
         ("--uiDir", p(i.ui_dir)),
         ("--webosrDir", p(i.natives_dir)),
         ("--workingDirectory", ".".to_string()),
-        ("--classpathDir", p(i.multiver)),
+        ("--classpathDir", p(i.classpath_dir)),
         ("--width", i.width.to_string()),
         ("--height", i.height.to_string()),
         ("--ichorClassPath", class_path.join(",")),
@@ -181,8 +184,9 @@ pub fn log4j_config(logs_dir: &Path) -> String {
 }
 
 /// Starts the client detached from SnLauncher, so closing SnLauncher never closes Minecraft.
-/// Output goes to `stdout_log`. Returns the PID.
-pub fn spawn(plan: &Plan, stdout_log: &Path) -> Result<u32> {
+/// Output goes to `stdout_log`. Returns the child, whose handle keeps the PID from being reused
+/// until SnLauncher has recorded it.
+pub fn spawn(plan: &Plan, stdout_log: &Path) -> Result<std::process::Child> {
     const DETACHED_PROCESS: u32 = 0x0000_0008;
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
     if let Some(dir) = stdout_log.parent() {
@@ -197,7 +201,7 @@ pub fn spawn(plan: &Plan, stdout_log: &Path) -> Result<u32> {
         .stderr(log)
         .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
         .spawn()?;
-    Ok(child.id())
+    Ok(child)
 }
 
 #[cfg(test)]
@@ -232,6 +236,7 @@ mod tests {
             data_dir: &root.join("data"),
             game_dir: &root.join("game"),
             multiver: &root.join("mv"),
+            classpath_dir: &root.join("build"),
             natives_dir: &root.join("natives"),
             ui_dir: &root.join("ui"),
             assets_dir: &root.join("assets"),
@@ -267,8 +272,9 @@ mod tests {
         assert!(a.contains(&"-Dichor.fabricLoaderVersion=0.20.1".to_string()));
         assert_eq!(
             value_after(a, "-cp"),
-            r"C:\L\mv\common.jar;C:\L\mv\lunar.jar"
+            r"C:\L\build\common.jar;C:\L\build\lunar.jar"
         );
+        assert_eq!(value_after(a, "--classpathDir"), r"C:\L\build");
         let main = a
             .iter()
             .position(|x| x == "com.moonsworth.lunar.genesis.Genesis")
