@@ -1,17 +1,92 @@
-import logo from "./assets/logo-256.png";
+import { useEffect, useState } from "react";
+import { Plus } from "lucide-react";
+import { InstanceCard } from "./components/InstanceCard";
+import { InstanceDialog } from "./components/InstanceDialog";
+import { TopBar } from "./components/TopBar";
+import { Button } from "./components/ui";
+import { api, type InstanceView } from "./lib/api";
+import { useStore } from "./store";
 
-// App shell placeholder. The real screens (Inicio, Multi, En vivo, Instancia, Ajustes) arrive with v0.1.0.
+/** How often the process list (RAM, open or closed) is read while the window is visible. */
+const POLL_MS = 3000;
+
 export default function App() {
+  const view = useStore((s) => s.view);
+  const loadError = useStore((s) => s.loadError);
+  const [now, setNow] = useState(() => Date.now());
+  const [dialog, setDialog] = useState<{ open: boolean; inst: InstanceView | null }>({ open: false, inst: null });
+
+  useEffect(() => {
+    const { refresh, onProgress } = useStore.getState();
+    void refresh();
+    const unlisten = api.onLaunchProgress(onProgress);
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "visible") {
+        setNow(Date.now());
+        void refresh();
+      }
+    }, POLL_MS);
+    return () => {
+      window.clearInterval(timer);
+      void unlisten.then((f) => f());
+    };
+  }, []);
+
+  // The dialog edits a fresh copy of the instance it opened with (same uid, never a newer
+  // instance that reused its id); `gone` when it no longer exists.
+  const fresh = dialog.inst ? view?.instances.find((i) => i.uid === dialog.inst?.uid && i.id === dialog.inst?.id) : undefined;
+  const editing = dialog.inst ? (fresh ?? dialog.inst) : null;
+  const gone = Boolean(dialog.inst && view && !fresh);
+
   return (
-    <main className="flex h-full flex-col items-center justify-center gap-5 bg-bg-primary">
-      <img src={logo} alt="" width={128} height={128} draggable={false} />
-      <h1 className="text-3xl font-semibold tracking-tight">
-        <span className="bg-gradient-to-br from-accent-violet to-accent-blue bg-clip-text text-transparent">
-          Sn
-        </span>
-        Launcher
-      </h1>
-      <p className="text-sm text-text-secondary">En construcción.</p>
-    </main>
+    <div className="flex h-full flex-col">
+      <TopBar view={view} onNew={() => setDialog({ open: true, inst: null })} />
+      <main className="min-h-0 flex-1 overflow-y-auto px-6 py-5">
+        {loadError && (
+          <p role="alert" className="mb-4 text-sm text-state-critical">
+            {loadError}
+          </p>
+        )}
+        {view && !view.lunar.found && (
+          <div className="mb-4 rounded-card border border-state-critical/40 bg-state-critical/5 px-4 py-3 text-sm">
+            No encontré Lunar Client en esta PC. Instalalo y abrilo una vez: SnLauncher usa sus archivos para jugar.
+          </div>
+        )}
+        {view && view.instances.length === 0 && (
+          <div className="mx-auto mt-20 flex max-w-sm flex-col items-center gap-3 text-center">
+            <p className="text-sm text-text-secondary">
+              No hay instancias. Una instancia es una forma de abrir una versión con su RAM, su cuenta y sus mods.
+            </p>
+            <Button onClick={() => setDialog({ open: true, inst: null })}>
+              <Plus size={16} />
+              Crear instancia
+            </Button>
+          </div>
+        )}
+        {view && view.instances.length > 0 && (
+          <div className="grid grid-cols-[repeat(auto-fill,minmax(280px,1fr))] gap-4">
+            {view.instances.map((inst) => (
+              <InstanceCard
+                key={inst.id}
+                inst={inst}
+                versions={view.versions}
+                lunarFound={view.lunar.found}
+                now={now}
+                onEdit={() => setDialog({ open: true, inst })}
+              />
+            ))}
+          </div>
+        )}
+      </main>
+      {view && (
+        <InstanceDialog
+          open={dialog.open}
+          inst={editing}
+          gone={gone}
+          view={view}
+          onClose={() => setDialog({ open: false, inst: null })}
+        />
+      )}
+    </div>
   );
 }

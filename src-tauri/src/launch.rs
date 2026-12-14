@@ -20,6 +20,9 @@ pub struct Inputs<'a> {
     pub meta: &'a LaunchMeta,
     pub version: &'a str,
     pub instance_id: &'a str,
+    /// Command-line marker that ties the process to its instance and app folder
+    /// (`procs::marker`).
+    pub marker: &'a str,
     pub ram_mb: u32,
     pub session: &'a Session,
     pub installation_id: &'a str,
@@ -92,7 +95,7 @@ pub fn build(i: &Inputs) -> Plan {
 
     let mut args: Vec<String> = i.meta.jre.extra_arguments.clone();
     args.push(format!("-Xmx{}m", i.ram_mb));
-    args.push(format!("-D{INSTANCE_PROPERTY}={}", i.instance_id));
+    args.push(format!("-D{INSTANCE_PROPERTY}={}", i.marker));
     args.push(format!("-Dlunar.dataDir={}", p(i.data_dir)));
     if let Some(f) = &i.fabric {
         args.push(format!("-Dichor.fabric.localModPath={}", p(f.mods_dir)));
@@ -238,6 +241,7 @@ mod tests {
             meta: &meta,
             version: "1.21.11",
             instance_id: "test-1",
+            marker: "test-1@0123abcd",
             ram_mb: 2048,
             session: &s,
             installation_id: "inst-id",
@@ -276,7 +280,7 @@ mod tests {
         let a = &pl.args;
         assert_eq!(&a[..2], ["-Xflag1", "-Dlunar.webosr.url=file:index.html"]);
         assert!(a.contains(&"-Xmx2048m".to_string()));
-        assert!(a.contains(&"-Dsnlauncher.instance=test-1".to_string()));
+        assert!(a.contains(&"-Dsnlauncher.instance=test-1@0123abcd".to_string()));
         assert!(a.contains(&r"-Dichor.fabric.localModPath=C:\L\mods".to_string()));
         assert!(a.contains(&"-Dichor.fabricLoaderVersion=0.20.1".to_string()));
         assert_eq!(

@@ -16,6 +16,11 @@ pub enum Error {
     SessionExpired(String),
 
     #[error(
+        "La sesión de {0} venció. Abrí Lunar Client, elegí esa cuenta una vez para renovarla y volvé a abrir la instancia."
+    )]
+    AccountExpired(String),
+
+    #[error(
         "Faltan archivos de la versión {version} ({missing}). Abrí esa versión una vez desde Lunar Client para que los descargue."
     )]
     MissingFiles { version: String, missing: String },

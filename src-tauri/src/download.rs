@@ -155,12 +155,20 @@ pub async fn ensure_version(
     let store = Store::new(app_dir);
     let mv = li.multiver();
     let mut wanted = Vec::new();
-    for a in meta
+    let artifacts: Vec<_> = meta
         .launch_type_data
         .artifacts
         .iter()
         .filter(|a| a.kind != ArtifactKind::Other)
-    {
+        .collect();
+    let total = artifacts.len();
+    for (i, a) in artifacts.into_iter().enumerate() {
+        // Hashing the files Lunar already has can take a while the first time.
+        on(Progress {
+            stage: "Revisando archivos del juego",
+            done: i,
+            total,
+        });
         let existing = join_under(&mv, &a.name)?;
         if store.adopt(&mut cache, &existing, &a.sha1)? {
             continue;

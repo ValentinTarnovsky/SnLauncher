@@ -64,6 +64,9 @@ pub struct Request<'a> {
     pub height: u32,
     /// Download progress, for the UI (stage label and counts).
     pub on_progress: OnProgress,
+    /// The instance's saved settings: once the instance is claimed this file must still exist,
+    /// so a launch never revives an instance deleted a moment before.
+    pub config: Option<&'a Path>,
 }
 
 #[derive(Debug, Clone)]
@@ -93,7 +96,7 @@ impl Claim {
             .ok_or_else(|| {
                 Error::Invalid(format!("La instancia {id} ya se está abriendo o cerrando."))
             })?;
-        match procs::scan_instance(id) {
+        match procs::scan_instance(app_dir, id) {
             procs::Scan::Found(pid, _) => {
                 return Err(Error::Invalid(format!(
                     "La instancia {id} ya está abierta (proceso {pid})."
@@ -139,14 +142,18 @@ fn recorded_alive(inst_dir: &Path) -> bool {
 }
 
 /// The client this instance has open, found by its command-line marker.
-pub fn running_client(id: &str) -> Option<(u32, u64)> {
-    procs::find_instance(id)
+pub fn running_client(app_dir: &Path, id: &str) -> Option<(u32, u64)> {
+    procs::find_instance(app_dir, id)
 }
 
-/// Deletes an isolated instance's folder, refusing while a client of it is open or starting.
-pub fn remove_instance(ctx: &Ctx, id: &str) -> Result<()> {
-    let dir = ctx.instance_dir(id)?;
-    let _claim = Claim::take(&ctx.app_dir, id, Some(&dir))?;
+/// Deletes an instance's folder (its settings, logs and, when isolated, its own data and mods;
+/// never Lunar's files), refusing while a client of it is open or starting.
+pub fn remove_instance(app_dir: &Path, id: &str) -> Result<()> {
+    let dir = app_dir.join("instances").join(crate::paths::check_id(id)?);
+    let _claim = Claim::take(app_dir, id, Some(&dir))?;
+    if !dir.exists() {
+        return Err(Error::UnknownInstance(id.to_string()));
+    }
     isolation::remove(&dir)
 }
 
@@ -162,6 +169,9 @@ pub async fn launch(ctx: &Ctx, req: &Request<'_>) -> Result<Started> {
     }
     let inst_dir = ctx.instance_dir(instance_id)?;
     let _claim = Claim::take(&ctx.app_dir, instance_id, Some(&inst_dir))?;
+    if req.config.is_some_and(|f| !f.is_file()) {
+        return Err(Error::UnknownInstance(instance_id.into()));
+    }
 
     let account_id = match req.account {
         Some(name) => {
@@ -262,10 +272,7 @@ pub async fn launch(ctx: &Ctx, req: &Request<'_>) -> Result<Started> {
         None
     } else {
         if expiring {
-            return Err(Error::Invalid(format!(
-                "La sesión de {} venció. Abrí Lunar Client, elegí esa cuenta una vez para renovarla y volvé a abrir la instancia.",
-                session.name
-            )));
+            return Err(Error::AccountExpired(session.name.clone()));
         }
         Some(dead_port()?)
     };
@@ -298,6 +305,7 @@ pub async fn launch(ctx: &Ctx, req: &Request<'_>) -> Result<Started> {
         meta: &meta,
         version: req.version,
         instance_id,
+        marker: &procs::marker(&ctx.app_dir, instance_id),
         ram_mb: req.ram_mb,
         session: &session,
         installation_id: &installation_id,
