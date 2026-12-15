@@ -538,9 +538,16 @@ async fn resolve_fabric_loader(
     version: &str,
     major: &str,
 ) -> Result<String> {
-    if let Ok(v) = ctx.install.fabric_loader_version(version, major) {
-        return Ok(v);
+    // Lunar's current base modpack names the loader its game expects now; the copy in Lunar's
+    // profile folder is only as new as the last time Lunar itself ran that version (a 1.19.4
+    // one from months ago named Fabric 0.15.9, which today's Lunar cannot start).
+    match api_fabric_loader(ctx, meta, version).await {
+        Ok(v) => Ok(v),
+        Err(e) => ctx.install.fabric_loader_version(version, major).or(Err(e)),
     }
+}
+
+async fn api_fabric_loader(ctx: &Ctx, meta: &api::LaunchMeta, version: &str) -> Result<String> {
     let missing = || Error::MissingFiles {
         version: version.into(),
         missing: "modpack base de Fabric".into(),

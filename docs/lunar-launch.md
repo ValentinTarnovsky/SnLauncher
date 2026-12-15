@@ -13,7 +13,7 @@ Findings of the F1 spike (2026-12-14, Lunar launcher 3.8.7, game 1.21.11). Every
 | Per-instance isolation? | **Yes**, with a per-instance `-Dlunar.dataDir` that has its own `settings/` and `profiles/` and junctions to the heavy shared folders. |
 | Do other versions work through the launch API? | **Yes** for 1.21.11 (`fabric`), 1.8.9 (`lunar`) and 26.2 (`fabric`). |
 | Minimal feature flags? | `{"enabled":[],"disabled":[]}` works: no Overwolf, no ads. |
-| Quick play (`--quickPlayMultiplayer`)? | Accepted (not in "ignored arguments"), but no connection was seen against a dead address. Verify against a real server in F4. |
+| Joining a server on start? | Lunar's own launcher passes `--server <address>` for every version (its game ignores `--quickPlayMultiplayer` and `--port`); SnLauncher does the same. |
 
 ## Command line
 
