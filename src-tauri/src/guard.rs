@@ -93,8 +93,13 @@ pub struct Alert {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
-    Notify { title: String, body: String },
+    Notify {
+        title: String,
+        body: String,
+    },
     Popup(Alert),
+    /// The popup's alert is about a client that closed on its own: take the popup down.
+    ClosePopup,
 }
 
 /// What the guardian remembers of one running client.
@@ -304,10 +309,21 @@ impl State {
             .filter(|k| !live.contains(k))
             .copied()
             .collect();
+        let mut retired = false;
         for k in gone {
             let Some(left) = self.clients.get(&k).and_then(report) else {
                 continue;
             };
+            // A warning about a client that is gone no longer applies (a cap closure of it
+            // replaces it below).
+            if self
+                .alert
+                .as_ref()
+                .is_some_and(|a| a.kind != "capped" && !a.because_system && (a.pid, a.created) == k)
+            {
+                self.alert = None;
+                retired = true;
+            }
             if let Some(t) = self.clients.remove(&k)
                 && let Some(a) = ended(&t, &left)
             {
@@ -350,7 +366,11 @@ impl State {
             let level = system_level(g, pct);
             actions.extend(step_system(&mut self.system, level, pct, now, biggest));
         }
-        self.deliver(actions)
+        let mut out = self.deliver(actions);
+        if retired && self.alert.is_none() {
+            out.push(Action::ClosePopup);
+        }
+        out
     }
 
     /// Only one popup at a time. A critical one comes back on a later tick; a cap closure
@@ -723,7 +743,7 @@ mod tests {
         a.iter()
             .filter_map(|a| match a {
                 Action::Popup(x) => Some((x.kind, x.pid)),
-                Action::Notify { .. } => None,
+                Action::Notify { .. } | Action::ClosePopup => None,
             })
             .collect()
     }
@@ -784,6 +804,21 @@ mod tests {
         st.raise(alert("needs_force", 7));
         st.closed(t0);
         assert!(st.alert.is_none());
+    }
+
+    #[test]
+    fn a_warning_about_a_client_that_closed_goes_away() {
+        let g = g();
+        let names = HashMap::new();
+        let run = HashMap::from([("i".to_string(), running(7, 2048))]);
+        let big = |_: u32| 12 * 1024 * MB;
+        let t0 = Instant::now();
+        let mut st = State::default();
+        let a = st.tick(&g, &run, &names, &big, &no_report, None, t0, 0);
+        assert_eq!(kinds(&a), [("critical", 7)]);
+        let a = st.tick(&g, &HashMap::new(), &names, &big, &no_report, None, t0, 0);
+        assert!(st.alert.is_none());
+        assert!(a.contains(&Action::ClosePopup));
     }
 
     #[test]

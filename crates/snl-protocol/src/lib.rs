@@ -226,11 +226,38 @@ pub struct AccountView {
 }
 
 /// Hides session tokens in a line of game output, the same way wherever it is shown: any JWT,
-/// and the value of an access token field or argument (`--accessToken X`, `accessToken=X`,
-/// `"accessToken": "X"`, `access_token`).
+/// wherever it starts (a URL path, a JSON value), and the value of an access token field or
+/// argument (`--accessToken X`, `accessToken=X`, `"accessToken": "Bearer X"`, `access_token`).
 pub fn redact(line: &str) -> String {
+    redact_fields(&redact_jwts(line))
+}
+
+/// Every run of JWT characters that starts with `eyJ` (a base64 JSON header) and has at least
+/// two dots.
+fn redact_jwts(line: &str) -> String {
+    let jwt_char = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.');
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(at) = rest.find("eyJ") {
+        let (before, from) = rest.split_at(at);
+        out.push_str(before);
+        let len = from.find(|c: char| !jwt_char(c)).unwrap_or(from.len());
+        let run = &from[..len];
+        if len > 40 && run.matches('.').count() >= 2 {
+            out.push_str("<redacted>");
+        } else {
+            out.push_str(run);
+        }
+        rest = &from[len..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The value after an access token key, skipping a `Bearer` scheme word.
+fn redact_fields(line: &str) -> String {
     let word =
-        |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+' | '/' | '~');
+        |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+' | '/' | '~' | '=');
     let mut out = String::with_capacity(line.len());
     let mut hide_next = false;
     let mut rest = line;
@@ -245,15 +272,38 @@ pub fn redact(line: &str) -> String {
             out.push_str(run);
             continue;
         }
-        let jwt = run.len() > 40 && run.starts_with("eyJ") && run.matches('.').count() >= 2;
-        if hide_next || jwt {
-            out.push_str("<redacted>");
-            hide_next = false;
+        if hide_next {
+            // Already hidden by the JWT pass, or a scheme word before the value.
+            let hidden = run == "redacted" && out.ends_with('<');
+            if run.eq_ignore_ascii_case("bearer") {
+                out.push_str(run);
+            } else if hidden {
+                out.push_str(run);
+                hide_next = false;
+            } else {
+                out.push_str("<redacted>");
+                hide_next = false;
+            }
             continue;
         }
-        out.push_str(run);
-        let key = run.trim_start_matches('-').to_ascii_lowercase();
-        hide_next = key == "accesstoken" || key == "access_token";
+        // `accessToken=abc` is one run: the key, then the value after the `=`.
+        let (key, value) = match run.split_once('=') {
+            Some((k, v)) => (k, Some(v)),
+            None => (run, None),
+        };
+        let lower = key.trim_start_matches('-').to_ascii_lowercase();
+        let is_key = lower == "accesstoken" || lower == "access_token";
+        match (is_key, value) {
+            (true, Some(v)) if !v.is_empty() => {
+                out.push_str(key);
+                out.push_str("=<redacted>");
+            }
+            (true, _) => {
+                out.push_str(run);
+                hide_next = true;
+            }
+            (false, _) => out.push_str(run),
+        }
     }
     out
 }
@@ -294,6 +344,26 @@ mod tests {
             (
                 "plain line, nothing here".into(),
                 "plain line, nothing here".into(),
+            ),
+            (
+                format!("GET /session/{jwt}/profile 200"),
+                "GET /session/<redacted>/profile 200".into(),
+            ),
+            (
+                format!("url=https://x.net/a?t={jwt}&b=1"),
+                "url=https://x.net/a?t=<redacted>&b=1".into(),
+            ),
+            (
+                "\"accessToken\": \"Bearer opaque123\"".into(),
+                "\"accessToken\": \"Bearer <redacted>\"".into(),
+            ),
+            (
+                "accessToken: bearer zz9 next".into(),
+                "accessToken: bearer <redacted> next".into(),
+            ),
+            (
+                "eyJ short.one.two stays".into(),
+                "eyJ short.one.two stays".into(),
             ),
         ] {
             assert_eq!(redact(&input), want);

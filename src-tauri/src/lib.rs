@@ -74,6 +74,7 @@ pub fn run() {
                                 appwin::notify(&handle, &title, &body)
                             }
                             guard::Action::Popup(_) => appwin::open_guard(&handle),
+                            guard::Action::ClosePopup => appwin::close_guard(&handle),
                         }
                     }
                 }
@@ -100,15 +101,28 @@ pub fn run() {
     // The window that closed last: closing the guardian's popup never quits SnLauncher (it
     // may be the only window of one started hidden, with a restart still on its way).
     let mut last_closed = String::new();
+    // The main window was closed to quit (close to tray off): the popup closing last then
+    // quits too.
+    let mut quitting = false;
     app.run(move |app, event| match event {
         tauri::RunEvent::WindowEvent {
             label,
             event: tauri::WindowEvent::Destroyed,
             ..
-        } => last_closed = label,
+        } => {
+            if label == appwin::MAIN {
+                quitting = !exit_service.settings().close_to_tray;
+            }
+            last_closed = label;
+        }
+        tauri::RunEvent::WindowEvent {
+            label,
+            event: tauri::WindowEvent::Focused(true),
+            ..
+        } if label == appwin::MAIN => quitting = false,
         tauri::RunEvent::ExitRequested {
             code: None, api, ..
-        } if last_closed == appwin::GUARD => api.prevent_exit(),
+        } if last_closed == appwin::GUARD && !quitting => api.prevent_exit(),
         // The last window closed (not "Salir" from the tray): keep watching from the tray.
         tauri::RunEvent::ExitRequested {
             code: None, api, ..
