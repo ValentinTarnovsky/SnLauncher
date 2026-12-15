@@ -72,7 +72,39 @@ export interface InstanceView {
   account: string | null;
   width: number;
   height: number;
+  /** Server it joins on start. */
+  server: string | null;
+  /** The preset whose client this is (shown under that preset, not on its own). */
+  preset: string | null;
   clients: ClientView[];
+}
+
+/** One client of a preset. */
+export interface PresetSlot {
+  version: string;
+  account: string | null;
+  ram_mb: number;
+}
+
+export interface PresetDraft {
+  name: string;
+  server: string | null;
+  slots: PresetSlot[];
+}
+
+export interface PresetView extends PresetDraft {
+  uid: string;
+  id: string;
+  /** The instance that runs each slot, in slot order. */
+  instance_ids: string[];
+}
+
+export interface SlotRun {
+  instance_id: string;
+  outcome: "started" | "running" | "error";
+  pid: number | null;
+  account: string | null;
+  error: UiError | null;
 }
 
 export interface AccountView {
@@ -95,6 +127,7 @@ export interface AppView {
   instances: InstanceView[];
   total_ram_mb: number;
   memory: MemoryView;
+  presets: PresetView[];
 }
 
 export interface InstanceDraft {
@@ -105,6 +138,7 @@ export interface InstanceDraft {
   account: string | null;
   width: number;
   height: number;
+  server: string | null;
 }
 
 export type ErrorCode =
@@ -160,6 +194,16 @@ export const api = {
       "restart_instance",
       { id, force, pid: pid ?? null },
     ),
+  createPreset: (draft: PresetDraft) => invoke<PresetView>("create_preset", { draft }),
+  updatePreset: (id: string, uid: string, draft: PresetDraft) =>
+    invoke<PresetView>("update_preset", { id, uid, draft }),
+  deletePreset: (id: string, uid: string) => invoke<void>("delete_preset", { id, uid }),
+  /** Starts every client of the preset not open yet; resolves once each has its process. */
+  runPreset: (id: string) =>
+    invoke<{ preset: string; name: string; slots: SlotRun[] }>("run_preset", { id }),
+  stopPreset: (id: string, force: boolean) =>
+    invoke<[string, StopOutcome][]>("stop_preset", { id, force }),
+  arrangePreset: (id: string) => invoke<number>("arrange_preset", { id }),
   getSettings: () => invoke<Settings>("get_settings"),
   saveSettings: (settings: Settings) => invoke<Settings>("save_settings", { settings }),
   guardAlert: () => invoke<GuardAlert | null>("guard_alert"),

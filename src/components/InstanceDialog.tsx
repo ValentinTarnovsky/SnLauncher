@@ -30,6 +30,7 @@ function draftOf(inst: InstanceView | null, view: AppView): InstanceDraft {
       account: inst.account,
       width: inst.width,
       height: inst.height,
+      server: inst.server,
     };
   }
   return {
@@ -40,6 +41,7 @@ function draftOf(inst: InstanceView | null, view: AppView): InstanceDraft {
     account: null,
     width: 1280,
     height: 720,
+    server: null,
   };
 }
 
@@ -88,7 +90,12 @@ export function InstanceDialog({
     setError(null);
     try {
       await save(
-        { ...draft, name: draft.name.trim(), account: draft.isolated ? draft.account : null },
+        {
+          ...draft,
+          name: draft.name.trim(),
+          account: draft.isolated ? draft.account : null,
+          server: draft.server?.trim() || null,
+        },
         inst ? { id: inst.id, uid: inst.uid } : undefined,
       );
       onClose();
@@ -251,6 +258,19 @@ export function InstanceDialog({
             )}
           </Field>
         )}
+
+        <Field label="Server" hint="Opcional. Entra directo ahí al abrir, por ejemplo play.miserver.net o 127.0.0.1:25565.">
+          {(id) => (
+            <input
+              id={id}
+              className={inputClass}
+              value={draft.server ?? ""}
+              maxLength={260}
+              placeholder="Sin server"
+              onChange={(e) => set({ server: e.target.value })}
+            />
+          )}
+        </Field>
 
         <Field label="Ventana">
           {(id) => (

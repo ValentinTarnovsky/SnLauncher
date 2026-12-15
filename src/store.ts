@@ -6,8 +6,17 @@ import {
   type InstanceDraft,
   type LaunchFinished,
   type LaunchProgress,
+  type PresetDraft,
   type UiError,
 } from "./lib/api";
+
+/** What a preset card is doing beyond its clients' own cards. */
+export interface PresetState {
+  busy?: "running" | "stopping" | "arranging";
+  error?: UiError;
+  /** Some clients did not close when asked (no window, or Windows refused). */
+  needsForce?: boolean;
+}
 
 /** What a card is doing right now, beyond what the process list says. */
 export interface CardState {
@@ -32,7 +41,15 @@ interface Store {
   view: AppView | null;
   loadError: string | null;
   cards: Record<string, CardState>;
+  presets: Record<string, PresetState>;
   refresh: () => Promise<void>;
+  runPreset: (id: string) => Promise<void>;
+  stopPreset: (id: string, force: boolean) => Promise<void>;
+  arrangePreset: (id: string) => Promise<void>;
+  /** Creates (no target) or edits a preset; throws the UiError for the dialog to show. */
+  savePreset: (draft: PresetDraft, target?: { id: string; uid: string }) => Promise<void>;
+  removePreset: (id: string, uid: string) => Promise<void>;
+  clearPresetError: (id: string) => void;
   launch: (id: string) => Promise<void>;
   stop: (id: string, force: boolean, pid: number) => Promise<void>;
   restart: (id: string, force: boolean, pid?: number) => Promise<void>;
@@ -56,10 +73,78 @@ export const useStore = create<Store>((set, get) => {
       cards: { ...s.cards, [id]: next === null ? { phase: "idle" } : { ...card(s, id), ...next } },
     }));
 
+  const patchPreset = (id: string, next: Partial<PresetState> | null) =>
+    set((s) => ({
+      presets: { ...s.presets, [id]: next === null ? {} : { ...(s.presets[id] ?? {}), ...next } },
+    }));
+
   return {
     view: null,
     loadError: null,
     cards: {},
+    presets: {},
+
+    // Each client's progress and end reach its own row through the launch events (as for a
+    // launch started from the CLI); this only adds what failed before a launch even began.
+    runPreset: async (id) => {
+      patchPreset(id, { busy: "running", error: undefined, needsForce: false });
+      try {
+        const run = await api.runPreset(id);
+        for (const slot of run.slots) {
+          if (slot.outcome === "error" && slot.error && card(get(), slot.instance_id).phase === "idle") {
+            patch(slot.instance_id, { error: slot.error });
+          }
+        }
+        patchPreset(id, { busy: undefined });
+      } catch (e) {
+        patchPreset(id, { busy: undefined, error: asUiError(e) });
+      }
+      await get().refresh();
+    },
+
+    stopPreset: async (id, force) => {
+      patchPreset(id, { busy: "stopping", error: undefined });
+      try {
+        const out = await api.stopPreset(id, force);
+        const stuck = out.some(([, o]) => o === "no_window" || o === "refused");
+        patchPreset(id, { busy: undefined, needsForce: stuck });
+      } catch (e) {
+        patchPreset(id, { busy: undefined, error: asUiError(e) });
+      }
+      await get().refresh();
+    },
+
+    arrangePreset: async (id) => {
+      patchPreset(id, { busy: "arranging", error: undefined });
+      try {
+        await api.arrangePreset(id);
+        patchPreset(id, { busy: undefined });
+      } catch (e) {
+        patchPreset(id, { busy: undefined, error: asUiError(e) });
+      }
+    },
+
+    savePreset: async (draft, target) => {
+      try {
+        if (target) await api.updatePreset(target.id, target.uid, draft);
+        else await api.createPreset(draft);
+      } catch (e) {
+        throw asUiError(e);
+      }
+      await get().refresh();
+    },
+
+    removePreset: async (id, uid) => {
+      try {
+        await api.deletePreset(id, uid);
+      } catch (e) {
+        throw asUiError(e);
+      }
+      patchPreset(id, null);
+      await get().refresh();
+    },
+
+    clearPresetError: (id) => patchPreset(id, { error: undefined }),
 
     refresh: async () => {
       const seq = ++refreshSeq;

@@ -5,7 +5,7 @@ use windows_sys::Win32::Foundation::{HWND, RECT};
 use windows_sys::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GW_OWNER, GetWindow, GetWindowRect, GetWindowTextW, IsIconic, IsZoomed, SMTO_ABORTIFHUNG,
-    SPI_GETWORKAREA, SW_RESTORE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOZORDER,
+    SPI_GETWORKAREA, SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOZORDER,
     SendMessageTimeoutW, SetWindowPos, ShowWindow, SystemParametersInfoW, WM_SETTEXT,
 };
 
@@ -177,8 +177,9 @@ pub fn place(pid: u32, cell: Rect) -> bool {
     };
     // SAFETY: plain calls on a window handle; a closed window just fails.
     unsafe {
+        // Restored without taking the focus from whatever the user is doing.
         if IsIconic(hwnd) != 0 || IsZoomed(hwnd) != 0 {
-            ShowWindow(hwnd, SW_RESTORE);
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         }
     }
     // The outer rect is a few pixels larger than what shows; grow by the difference.

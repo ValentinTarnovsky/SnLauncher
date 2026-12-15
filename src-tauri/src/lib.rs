@@ -98,6 +98,12 @@ pub fn run() {
             commands::restart_instance,
             commands::guard_alert,
             commands::guard_action,
+            commands::create_preset,
+            commands::update_preset,
+            commands::delete_preset,
+            commands::run_preset,
+            commands::stop_preset,
+            commands::arrange_preset,
         ])
         .build(tauri::generate_context!())
         .expect("error while building SnLauncher");

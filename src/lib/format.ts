@@ -35,3 +35,14 @@ export function loaderLabel(loader: string): string {
 export function progressLabel(stage: string, done: number, total: number): string {
   return total > 1 ? `${stage} ${done} de ${total}` : stage;
 }
+
+/** Slots by version in their order: "2 × 1.21.11 + 1 × 1.8.9". */
+export function slotsSummary(versions: string[]): string {
+  const groups: [string, number][] = [];
+  for (const v of versions) {
+    const g = groups.find(([x]) => x === v);
+    if (g) g[1] += 1;
+    else groups.push([v, 1]);
+  }
+  return groups.map(([v, n]) => `${n} × ${v}`).join(" + ");
+}

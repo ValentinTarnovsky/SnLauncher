@@ -14,7 +14,12 @@ Add `--json` to any command for one JSON value on stdout.
 | `snl status` | Lunar state and every instance with its running client |
 | `snl instances` | The instances (with `--json`: only the list) |
 | `snl versions` | Versions SnLauncher can start (with `--json`: only the list) |
-| `snl launch <instance>` | Starts an instance, by id or by name. Downloads what is missing first (one progress line per stage on stderr). Returns when the game **process** has started, not when it reaches the menu (that takes 20 to 60 s more). |
+| `snl launch <instance> [--server host:port]` | Starts an instance, by id or by name. Downloads what is missing first (one progress line per stage on stderr). Returns when the game **process** has started, not when it reaches the menu (that takes 20 to 60 s more). `--server` joins that server on start, this time only (an instance can also have a saved server). |
+| `snl wait <instance> [--timeout S]` | Waits until the instance's client shows its window, the game is up (default 180 s). Exit 1 on timeout. |
+| `snl presets` | The multi-open presets: name, clients by version, server, how many are open. |
+| `snl preset run <preset>` | Starts every client of the preset that is not open, all at once, and puts their windows in a grid on the main screen as they show up. Returns when every client's process started (or failed: exit 1). |
+| `snl preset stop <preset> [--force]` | Asks every open client of the preset to close (exit 3 when some could not be asked: add `--force`). |
+| `snl arrange <preset>` | Puts the preset's open windows back in their grid. |
 | `snl stop <instance>` | Asks the client to close like its window's X button: Minecraft saves and exits on its own within seconds. |
 | `snl stop <instance> --force` | Ends the process at once. Use it when `stop` reports no window (a client stuck while closing, common in 1.8.9) or when the client did not close after about 20 s. |
 | `snl restart <instance>` | Closes the client like its X button, waits up to 30 s for Minecraft to save and close, then starts it again (progress on stderr). Exit code 3 when it did not close on its own: add `--force`. |
@@ -35,6 +40,10 @@ Add `--json` to any command for one JSON value on stdout.
 - `launch`: `{instance, outcome: "started", pid, account}`; `restart`: the same with `outcome` `restarted`, or `needs_force` (no pid).
 - `logs`: `{path, lines}`; with `--follow --json`, then one `{"line": ...}` per new line.
 - `stop`: `{instance, outcome}` with `closing`, `no_window`, `refused` (Windows refused the close request), `killed` or `not_running`.
+- `presets`: `[{uid, id, name, server, slots:[{version, account, ram_mb}], instance_ids}]`; `instance_ids[k]` is the instance that runs slot k (id `<preset>__<n>`), listed in `status` with `preset` set.
+- `preset run`: `{preset, name, slots:[{instance_id, outcome: started|running|error, pid, account, error:{code, message}}]}`.
+- `preset stop`: `{clients:[{instance, outcome}]}` with the `stop` outcomes. `arrange`: `{preset, placed}`.
+- `wait`: `{instance, state: "ready", pid}`.
 
 ## RAM guardian
 
@@ -47,7 +56,10 @@ the right move; ask the user first if they are playing on it.
 ## Good to know
 
 - An instance runs one client at a time; launching an open one fails with a message. To run
-  several clients, use several instances.
+  several clients, use a preset (created in the app's Multi-apertura section) or several
+  instances. A preset's clients are instances SnLauncher manages: start and stop them one by
+  one with `launch`/`stop` and their ids, but change them only by editing the preset in the app.
+- Each window's title says which client it is: `SN · <name> · <version>`.
 - Prefer ids over names: a name that several instances share is rejected with their ids.
 - `isolated: true` means the instance has its own folder (options, servers, mods, account);
   `false` uses Lunar's own folders, mods and active account.

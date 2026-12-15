@@ -1,7 +1,13 @@
 import { describe, expect, it } from "vitest";
-import { formatBytes, formatRamMb, formatUptime, loaderLabel, progressLabel } from "./format";
+import { formatBytes, formatRamMb, formatUptime, loaderLabel, progressLabel, slotsSummary } from "./format";
 
 describe("format", () => {
+  it("preset slots grouped by version in their order", () => {
+    expect(slotsSummary(["1.21.11", "1.21.11", "1.8.9"])).toBe("2 \u00d7 1.21.11 + 1 \u00d7 1.8.9");
+    expect(slotsSummary(["1.8.9", "1.21.11", "1.8.9"])).toBe("2 \u00d7 1.8.9 + 1 \u00d7 1.21.11");
+    expect(slotsSummary([])).toBe("");
+  });
+
   it("bytes in GB with a decimal comma, small ones in MB", () => {
     expect(formatBytes(3.75 * 1024 ** 3)).toBe("3,7 GB");
     expect(formatBytes(1024 ** 3)).toBe("1 GB");

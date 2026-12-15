@@ -156,7 +156,9 @@ pub fn instances(v: &Value) {
             None => "cerrada".into(),
         };
         let mut name = s(&i["name"]).to_string();
-        if i["isolated"] == true {
+        if let Some(p) = i["preset"].as_str() {
+            name.push_str(&format!(" (preset {p})"));
+        } else if i["isolated"] == true {
             name.push_str(" (carpeta propia)");
         }
         rows.push(vec![
@@ -177,6 +179,107 @@ pub fn instances(v: &Value) {
         println!("No hay instancias. Creá una en la ventana de SnLauncher.");
     } else {
         table(&rows);
+    }
+}
+
+/// `2 × 1.21.11 + 1 × 1.8.9`, in slot order.
+pub fn slots_summary(slots: &[Value]) -> String {
+    let mut groups: Vec<(String, usize)> = Vec::new();
+    for x in slots {
+        let v = s(&x["version"]).to_string();
+        match groups.iter_mut().find(|(g, _)| *g == v) {
+            Some((_, n)) => *n += 1,
+            None => groups.push((v, 1)),
+        }
+    }
+    groups
+        .iter()
+        .map(|(v, n)| format!("{n} \u{d7} {v}"))
+        .collect::<Vec<_>>()
+        .join(" + ")
+}
+
+pub fn presets(v: &Value) {
+    let empty = Vec::new();
+    let list = v["presets"].as_array().unwrap_or(&empty);
+    if list.is_empty() {
+        println!("No hay presets. Creá uno en la ventana de SnLauncher (Multi-apertura).");
+        return;
+    }
+    let instances = v["instances"].as_array().unwrap_or(&empty);
+    let mut rows = vec![vec![
+        "ID".to_string(),
+        "NOMBRE".into(),
+        "CLIENTES".into(),
+        "SERVER".into(),
+        "ABIERTOS".into(),
+    ]];
+    for p in list {
+        let ids = p["instance_ids"].as_array().unwrap_or(&empty);
+        let open = ids
+            .iter()
+            .filter(|id| {
+                instances.iter().any(|i| {
+                    i["id"] == **id && i["clients"].as_array().is_some_and(|c| !c.is_empty())
+                })
+            })
+            .count();
+        rows.push(vec![
+            s(&p["id"]).into(),
+            s(&p["name"]).into(),
+            slots_summary(p["slots"].as_array().unwrap_or(&empty)),
+            p["server"].as_str().unwrap_or("-").into(),
+            format!("{open} de {}", ids.len()),
+        ]);
+    }
+    table(&rows);
+}
+
+pub fn preset_run(v: &Value) {
+    let empty = Vec::new();
+    for x in v["slots"].as_array().unwrap_or(&empty) {
+        let id = s(&x["instance_id"]);
+        match s(&x["outcome"]) {
+            "started" => println!(
+                "{id}: abierta (pid {}) con la cuenta {}.",
+                n(&x["pid"]),
+                s(&x["account"])
+            ),
+            "running" => println!("{id}: ya estaba abierta (pid {}).", n(&x["pid"])),
+            _ => println!("{id}: no se pudo abrir: {}", s(&x["error"]["message"])),
+        }
+    }
+    println!(
+        "Las ventanas se acomodan en grilla a medida que aparecen. Para esperar una: snl wait <instancia>"
+    );
+}
+
+pub fn preset_stopped(v: &Value) {
+    let empty = Vec::new();
+    let list = v["clients"].as_array().unwrap_or(&empty);
+    if list.is_empty() {
+        println!("El preset no tiene clientes.");
+    }
+    for x in list {
+        let id = s(&x["instance"]);
+        match s(&x["outcome"]) {
+            "closing" => println!("{id}: le pedí que se cierre."),
+            "killed" => println!("{id}: cerrada a la fuerza."),
+            "not_running" => println!("{id}: no estaba abierta."),
+            _ => println!(
+                "{id}: no se pudo pedir que se cierre (sin ventana o Windows no dejó). Para cerrarlas igual: --force"
+            ),
+        }
+    }
+}
+
+pub fn arranged(v: &Value) {
+    match n(&v["placed"]) {
+        0 => println!(
+            "No hay ventanas abiertas del preset {} para acomodar.",
+            s(&v["preset"])
+        ),
+        k => println!("Acomodé {k} ventana(s) del preset {}.", s(&v["preset"])),
     }
 }
 

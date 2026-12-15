@@ -278,8 +278,21 @@ impl Service {
         }
     }
 
-    pub async fn launch(&self, id: &str, on_progress: OnProgress) -> Result<Started> {
+    /// Starts the instance; `server` overrides the server it joins (this time only).
+    pub async fn launch(
+        &self,
+        id: &str,
+        server: Option<&str>,
+        on_progress: OnProgress,
+    ) -> Result<Started> {
         let inst = instances::get(&self.app_dir, id)?;
+        if let Some(s) = server
+            && !instances::valid_server(s)
+        {
+            return Err(Error::Invalid(format!(
+                "{s} no es un server válido: usá host o host:puerto."
+            )));
+        }
         let ctx = self.ctx()?;
         let g = self.settings().guard;
         let memory_cap_mb =
@@ -297,7 +310,7 @@ impl Service {
                 on_progress,
                 config: Some(&instances::config_file(&self.app_dir, &inst.id)?),
                 memory_cap_mb,
-                server: inst.server.as_deref(),
+                server: server.or(inst.server.as_deref()),
             },
         )
         .await

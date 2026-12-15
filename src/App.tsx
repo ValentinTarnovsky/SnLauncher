@@ -2,10 +2,12 @@ import { useEffect, useState } from "react";
 import { Plus } from "lucide-react";
 import { InstanceCard } from "./components/InstanceCard";
 import { InstanceDialog } from "./components/InstanceDialog";
+import { PresetCard } from "./components/PresetCard";
+import { PresetDialog } from "./components/PresetDialog";
 import { SettingsDialog } from "./components/SettingsDialog";
 import { TopBar } from "./components/TopBar";
 import { Button } from "./components/ui";
-import { api, type InstanceView } from "./lib/api";
+import { api, type InstanceView, type PresetView } from "./lib/api";
 import { useStore } from "./store";
 
 /** How often the process list (RAM, open or closed) is read while the window is visible. */
@@ -17,6 +19,10 @@ export default function App() {
   const [now, setNow] = useState(() => Date.now());
   const [dialog, setDialog] = useState<{ open: boolean; inst: InstanceView | null }>({ open: false, inst: null });
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [presetDialog, setPresetDialog] = useState<{ open: boolean; preset: PresetView | null }>({
+    open: false,
+    preset: null,
+  });
 
   useEffect(() => {
     const { refresh, onProgress, onFinished } = useStore.getState();
@@ -41,6 +47,13 @@ export default function App() {
   const fresh = dialog.inst ? view?.instances.find((i) => i.uid === dialog.inst?.uid && i.id === dialog.inst?.id) : undefined;
   const editing = dialog.inst ? (fresh ?? dialog.inst) : null;
   const gone = Boolean(dialog.inst && view && !fresh);
+  const freshPreset = presetDialog.preset
+    ? view?.presets.find((p) => p.uid === presetDialog.preset?.uid && p.id === presetDialog.preset?.id)
+    : undefined;
+  const editingPreset = presetDialog.preset ? (freshPreset ?? presetDialog.preset) : null;
+  const presetGone = Boolean(presetDialog.preset && view && !freshPreset);
+  // A preset's clients show under their preset, not as instances of their own.
+  const own = view?.instances.filter((i) => !i.preset) ?? [];
 
   return (
     <div className="flex h-full flex-col">
@@ -56,7 +69,7 @@ export default function App() {
             No encontré Lunar Client en esta PC. Instalalo y abrilo una vez: SnLauncher usa sus archivos para jugar.
           </div>
         )}
-        {view && view.instances.length === 0 && (
+        {view && own.length === 0 && (
           <div className="mx-auto mt-20 flex max-w-sm flex-col items-center gap-3 text-center">
             <p className="text-sm text-text-secondary">
               No hay instancias. Una instancia es una forma de abrir una versión con su RAM, su cuenta y sus mods.
@@ -67,9 +80,9 @@ export default function App() {
             </Button>
           </div>
         )}
-        {view && view.instances.length > 0 && (
+        {view && own.length > 0 && (
           <div className="grid grid-cols-[repeat(auto-fill,minmax(280px,1fr))] gap-4">
-            {view.instances.map((inst) => (
+            {own.map((inst) => (
               <InstanceCard
                 key={inst.id}
                 inst={inst}
@@ -80,6 +93,36 @@ export default function App() {
               />
             ))}
           </div>
+        )}
+        {view && (
+          <section className="mt-8 flex flex-col gap-3" aria-label="Multi-apertura">
+            <div className="flex items-center justify-between gap-3">
+              <div>
+                <h2 className="text-sm font-semibold">Multi-apertura</h2>
+                <p className="text-xs text-text-secondary">
+                  Varios clientes de una, cada uno con su versión y su cuenta, acomodados en grilla.
+                </p>
+              </div>
+              <Button variant="ghost" size="sm" onClick={() => setPresetDialog({ open: true, preset: null })}>
+                <Plus size={15} />
+                Nuevo preset
+              </Button>
+            </div>
+            {view.presets.length > 0 && (
+              <div className="grid grid-cols-[repeat(auto-fill,minmax(340px,1fr))] gap-4">
+                {view.presets.map((p) => (
+                  <PresetCard
+                    key={p.uid}
+                    preset={p}
+                    instances={view.instances}
+                    lunarFound={view.lunar.found}
+                    now={now}
+                    onEdit={() => setPresetDialog({ open: true, preset: p })}
+                  />
+                ))}
+              </div>
+            )}
+          </section>
         )}
       </main>
       <SettingsDialog
@@ -96,6 +139,15 @@ export default function App() {
           gone={gone}
           view={view}
           onClose={() => setDialog({ open: false, inst: null })}
+        />
+      )}
+      {view && (
+        <PresetDialog
+          open={presetDialog.open}
+          preset={editingPreset}
+          gone={presetGone}
+          view={view}
+          onClose={() => setPresetDialog({ open: false, preset: null })}
         />
       )}
     </div>
