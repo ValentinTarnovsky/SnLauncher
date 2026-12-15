@@ -28,7 +28,7 @@ SnLauncher reemplaza solo el **launcher** de Lunar Client. El juego que abre es 
 - **Todas las versiones de Lunar:** la lista sale de Lunar (incluidas las 26.x) y lo que falte se baja con chequeo de sha1.
 - **Liviano:** sin publicidad, sin overlays y sin procesos de fondo de terceros. Queda en la bandeja y puede arrancar con Windows.
 - **CLI `snl`:** cualquier agente (Claude, Codex) o script abre, mira y cierra clientes desde la terminal.
-- **Con aire de Minecraft:** un paisaje de noche de fondo, un bloque por tipo de versión y letra pixelada, todo liviano (unos 70 KB de imágenes, originales de SnDevelopment; letra Pixelify Sans, licencia SIL OFL).
+- **Con aire de Minecraft:** un paisaje de noche de fondo y un bloque por tipo de versión, todo liviano (unos 70 KB de imágenes, originales de SnDevelopment).
 
 <table>
   <tr>
