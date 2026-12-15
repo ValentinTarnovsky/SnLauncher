@@ -356,7 +356,11 @@ pub(crate) async fn run_preset_with_events(
         let (app, svc, id2, st) = (app.clone(), svc.clone(), id.clone(), starting.clone());
         let task = tauri::async_runtime::spawn(async move {
             let r = launch_with_events(&app, svc, id2.clone(), None, None).await;
-            st.lock().unwrap_or_else(|e| e.into_inner()).remove(&id2);
+            // A started client stays "starting" until the arranger sees it running, so it is
+            // never missed between two looks at the processes.
+            if r.is_err() {
+                st.lock().unwrap_or_else(|e| e.into_inner()).remove(&id2);
+            }
             r
         });
         tasks.push((id.clone(), Some(task), None));
@@ -414,7 +418,11 @@ pub async fn run_preset(app: AppHandle, svc: Svc<'_>, id: String) -> Res<PresetR
 
 /// "Cerrar todo": asks every open client of the preset to close, or ends them with `force`.
 #[tauri::command]
-pub async fn stop_preset(svc: Svc<'_>, id: String, force: bool) -> Res<Vec<(String, StopOutcome)>> {
+pub async fn stop_preset(
+    svc: Svc<'_>,
+    id: String,
+    force: bool,
+) -> Res<Vec<crate::service::SlotStop>> {
     let s = svc.inner().clone();
     blocking(move || Ok(s.stop_preset(&id, force)?)).await
 }

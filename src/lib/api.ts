@@ -81,6 +81,8 @@ export interface InstanceView {
 
 /** One client of a preset. */
 export interface PresetSlot {
+  /** Stable identity across edits (its client's folder); 0 for a new slot. */
+  key: number;
   version: string;
   account: string | null;
   ram_mb: number;
@@ -202,7 +204,10 @@ export const api = {
   runPreset: (id: string) =>
     invoke<{ preset: string; name: string; slots: SlotRun[] }>("run_preset", { id }),
   stopPreset: (id: string, force: boolean) =>
-    invoke<[string, StopOutcome][]>("stop_preset", { id, force }),
+    invoke<{ instance: string; pid: number | null; outcome: StopOutcome | null; error: string | null }[]>(
+      "stop_preset",
+      { id, force },
+    ),
   arrangePreset: (id: string) => invoke<number>("arrange_preset", { id }),
   getSettings: () => invoke<Settings>("get_settings"),
   saveSettings: (settings: Settings) => invoke<Settings>("save_settings", { settings }),

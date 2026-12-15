@@ -6,7 +6,7 @@ use windows_sys::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindo
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GW_OWNER, GetWindow, GetWindowRect, GetWindowTextW, IsIconic, IsZoomed, SMTO_ABORTIFHUNG,
     SPI_GETWORKAREA, SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOZORDER,
-    SendMessageTimeoutW, SetWindowPos, ShowWindow, SystemParametersInfoW, WM_SETTEXT,
+    SendMessageTimeoutW, SetWindowPos, ShowWindowAsync, SystemParametersInfoW, WM_SETTEXT,
 };
 
 /// `SN · Test Gens 2 · 1.21.11`.
@@ -179,7 +179,8 @@ pub fn place(pid: u32, cell: Rect) -> bool {
     unsafe {
         // Restored without taking the focus from whatever the user is doing.
         if IsIconic(hwnd) != 0 || IsZoomed(hwnd) != 0 {
-            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            // Async: a frozen client never blocks the others; the next poll checks the result.
+            ShowWindowAsync(hwnd, SW_SHOWNOACTIVATE);
         }
     }
     // The outer rect is a few pixels larger than what shows; grow by the difference.

@@ -40,9 +40,9 @@ Add `--json` to any command for one JSON value on stdout.
 - `launch`: `{instance, outcome: "started", pid, account}`; `restart`: the same with `outcome` `restarted`, or `needs_force` (no pid).
 - `logs`: `{path, lines}`; with `--follow --json`, then one `{"line": ...}` per new line.
 - `stop`: `{instance, outcome}` with `closing`, `no_window`, `refused` (Windows refused the close request), `killed` or `not_running`.
-- `presets`: `[{uid, id, name, server, slots:[{version, account, ram_mb}], instance_ids}]`; `instance_ids[k]` is the instance that runs slot k (id `<preset>__<n>`), listed in `status` with `preset` set.
+- `presets`: `[{uid, id, name, server, slots:[{version, account, ram_mb}], instance_ids}]`; `instance_ids[k]` is the instance that runs slot k (id `<preset>__<key>`, the slot's stable `key`), listed in `status` with `preset` set.
 - `preset run`: `{preset, name, slots:[{instance_id, outcome: started|running|error, pid, account, error:{code, message}}]}`.
-- `preset stop`: `{clients:[{instance, outcome}]}` with the `stop` outcomes. `arrange`: `{preset, placed}`.
+- `preset stop`: `{clients:[{instance, pid, outcome, error}]}` with the `stop` outcomes (`outcome` null and `error` set when that client failed; the others still ran). `arrange`: `{preset, placed}`.
 - `wait`: `{instance, state: "ready", pid}`.
 
 ## RAM guardian

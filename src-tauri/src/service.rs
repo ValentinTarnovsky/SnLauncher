@@ -49,6 +49,16 @@ pub enum CloseWait {
 /// How long a restart waits for Minecraft to save and close before asking to force it.
 const CLOSE_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// What stopping one client of a preset did.
+#[derive(Debug, Clone, Serialize)]
+pub struct SlotStop {
+    pub instance: String,
+    /// The client asked, when one was open.
+    pub pid: Option<u32>,
+    pub outcome: Option<StopOutcome>,
+    pub error: Option<String>,
+}
+
 /// What a stop request did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -179,17 +189,38 @@ impl Service {
         })
     }
 
+    /// Creates the preset and its clients' instances (closed, ready to open).
     pub fn create_preset(&self, d: &PresetDraft) -> Result<PresetView> {
-        Ok(presets::create(&self.app_dir, d, self.total_ram_mb)?.view())
+        let _l = presets::lock();
+        let p = presets::create(&self.app_dir, d, self.total_ram_mb)?;
+        self.materialize(&p)?;
+        Ok(p.view())
     }
 
+    /// Saves the preset and brings its clients' instances in line at once, so a client started
+    /// on its own (`snl launch`, a restart) already uses the new settings.
     pub fn update_preset(&self, id: &str, uid: &str, d: &PresetDraft) -> Result<PresetView> {
-        Ok(presets::update(&self.app_dir, id, uid, d, self.total_ram_mb)?.view())
+        let _l = presets::lock();
+        let p = presets::update(&self.app_dir, id, uid, d, self.total_ram_mb)?;
+        self.materialize(&p)?;
+        Ok(p.view())
     }
 
-    /// Deletes the preset and its clients' folders; refused while one of them is open.
+    fn materialize(&self, p: &Preset) -> Result<Vec<String>> {
+        presets::materialize(&self.app_dir, p, self.total_ram_mb, |inst| {
+            self.remove_managed(inst)
+        })
+    }
+
+    /// Deletes the preset and all its clients' folders, or nothing while one of them is open.
     pub fn delete_preset(&self, id: &str, uid: &str) -> Result<()> {
-        presets::delete(&self.app_dir, id, uid, |inst| self.remove_managed(inst))
+        let _l = presets::lock();
+        presets::delete(&self.app_dir, id, uid, |list| {
+            let ids: Vec<String> = list.iter().map(|i| i.id.clone()).collect();
+            instances::delete_managed_all(&self.app_dir, list, || {
+                runner::remove_instances(&self.app_dir, &ids)
+            })
+        })
     }
 
     fn remove_managed(&self, inst: &Instance) -> Result<()> {
@@ -201,10 +232,9 @@ impl Service {
     /// The preset `wanted` (id or name) with its clients' instances made and up to date, and
     /// the ids to start, in slot order.
     pub fn prepare_preset(&self, wanted: &str) -> Result<(Preset, Vec<String>)> {
+        let _l = presets::lock();
         let p = presets::find(&self.app_dir, wanted)?;
-        let ids = presets::materialize(&self.app_dir, &p, self.total_ram_mb, |inst| {
-            self.remove_managed(inst)
-        })?;
+        let ids = self.materialize(&p)?;
         Ok((p, ids))
     }
 
@@ -212,13 +242,30 @@ impl Service {
         presets::find(&self.app_dir, wanted)
     }
 
-    /// Asks every open client of the preset to close (or ends them, with `force`).
-    pub fn stop_preset(&self, wanted: &str, force: bool) -> Result<Vec<(String, StopOutcome)>> {
+    /// Asks every open client of the preset to close (or ends them, with `force`); one that
+    /// fails never stops the others.
+    pub fn stop_preset(&self, wanted: &str, force: bool) -> Result<Vec<SlotStop>> {
         let p = presets::find(&self.app_dir, wanted)?;
-        presets::managed(&self.app_dir, &p.id)
+        Ok(presets::managed(&self.app_dir, &p.id)
             .into_iter()
-            .map(|i| Ok((i.id.clone(), self.stop(&i.id, force, None)?)))
-            .collect()
+            .map(|i| {
+                let pid = runner::running_client(&self.app_dir, &i.id).map(|(pid, _)| pid);
+                match self.stop(&i.id, force, pid) {
+                    Ok(outcome) => SlotStop {
+                        instance: i.id,
+                        pid,
+                        outcome: Some(outcome),
+                        error: None,
+                    },
+                    Err(e) => SlotStop {
+                        instance: i.id,
+                        pid,
+                        outcome: None,
+                        error: Some(e.to_string()),
+                    },
+                }
+            })
+            .collect())
     }
 
     /// Puts the preset's client windows in a grid on the main screen, slot by slot, as they
@@ -232,10 +279,11 @@ impl Service {
         starting: &dyn Fn(&str) -> bool,
     ) -> usize {
         let cells = window::grid(p.slots.len(), window::work_area());
-        let ids: Vec<String> = (1..=p.slots.len()).map(|n| p.instance_id(n)).collect();
+        let ids = p.instance_ids();
         let end = std::time::Instant::now() + wait;
-        // Polls in a row that each window was already where it belongs.
-        let mut settled = vec![0u8; ids.len()];
+        // Per slot: the client being placed and the polls in a row its window was already in
+        // place. After 3 it is done: moving or minimizing it later is the user's call.
+        let mut settled: Vec<(u32, u8)> = vec![(0, 0); ids.len()];
         loop {
             let running = procs::running_instances(&self.app_dir);
             let mut all = true;
@@ -243,19 +291,26 @@ impl Service {
                 let Some(r) = running.get(id) else {
                     continue;
                 };
+                let s = &mut settled[k];
+                if s.0 != r.pid {
+                    *s = (r.pid, 0);
+                }
+                if s.1 >= 3 {
+                    continue;
+                }
                 if window::is_at(r.pid, cells[k]) {
-                    settled[k] = settled[k].saturating_add(1);
+                    s.1 += 1;
                 } else {
-                    settled[k] = 0;
+                    s.1 = 0;
                     window::place(r.pid, cells[k]);
                 }
-                all &= settled[k] >= 3;
+                all &= s.1 >= 3;
             }
             let pending = ids
                 .iter()
                 .any(|id| !running.contains_key(id) && starting(id));
             if (all && !pending) || std::time::Instant::now() >= end {
-                return settled.iter().filter(|&&s| s > 0).count();
+                return settled.iter().filter(|s| s.1 > 0).count();
             }
             std::thread::sleep(std::time::Duration::from_millis(1500));
         }

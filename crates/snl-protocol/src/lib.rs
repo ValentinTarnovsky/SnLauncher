@@ -118,6 +118,10 @@ pub struct InstanceDraft {
 /// One client of a preset: a version with its account and RAM.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PresetSlot {
+    /// Stable identity of the slot across edits (its client's folder is `<preset>__<key>`);
+    /// 0 in a draft for a new slot.
+    #[serde(default)]
+    pub key: u32,
     pub version: String,
     /// Minecraft name; `None` keeps the account that client used last.
     #[serde(default)]

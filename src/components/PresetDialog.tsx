@@ -10,6 +10,7 @@ const RAM_STEPS = [1024, 1536, 2048, 3072, 4096, 6144, 8192, 12288, 16384];
 
 function defaultSlot(view: AppView): PresetSlot {
   return {
+    key: 0,
     version: view.versions.find((v) => v.id === "1.21.11")?.id ?? view.versions[0]?.id ?? "",
     account: null,
     ram_mb: 2048,
@@ -51,9 +52,8 @@ export function PresetDialog({
     // Only when the dialog opens: later refreshes of `view` must not wipe what is being typed.
   }, [open, preset?.uid]);
 
-  const anyOpen = (preset?.instance_ids ?? []).some((id) =>
-    view.instances.some((i) => i.id === id && i.clients.length > 0),
-  );
+  // Also a client of a slot removed earlier that is still open.
+  const anyOpen = preset ? view.instances.some((i) => i.preset === preset.id && i.clients.length > 0) : false;
   const totalRam = draft.slots.reduce((sum, s) => sum + s.ram_mb, 0);
   const tooMuch = totalRam > view.total_ram_mb;
   const setSlot = (k: number, p: Partial<PresetSlot>) =>
@@ -143,7 +143,7 @@ export function PresetDialog({
               id={id}
               className={inputClass}
               value={draft.name}
-              maxLength={40}
+              maxLength={37}
               autoFocus
               placeholder="Test Gens"
               onChange={(e) => setDraft((d) => ({ ...d, name: e.target.value }))}
@@ -167,7 +167,7 @@ export function PresetDialog({
         <div className="flex flex-col gap-2">
           <p className="text-xs font-medium text-text-secondary">Clientes</p>
           {draft.slots.map((s, k) => (
-            <div key={k} className="flex items-center gap-2">
+            <div key={s.key || `new-${k}`} className="flex items-center gap-2">
               <span className="w-4 shrink-0 text-right font-mono text-xs text-text-secondary">{k + 1}</span>
               <select
                 aria-label={`Versión del cliente ${k + 1}`}
@@ -230,7 +230,7 @@ export function PresetDialog({
               size="sm"
               disabled={draft.slots.length >= MAX_SLOTS}
               onClick={() =>
-                setDraft((d) => ({ ...d, slots: [...d.slots, { ...(d.slots[d.slots.length - 1] ?? defaultSlot(view)), account: null }] }))
+                setDraft((d) => ({ ...d, slots: [...d.slots, { ...(d.slots[d.slots.length - 1] ?? defaultSlot(view)), key: 0, account: null }] }))
               }
             >
               <Plus size={15} />

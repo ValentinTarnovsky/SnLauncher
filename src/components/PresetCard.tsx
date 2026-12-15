@@ -6,6 +6,8 @@ import { Button, IconButton, StatusDot } from "./ui";
 
 /** A client this long without a window is not just starting any more. */
 const NO_WINDOW_AFTER_S = 90;
+/** Offer a forced close when a close has not worked after this long. */
+const FORCE_AFTER_MS = 20_000;
 
 /** A multi-open preset: its clients in slot order, and "Abrir todo" / "Cerrar todo". */
 export function PresetCard({
@@ -27,11 +29,17 @@ export function PresetCard({
   const { runPreset, stopPreset, arrangePreset, clearPresetError } = useStore.getState();
   const rows = preset.instance_ids.map((id, k) => ({
     id,
-    slot: preset.slots[k],
+    slot: preset.slots[k] as PresetView["slots"][number] | undefined,
     inst: instances.find((i) => i.id === id),
     card: cards[id] ?? ({ phase: "idle" } as CardState),
   }));
-  const open = rows.filter((r) => (r.inst?.clients.length ?? 0) > 0).length;
+  // A client whose slot was removed while it was open stays listed (and closable) until it
+  // closes.
+  const leftover = instances
+    .filter((i) => i.preset === preset.id && i.clients.length > 0 && !preset.instance_ids.includes(i.id))
+    .map((i) => ({ id: i.id, slot: undefined, inst: i, card: cards[i.id] ?? ({ phase: "idle" } as CardState) }));
+  const open = rows.filter((r) => (r.inst?.clients.length ?? 0) > 0).length + leftover.length;
+  const slotsOpen = open - leftover.length;
   const starting = rows.some((r) => r.card.phase === "launching");
   const busy = state.busy !== undefined;
 
@@ -70,6 +78,9 @@ export function PresetCard({
         {rows.map((r, k) => (
           <SlotRow key={r.id} n={k + 1} row={r} now={now} />
         ))}
+        {leftover.map((r) => (
+          <SlotRow key={r.id} n={null} row={r} now={now} />
+        ))}
       </ul>
 
       {state.error && (
@@ -87,30 +98,25 @@ export function PresetCard({
       )}
 
       <div className="mt-auto flex gap-2">
-        {open < rows.length && (
+        {slotsOpen < rows.length && (
           <Button
             className="flex-1"
             disabled={!lunarFound || busy || starting}
             onClick={() => void runPreset(preset.id)}
           >
             {state.busy === "running" || starting ? <Loader2 size={16} className="animate-spin" /> : <Play size={16} />}
-            {state.busy === "running" || starting ? "Abriendo..." : open > 0 ? "Abrir los que faltan" : "Abrir todo"}
+            {state.busy === "running" || starting ? "Abriendo..." : slotsOpen > 0 ? "Abrir los que faltan" : "Abrir todo"}
           </Button>
         )}
         {open > 0 && (
           <Button
             variant="ghost"
-            className={open === rows.length ? "flex-1" : undefined}
+            className={slotsOpen === rows.length ? "flex-1" : undefined}
             disabled={busy}
             onClick={() => void stopPreset(preset.id, false)}
           >
             {state.busy === "stopping" ? <Loader2 size={16} className="animate-spin" /> : <Square size={16} />}
             Cerrar todo
-          </Button>
-        )}
-        {open > 0 && state.needsForce && (
-          <Button variant="danger" disabled={busy} onClick={() => void stopPreset(preset.id, true)}>
-            Forzar cierre
           </Button>
         )}
       </div>
@@ -123,7 +129,8 @@ function SlotRow({
   row,
   now,
 }: {
-  n: number;
+  /** Its place in the preset; `null` for a client whose slot was removed. */
+  n: number | null;
   row: { id: string; slot: PresetView["slots"][number] | undefined; inst: InstanceView | undefined; card: CardState };
   now: number;
 }) {
@@ -132,6 +139,11 @@ function SlotRow({
   const version = client?.version ?? row.slot?.version ?? row.inst?.version ?? "";
   const account = row.slot?.account ?? row.inst?.account ?? "cuenta propia";
   const uptime = client ? now / 1000 - client.started_at : 0;
+  const stuck =
+    Boolean(client) &&
+    (row.card.noWindow ||
+      (!client?.window && uptime > NO_WINDOW_AFTER_S) ||
+      (row.card.phase === "stopping" && row.card.stopAt !== undefined && now - row.card.stopAt > FORCE_AFTER_MS));
   let tone: "running" | "warn" | "critical" | "idle" = "idle";
   let status: string;
   if (row.card.phase === "launching" || row.card.phase === "restarting") {
@@ -148,21 +160,28 @@ function SlotRow({
     <li className="flex flex-col gap-1">
       <div className="flex items-center gap-2 text-xs text-text-secondary">
         <StatusDot tone={tone} />
-        <span className="w-4 shrink-0 text-right font-mono">{n}</span>
+        <span className="w-4 shrink-0 text-right font-mono">{n ?? "-"}</span>
         <span className="font-mono text-text-primary">{version}</span>
         <span className="min-w-0 truncate">{account}</span>
         <span className="shrink-0">· {formatRamMb(row.slot?.ram_mb ?? row.inst?.ram_mb ?? 0)}</span>
         <span className="ml-auto shrink-0 truncate" aria-live="polite">
           {status}
         </span>
-        {client && row.card.phase !== "stopping" && (
-          <IconButton
-            label="Cerrar este cliente"
-            className="h-6 w-6"
-            onClick={() => void stop(row.id, false, client.pid)}
+        {client && stuck ? (
+          <button
+            type="button"
+            className="shrink-0 rounded-btn border border-border px-1.5 py-0.5 text-[11px] text-state-critical hover:bg-state-critical/10"
+            onClick={() => void stop(row.id, true, client.pid)}
           >
-            <Square size={12} />
-          </IconButton>
+            Forzar
+          </button>
+        ) : (
+          client &&
+          row.card.phase !== "stopping" && (
+            <IconButton label="Cerrar este cliente" className="h-6 w-6" onClick={() => void stop(row.id, false, client.pid)}>
+              <Square size={12} />
+            </IconButton>
+          )
         )}
       </div>
       {row.card.error && (

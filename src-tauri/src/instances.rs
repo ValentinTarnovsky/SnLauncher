@@ -359,10 +359,22 @@ pub fn delete_managed(
     inst: &Instance,
     remove: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
+    delete_managed_all(app_dir, std::slice::from_ref(inst), remove)
+}
+
+/// Deletes several of a preset's clients at once (the preset itself is going): `remove`
+/// deletes them all or none, under the same lock as creating and editing.
+pub fn delete_managed_all(
+    app_dir: &Path,
+    list: &[Instance],
+    remove: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     let _w = write_lock(app_dir)?;
-    let now = get_same(app_dir, &inst.id, &inst.uid)?;
-    if now.preset.is_none() {
-        return Err(Error::Invalid(format!("{} no es de un preset.", inst.name)));
+    for inst in list {
+        let now = get_same(app_dir, &inst.id, &inst.uid)?;
+        if now.preset.is_none() {
+            return Err(Error::Invalid(format!("{} no es de un preset.", inst.name)));
+        }
     }
     remove()
 }

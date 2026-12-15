@@ -163,6 +163,23 @@ pub fn remove_instance(app_dir: &Path, id: &str) -> Result<()> {
     isolation::remove(&dir)
 }
 
+/// Deletes several instances' folders, all or none: every claim is taken first, so one open
+/// client stops the whole deletion before any folder goes.
+pub fn remove_instances(app_dir: &Path, ids: &[String]) -> Result<()> {
+    let mut claims = Vec::new();
+    let mut dirs = Vec::new();
+    for id in ids {
+        let dir = app_dir.join("instances").join(crate::paths::check_id(id)?);
+        claims.push(Claim::take(app_dir, id, Some(&dir))?);
+        dirs.push(dir);
+    }
+    for dir in dirs.iter().filter(|d| d.exists()) {
+        isolation::remove(dir)?;
+    }
+    drop(claims);
+    Ok(())
+}
+
 pub async fn launch(ctx: &Ctx, req: &Request<'_>) -> Result<Started> {
     let li = &ctx.install;
     let instance_id = req.instance_id;

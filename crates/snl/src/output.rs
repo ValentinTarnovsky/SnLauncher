@@ -262,6 +262,10 @@ pub fn preset_stopped(v: &Value) {
     }
     for x in list {
         let id = s(&x["instance"]);
+        if let Some(e) = x["error"].as_str() {
+            println!("{id}: {e}");
+            continue;
+        }
         match s(&x["outcome"]) {
             "closing" => println!("{id}: le pedí que se cierre."),
             "killed" => println!("{id}: cerrada a la fuerza."),

@@ -10,12 +10,10 @@ import {
   type UiError,
 } from "./lib/api";
 
-/** What a preset card is doing beyond its clients' own cards. */
+/** What a preset card is doing beyond its clients' own rows. */
 export interface PresetState {
   busy?: "running" | "stopping" | "arranging";
   error?: UiError;
-  /** Some clients did not close when asked (no window, or Windows refused). */
-  needsForce?: boolean;
 }
 
 /** What a card is doing right now, beyond what the process list says. */
@@ -87,7 +85,7 @@ export const useStore = create<Store>((set, get) => {
     // Each client's progress and end reach its own row through the launch events (as for a
     // launch started from the CLI); this only adds what failed before a launch even began.
     runPreset: async (id) => {
-      patchPreset(id, { busy: "running", error: undefined, needsForce: false });
+      patchPreset(id, { busy: "running", error: undefined });
       try {
         const run = await api.runPreset(id);
         for (const slot of run.slots) {
@@ -105,9 +103,16 @@ export const useStore = create<Store>((set, get) => {
     stopPreset: async (id, force) => {
       patchPreset(id, { busy: "stopping", error: undefined });
       try {
-        const out = await api.stopPreset(id, force);
-        const stuck = out.some(([, o]) => o === "no_window" || o === "refused");
-        patchPreset(id, { busy: undefined, needsForce: stuck });
+        // Each client's result lands on its own row, which offers a forced close only for
+        // the client that needs one.
+        for (const r of await api.stopPreset(id, force)) {
+          if (r.error) patch(r.instance, { error: { code: "error", message: r.error } });
+          else if (r.outcome === "closing" && r.pid !== null)
+            patch(r.instance, { phase: "stopping", stopAt: Date.now(), stopPid: r.pid, noWindow: false, refused: false });
+          else if ((r.outcome === "no_window" || r.outcome === "refused") && r.pid !== null)
+            patch(r.instance, { phase: "idle", noWindow: true, refused: r.outcome === "refused", stopPid: r.pid });
+        }
+        patchPreset(id, { busy: undefined });
       } catch (e) {
         patchPreset(id, { busy: undefined, error: asUiError(e) });
       }

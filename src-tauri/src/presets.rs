@@ -1,8 +1,9 @@
 //! Multi-open presets ("Test Gens": 2 x 1.21.11 + 1 x 1.8.9), saved as `presets/<id>.json`.
 //!
 //! Each slot of a preset runs in an instance of its own, made and kept in step by `materialize`:
-//! id `<preset>__<n>` (a slug never has `__`, so it never meets a user's instance), its own
-//! folder, account, RAM and server. The home screen shows those clients under their preset.
+//! id `<preset>__<key>` (a slug never has `__`, so it never meets a user's instance), its own
+//! folder, account, RAM and server. A slot keeps its key across edits, so removing another
+//! slot never hands its folder (options, servers, mods) to a different client.
 
 use crate::download::write_atomic;
 use crate::error::{Error, Result};
@@ -12,8 +13,19 @@ use crate::paths::check_id;
 use serde::{Deserialize, Serialize};
 use snl_protocol::{PresetDraft, PresetSlot, PresetView};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
 
 pub const MAX_SLOTS: usize = 12;
+/// Preset names leave room for the client number: "<name> 12" fits an instance name (40).
+pub const MAX_NAME: usize = 37;
+
+/// Creating, editing, deleting and preparing a preset go one at a time (the UI and `snl` both
+/// reach this process), so a run never revives a preset deleted a moment before.
+static LOCK: Mutex<()> = Mutex::new(());
+
+pub fn lock() -> MutexGuard<'static, ()> {
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Preset {
@@ -23,14 +35,22 @@ pub struct Preset {
     #[serde(default)]
     pub server: Option<String>,
     pub slots: Vec<PresetSlot>,
+    /// The key the next new slot gets; keys are never reused.
+    #[serde(default)]
+    pub next_key: u32,
     #[serde(default)]
     pub created_at: u64,
 }
 
 impl Preset {
-    /// The instance that runs slot `n` (from 1).
-    pub fn instance_id(&self, n: usize) -> String {
-        format!("{}__{n}", self.id)
+    /// The instance that runs the slot with `key`.
+    pub fn instance_id(&self, key: u32) -> String {
+        format!("{}__{key}", self.id)
+    }
+
+    /// The slots' instances, in slot order.
+    pub fn instance_ids(&self) -> Vec<String> {
+        self.slots.iter().map(|s| self.instance_id(s.key)).collect()
     }
 
     pub fn view(&self) -> PresetView {
@@ -40,10 +60,23 @@ impl Preset {
             name: self.name.clone(),
             server: self.server.clone(),
             slots: self.slots.clone(),
-            instance_ids: (1..=self.slots.len())
-                .map(|n| self.instance_id(n))
-                .collect(),
+            instance_ids: self.instance_ids(),
         }
+    }
+
+    /// Gives every slot of `slots` a key: one this preset already had stays with its slot
+    /// (once), anything else gets a new one.
+    fn assign_keys(&mut self, mut slots: Vec<PresetSlot>) {
+        let known: Vec<u32> = self.slots.iter().map(|s| s.key).collect();
+        let mut used = Vec::new();
+        for s in &mut slots {
+            if s.key == 0 || !known.contains(&s.key) || used.contains(&s.key) {
+                s.key = self.next_key.max(1);
+                self.next_key = s.key + 1;
+            }
+            used.push(s.key);
+        }
+        self.slots = slots;
     }
 }
 
@@ -53,6 +86,13 @@ fn root(app_dir: &Path) -> PathBuf {
 
 fn file_of(app_dir: &Path, id: &str) -> Result<PathBuf> {
     Ok(root(app_dir).join(format!("{}.json", check_id(id)?)))
+}
+
+fn save(app_dir: &Path, p: &Preset) -> Result<()> {
+    write_atomic(
+        &file_of(app_dir, &p.id)?,
+        serde_json::to_string_pretty(p)?.as_bytes(),
+    )
 }
 
 pub fn list(app_dir: &Path) -> Vec<Preset> {
@@ -80,7 +120,8 @@ pub fn get(app_dir: &Path, id: &str) -> Result<Preset> {
     Ok(p)
 }
 
-/// The preset `id`, by id or by name (case-insensitive); a name shared by several is rejected.
+/// The preset `wanted`, by id or by name (case-insensitive); a name shared by several is
+/// rejected.
 pub fn find(app_dir: &Path, wanted: &str) -> Result<Preset> {
     let wanted = wanted.trim().to_lowercase();
     let all = list(app_dir);
@@ -91,31 +132,31 @@ pub fn find(app_dir: &Path, wanted: &str) -> Result<Preset> {
         .iter()
         .filter(|p| p.name.to_lowercase() == wanted)
         .collect();
+    let ids = |l: &[&Preset]| {
+        l.iter()
+            .map(|p| p.id.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
     match named.as_slice() {
         [one] => Ok((*one).clone()),
         [] => Err(Error::Invalid(format!(
             "No existe el preset {wanted}. Presets: {}.",
-            all.iter()
-                .map(|p| p.id.as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
+            ids(&all.iter().collect::<Vec<_>>())
         ))),
         many => Err(Error::Invalid(format!(
             "Hay varios presets llamados {wanted}: usá su id ({}).",
-            many.iter()
-                .map(|p| p.id.as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
+            ids(many)
         ))),
     }
 }
 
 pub fn validate(d: &PresetDraft, total_ram_mb: u64) -> Result<()> {
     let name = d.name.trim();
-    if name.is_empty() || name.chars().count() > 40 || name.chars().any(char::is_control) {
-        return Err(Error::Invalid(
-            "El nombre tiene que tener entre 1 y 40 caracteres.".into(),
-        ));
+    if name.is_empty() || name.chars().count() > MAX_NAME || name.chars().any(char::is_control) {
+        return Err(Error::Invalid(format!(
+            "El nombre del preset tiene que tener entre 1 y {MAX_NAME} caracteres."
+        )));
     }
     if d.slots.is_empty() || d.slots.len() > MAX_SLOTS {
         return Err(Error::Invalid(format!(
@@ -132,8 +173,7 @@ pub fn validate(d: &PresetDraft, total_ram_mb: u64) -> Result<()> {
     let total: u64 = d.slots.iter().map(|s| u64::from(s.ram_mb)).sum();
     if total > total_ram_mb.max(1) {
         return Err(Error::Invalid(format!(
-            "Entre todos piden {} MB y la PC tiene {} MB.",
-            total, total_ram_mb
+            "Entre todos piden {total} MB y la PC tiene {total_ram_mb} MB."
         )));
     }
     for s in &d.slots {
@@ -177,6 +217,7 @@ fn clean(d: &PresetDraft) -> (String, Option<String>) {
     )
 }
 
+/// Call with `lock()` held.
 pub fn create(app_dir: &Path, d: &PresetDraft, total_ram_mb: u64) -> Result<Preset> {
     validate(d, total_ram_mb)?;
     std::fs::create_dir_all(root(app_dir))?;
@@ -189,14 +230,16 @@ pub fn create(app_dir: &Path, d: &PresetDraft, total_ram_mb: u64) -> Result<Pres
         } else {
             format!("{base}-{n}")
         };
-        let p = Preset {
+        let mut p = Preset {
             uid: uuid::Uuid::new_v4().simple().to_string(),
             id: id.clone(),
             name: name.clone(),
             server: server.clone(),
-            slots: d.slots.clone(),
+            slots: Vec::new(),
+            next_key: 1,
             created_at: now(),
         };
+        p.assign_keys(d.slots.clone());
         let file = file_of(app_dir, &id)?;
         match std::fs::OpenOptions::new()
             .write(true)
@@ -204,7 +247,7 @@ pub fn create(app_dir: &Path, d: &PresetDraft, total_ram_mb: u64) -> Result<Pres
             .open(&file)
         {
             Ok(_) => {
-                write_atomic(&file, serde_json::to_string_pretty(&p)?.as_bytes())?;
+                save(app_dir, &p)?;
                 return Ok(p);
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -227,7 +270,8 @@ fn get_same(app_dir: &Path, id: &str, uid: &str) -> Result<Preset> {
     Ok(p)
 }
 
-/// Changes apply to its clients on their next start.
+/// Call with `lock()` held. Slots keep their key (and so their folder) when the draft
+/// carries it.
 pub fn update(
     app_dir: &Path,
     id: &str,
@@ -240,26 +284,21 @@ pub fn update(
     let (name, server) = clean(d);
     p.name = name;
     p.server = server;
-    p.slots = d.slots.clone();
-    write_atomic(
-        &file_of(app_dir, id)?,
-        serde_json::to_string_pretty(&p)?.as_bytes(),
-    )?;
+    p.assign_keys(d.slots.clone());
+    save(app_dir, &p)?;
     Ok(p)
 }
 
-/// Deletes the preset and its clients' instances through `remove` (which refuses an open
-/// one). A client still open stops the deletion before the preset itself goes.
+/// Call with `lock()` held. Deletes the preset and all its clients' instances through
+/// `remove_all`, which deletes them all or none (it refuses while any of them is open).
 pub fn delete(
     app_dir: &Path,
     id: &str,
     uid: &str,
-    remove: impl Fn(&Instance) -> Result<()>,
+    remove_all: impl FnOnce(&[Instance]) -> Result<()>,
 ) -> Result<()> {
     let p = get_same(app_dir, id, uid)?;
-    for inst in managed(app_dir, &p.id) {
-        remove(&inst)?;
-    }
+    remove_all(&managed(app_dir, &p.id))?;
     std::fs::remove_file(file_of(app_dir, id)?)?;
     Ok(())
 }
@@ -272,9 +311,9 @@ pub fn managed(app_dir: &Path, preset_id: &str) -> Vec<Instance> {
         .collect()
 }
 
-/// Makes the preset's instances match its slots: one per slot (created or updated), and the
-/// ones of removed slots deleted through `remove` when they are not open. Returns the ids to
-/// start, in slot order.
+/// Call with `lock()` held. Makes the preset's instances match its slots: one per slot
+/// (created or updated), and those of removed slots deleted through `remove` when they are
+/// not open. Returns the ids to start, in slot order.
 pub fn materialize(
     app_dir: &Path,
     p: &Preset,
@@ -283,15 +322,14 @@ pub fn materialize(
 ) -> Result<Vec<String>> {
     let mut ids = Vec::new();
     for (i, slot) in p.slots.iter().enumerate() {
-        let n = i + 1;
-        let id = p.instance_id(n);
-        let draft = slot_draft(&format!("{} {n}", p.name), slot, p.server.as_ref());
+        let id = p.instance_id(slot.key);
+        let draft = slot_draft(&format!("{} {}", p.name, i + 1), slot, p.server.as_ref());
         instances::upsert_managed(app_dir, &id, &p.id, &draft, total_ram_mb)?;
         ids.push(id);
     }
     for extra in managed(app_dir, &p.id) {
         if !ids.contains(&extra.id) {
-            // An open one stays until it is closed; the next run removes it.
+            // An open one stays until it is closed; a later save or run removes it.
             let _ = remove(&extra);
         }
     }
@@ -304,6 +342,7 @@ mod tests {
 
     fn slot(v: &str, acc: Option<&str>) -> PresetSlot {
         PresetSlot {
+            key: 0,
             version: v.into(),
             account: acc.map(str::to_string),
             ram_mb: 2048,
@@ -352,27 +391,33 @@ mod tests {
         assert_eq!(i2.server.as_deref(), Some("play.example.net:25565"));
         let uid2 = i2.uid.clone();
 
-        // Fewer slots: the extra instance goes; the kept ones keep their identity.
-        let p = update(
-            d.path(),
-            &p.id,
-            &p.uid,
-            &draft(
-                "Test Gens",
-                vec![slot("1.21.11", None), slot("1.21.4", None)],
-            ),
-            32768,
-        )
-        .unwrap();
-        let ids = materialize(d.path(), &p, 32768, rm).unwrap();
-        assert_eq!(ids.len(), 2);
-        assert_eq!(removed.borrow().as_slice(), ["test-gens__3"]);
-        let i2 = instances::get(d.path(), "test-gens__2").unwrap();
+        // The first slot goes: the second keeps its folder (key 2) and becomes client 1.
+        let mut kept = p.slots[1..].to_vec();
+        kept[0].version = "1.21.4".into();
+        kept.push(slot("1.21.11", None));
+        let p = update(d.path(), &p.id, &p.uid, &draft("Test Gens", kept), 32768).unwrap();
         assert_eq!(
-            (i2.uid.as_str(), i2.version.as_str()),
-            (uid2.as_str(), "1.21.4")
+            p.slots.iter().map(|s| s.key).collect::<Vec<_>>(),
+            [2, 3, 4],
+            "a new slot never reuses a key"
         );
-        assert_eq!(i2.account, None);
+        let ids = materialize(d.path(), &p, 32768, rm).unwrap();
+        assert_eq!(ids, ["test-gens__2", "test-gens__3", "test-gens__4"]);
+        assert_eq!(removed.borrow().as_slice(), ["test-gens__1"]);
+        let i2 = instances::get(d.path(), "test-gens__2").unwrap();
+        assert_eq!(i2.uid, uid2);
+        assert_eq!(
+            (i2.name.as_str(), i2.version.as_str()),
+            ("Test Gens 1", "1.21.4")
+        );
+        assert_eq!(i2.account.as_deref(), Some("Beta_2"));
+
+        // A key the preset never had, or one used twice, gets a fresh one.
+        let mut forged = p.slots.clone();
+        forged[0].key = 99;
+        forged[2].key = forged[1].key;
+        let p = update(d.path(), &p.id, &p.uid, &draft("Test Gens", forged), 32768).unwrap();
+        assert_eq!(p.slots.iter().map(|s| s.key).collect::<Vec<_>>(), [5, 3, 6]);
 
         assert_eq!(find(d.path(), "TEST GENS").unwrap().id, "test-gens");
         assert!(
@@ -385,9 +430,29 @@ mod tests {
             )
             .is_err()
         );
-        delete(d.path(), &p.id, &p.uid, rm).unwrap();
+        let all = std::cell::RefCell::new(Vec::new());
+        delete(d.path(), &p.id, &p.uid, |list| {
+            for i in list {
+                all.borrow_mut().push(i.id.clone());
+                std::fs::remove_dir_all(d.path().join("instances").join(&i.id))?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(all.borrow().len(), 3);
         assert!(list(d.path()).is_empty());
         assert!(instances::list(d.path()).is_empty());
+    }
+
+    #[test]
+    fn a_failed_removal_keeps_the_preset() {
+        let d = tempfile::tempdir().unwrap();
+        let p = create(d.path(), &draft("Keep", vec![slot("1.21.11", None)]), 16384).unwrap();
+        let err = delete(d.path(), &p.id, &p.uid, |_| {
+            Err(Error::Invalid("abierta".into()))
+        });
+        assert!(err.is_err());
+        assert_eq!(list(d.path()).len(), 1);
     }
 
     #[test]
@@ -400,6 +465,20 @@ mod tests {
         assert!(
             validate(&draft("Ok", vec![slot("1.21.11", None); 9]), 16384).is_err(),
             "18 GB on 16"
+        );
+        assert!(
+            validate(
+                &draft(&"x".repeat(MAX_NAME), vec![slot("1.21.11", None)]),
+                16384
+            )
+            .is_ok()
+        );
+        assert!(
+            validate(
+                &draft(&"x".repeat(MAX_NAME + 1), vec![slot("1.21.11", None)]),
+                16384
+            )
+            .is_err()
         );
         let mut bad = ok.clone();
         bad.server = Some("no spaces allowed:1".into());

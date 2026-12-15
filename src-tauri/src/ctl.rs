@@ -183,15 +183,7 @@ async fn handle(
                     match tauri::async_runtime::spawn_blocking(move || s.stop_preset(&p, force))
                         .await
                     {
-                        Ok(Ok(list)) => Response::ok(serde_json::json!({
-                            "clients": list
-                                .into_iter()
-                                .map(|(id, outcome)| serde_json::json!({
-                                    "instance": id,
-                                    "outcome": outcome,
-                                }))
-                                .collect::<Vec<_>>(),
-                        })),
+                        Ok(Ok(list)) => Response::ok(serde_json::json!({ "clients": list })),
                         Ok(Err(e)) => Response::err(e.to_string()),
                         Err(e) => Response::err(e.to_string()),
                     }
