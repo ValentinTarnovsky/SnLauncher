@@ -129,9 +129,12 @@ fn check_file(file: &str) -> Result<()> {
 }
 
 /// Every mod in `dir` (a version folder), sorted by name, with warnings for `mc_version`.
-pub fn list(dir: &Path, mc_version: &str) -> Vec<ModView> {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return Vec::new();
+pub fn list(dir: &Path, mc_version: &str) -> Result<Vec<ModView>> {
+    // A folder not made yet has no mods; one that cannot be read is an error, not "none".
+    let entries = match std::fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e.into()),
     };
     let mut found: Vec<(ModView, JarInfo)> = entries
         .flatten()
@@ -167,6 +170,9 @@ pub fn list(dir: &Path, mc_version: &str) -> Vec<ModView> {
         }
         present.extend(info.nested_ids.iter().cloned());
     }
+    // With Fabric API's jar in the folder its real modules are known (nested jars); before
+    // Lunar downloads it, its module names are assumed.
+    let api_present = present.contains("fabric-api");
     let mc = parse_version(mc_version);
     for (v, info) in &mut found {
         let Some(m) = &info.meta else {
@@ -198,7 +204,8 @@ pub fn list(dir: &Path, mc_version: &str) -> Vec<ModView> {
                 .depends
                 .keys()
                 .map(String::as_str)
-                .filter(|d| !builtin(d) && !present.contains(*d))
+                .filter(|d| !(builtin(d) && !api_present) && !builtin_always(d))
+                .filter(|d| !present.contains(*d))
                 .collect();
             missing.sort_unstable();
             if !missing.is_empty() {
@@ -214,7 +221,7 @@ pub fn list(dir: &Path, mc_version: &str) -> Vec<ModView> {
             .unwrap_or_else(|| v.file.clone())
             .to_lowercase()
     });
-    out
+    Ok(out)
 }
 
 /// Dependencies the game, the loader or Fabric API provide (Lunar downloads Fabric API on
@@ -225,10 +232,12 @@ fn builtin(id: &str) -> bool {
         && id
             .rsplit_once("-v")
             .is_some_and(|(_, n)| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
-    matches!(
-        id,
-        "minecraft" | "java" | "fabricloader" | "fabric" | "fabric-api" | "fabric-api-base"
-    ) || api_module
+    builtin_always(id) || matches!(id, "fabric-api" | "fabric-api-base") || api_module
+}
+
+/// What the game and the loader always provide.
+fn builtin_always(id: &str) -> bool {
+    matches!(id, "minecraft" | "java" | "fabricloader" | "fabric")
 }
 
 /// Switches a mod on (`x.jar`) or off (`x.jar.disabled`). Returns its new file name.
@@ -428,6 +437,38 @@ mod tests {
     }
 
     #[test]
+    fn with_fabric_api_installed_only_its_real_modules_count() {
+        let d = tempfile::tempdir().unwrap();
+        jar(
+            d.path(),
+            "perm.jar",
+            Some(
+                r#"{"id":"perm","depends":{"fabric-permissions-api-v0":"*","fabric-lifecycle-events-v1":"*"}}"#,
+            ),
+        );
+        // Before Lunar downloads Fabric API its module names are assumed.
+        let w = |dir: &Path| {
+            list(dir, "1.21.11")
+                .unwrap()
+                .into_iter()
+                .find(|m| m.file == "perm.jar")
+                .unwrap()
+                .warnings
+        };
+        assert!(w(d.path()).is_empty());
+        // With it, a third-party library named like a module is missing; its real modules are not.
+        jar(
+            d.path(),
+            "fabric-api.jar",
+            Some(r#"{"id":"fabric-api","provides":["fabric-lifecycle-events-v1"]}"#),
+        );
+        assert_eq!(w(d.path()), ["Le falta: fabric-permissions-api-v0."]);
+        // A folder that cannot be read is an error, a missing one is empty.
+        assert!(list(&d.path().join("perm.jar"), "1.21.11").is_err());
+        assert!(list(&d.path().join("nope"), "1.21.11").unwrap().is_empty());
+    }
+
+    #[test]
     fn predicates_follow_fabric() {
         let v = parse_version("1.21.11").unwrap();
         for (p, ok) in [
@@ -493,7 +534,7 @@ mod tests {
         jar(&dir, "plain.jar", None);
         std::fs::write(dir.join("notes.txt"), "x").unwrap();
 
-        let list = list(&dir, "1.21.11");
+        let list = list(&dir, "1.21.11").unwrap();
         let get = |f: &str| list.iter().find(|m| m.file == f).unwrap().clone();
         assert_eq!(list.len(), 5, "only jars");
         assert_eq!(get("old.jar").warnings, ["Es para Minecraft 1.20.1."]);
@@ -515,7 +556,7 @@ mod tests {
             set_enabled(&dir, "sodium-copy.jar", false).unwrap(),
             "sodium-copy.jar.disabled"
         );
-        let after = super::list(&dir, "1.21.11");
+        let after = super::list(&dir, "1.21.11").unwrap();
         let s = after.iter().find(|m| m.file == "sodium.jar").unwrap();
         assert!(s.warnings.is_empty(), "{:?}", s.warnings);
         assert!(
@@ -546,7 +587,7 @@ mod tests {
             add(&dir, &[src.path().join("old.jar")]).unwrap(),
             ["old.jar"]
         );
-        let now = super::list(&dir, "1.21.11");
+        let now = super::list(&dir, "1.21.11").unwrap();
         let old = now.iter().find(|m| m.id.as_deref() == Some("old")).unwrap();
         assert!(old.enabled && old.warnings.is_empty());
         assert!(!dir.join("old.jar.disabled").exists());
@@ -567,6 +608,7 @@ mod tests {
         );
         assert!(
             super::list(&dir, "1.21.11")
+                .unwrap()
                 .iter()
                 .any(|m| m.file == "Loud.jar.disabled")
         );

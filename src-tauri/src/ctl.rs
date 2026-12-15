@@ -349,23 +349,22 @@ fn mods_method(
 
 /// A mod by file name (with or without `.jar`), mod id or name; ambiguous names are refused.
 fn pick_mod(list: &[crate::mods::ModView], wanted: &str) -> Result<String, String> {
-    let w = wanted.trim().to_lowercase();
+    // `x`, `x.jar` and `x.jar.disabled` (any case) all name the same mod, on or off.
     let base = |f: &str| {
-        f.trim_end_matches(".disabled")
-            .trim_end_matches(".jar")
-            .to_lowercase()
+        let l = f.trim().to_lowercase();
+        let l = l.strip_suffix(".disabled").unwrap_or(&l).to_string();
+        l.strip_suffix(".jar").unwrap_or(&l).to_string()
     };
-    if let Some(m) = list
-        .iter()
-        .find(|m| m.file.to_lowercase() == w || base(&m.file) == w)
-    {
+    let w = base(wanted);
+    if let Some(m) = list.iter().find(|m| base(&m.file) == w) {
         return Ok(m.file.clone());
     }
+    let plain = wanted.trim().to_lowercase();
     let hits: Vec<&crate::mods::ModView> = list
         .iter()
         .filter(|m| {
-            m.id.as_deref().is_some_and(|i| i.to_lowercase() == w)
-                || m.name.as_deref().is_some_and(|n| n.to_lowercase() == w)
+            m.id.as_deref().is_some_and(|i| i.to_lowercase() == plain)
+                || m.name.as_deref().is_some_and(|n| n.to_lowercase() == plain)
         })
         .collect();
     match hits.as_slice() {
@@ -550,6 +549,39 @@ fn current_user_sid() -> io::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mods_are_found_by_their_jar_name_on_or_off() {
+        let m = |file: &str, id: &str| crate::mods::ModView {
+            file: file.into(),
+            enabled: !file.ends_with(".disabled"),
+            id: Some(id.into()),
+            name: Some(id.to_uppercase()),
+            version: None,
+            description: None,
+            size: 0,
+            warnings: Vec::new(),
+        };
+        let list = [
+            m("example-1.0.jar.disabled", "example"),
+            m("Other.jar", "other"),
+        ];
+        for w in [
+            "example-1.0.jar",
+            "EXAMPLE-1.0.JAR",
+            "example-1.0",
+            "example-1.0.jar.disabled",
+            "example",
+        ] {
+            assert_eq!(
+                pick_mod(&list, w).unwrap(),
+                "example-1.0.jar.disabled",
+                "{w}"
+            );
+        }
+        assert_eq!(pick_mod(&list, "other.jar").unwrap(), "Other.jar");
+        assert!(pick_mod(&list, "missing").is_err());
+    }
 
     #[test]
     fn names_must_be_unambiguous() {

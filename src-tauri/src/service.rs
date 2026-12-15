@@ -422,7 +422,7 @@ impl Service {
     pub fn mods(&self, id: &str) -> Result<ModsView> {
         let (inst, dir) = self.mods_dir(id)?;
         Ok(ModsView {
-            mods: mods::list(&dir, &inst.version),
+            mods: mods::list(&dir, &inst.version)?,
             shared: !inst.isolated,
             version: inst.version,
             dir,
