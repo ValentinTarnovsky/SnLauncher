@@ -17,6 +17,8 @@ Add `--json` to any command for one JSON value on stdout.
 | `snl launch <instance>` | Starts an instance, by id or by name. Downloads what is missing first (one progress line per stage on stderr). Returns when the game **process** has started, not when it reaches the menu (that takes 20 to 60 s more). |
 | `snl stop <instance>` | Asks the client to close like its window's X button: Minecraft saves and exits on its own within seconds. |
 | `snl stop <instance> --force` | Ends the process at once. Use it when `stop` reports no window (a client stuck while closing, common in 1.8.9) or when the client did not close after about 20 s. |
+| `snl restart <instance>` | Closes the client like its X button, waits up to 30 s for Minecraft to save and close, then starts it again (progress on stderr). Exit code 3 when it did not close on its own: add `--force`. |
+| `snl logs <instance> [--tail N] [--follow]` | The last N lines (default 50) of the game's output; `--follow` keeps printing new lines until Ctrl+C. Tokens are hidden. |
 | `snl help --agent` | This guide (`--json`: `{"help": "..."}`). |
 
 ## Exit codes
@@ -24,14 +26,23 @@ Add `--json` to any command for one JSON value on stdout.
 - `0` done.
 - `1` error: the message is on stderr, or `{"ok":false,"error":"..."}` on stdout with `--json`.
 - `2` wrong usage (with `--json`: `{"ok":false,"error":"..."}` on stdout).
-- `3` `stop` found no window to close, or Windows refused: retry with `--force` if the client must go.
+- `3` `stop` or `restart` could not close the client on its own (no window, refused, or still open after 30 s): retry with `--force` if it must go.
 
 ## JSON shapes
 
-- `status`: `{lunar:{found, official_launcher_open, accounts:[{local_id, name, active, expires_at, expired}]}, versions:[{id, loader}], instances:[...], total_ram_mb}`
-- instance: `{id, name, version, ram_mb, isolated, account, width, height, clients:[{pid, instance_id, instance_name, version, started_at, private_bytes, window}]}`. `clients` is empty while it is closed; `started_at` is Unix seconds; `private_bytes` is the commit charge, the memory SnLauncher's RAM guardian watches; `window` false means starting or stuck.
-- `launch`: `{instance, pid, account}`.
+- `status`: `{lunar:{found, official_launcher_open, accounts:[{local_id, name, active, expires_at, expired}]}, versions:[{id, loader}], instances:[...], total_ram_mb, memory:{commit_bytes, commit_limit_bytes, level}}`. `memory` is the PC's committed memory against its limit (RAM + page file); `level` is `ok`, `warn` or `critical` by the RAM guardian's settings.
+- instance: `{uid, id, name, version, ram_mb, isolated, account, width, height, clients:[{pid, instance_id, instance_name, version, started_at, private_bytes, window, level, xmx_mb}]}`. A client's `level` (`ok`, `warn`, `critical`) is its memory above its own `-Xmx`. `clients` is empty while it is closed; `started_at` is Unix seconds; `private_bytes` is the commit charge, the memory SnLauncher's RAM guardian watches; `window` false means starting or stuck.
+- `launch`: `{instance, outcome: "started", pid, account}`; `restart`: the same with `outcome` `restarted`, or `needs_force` (no pid).
+- `logs`: `{path, lines}`; with `--follow --json`, then one `{"line": ...}` per new line.
 - `stop`: `{instance, outcome}` with `closing`, `no_window`, `refused` (Windows refused the close request), `killed` or `not_running`.
+
+## RAM guardian
+
+SnLauncher watches every client it started: past `-Xmx` + 3 GB (or the PC at 75% of its commit
+limit) it notifies, past `-Xmx` + 6 GB (or 88%) it shows a popup offering a restart, and each
+client runs under a hard cap of `-Xmx` + 8 GB, past which only that client ends (the user's
+settings can change these). When a client is `critical`, `snl restart <instance>` is usually
+the right move; ask the user first if they are playing on it.
 
 ## Good to know
 

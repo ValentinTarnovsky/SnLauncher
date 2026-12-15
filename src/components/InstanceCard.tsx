@@ -1,4 +1,4 @@
-import { FolderOpen, Loader2, Play, Settings2, Square, X } from "lucide-react";
+import { FolderOpen, Loader2, Play, RotateCcw, Settings2, Square, X } from "lucide-react";
 import { api, asUiError, type ClientView, type InstanceView, type VersionView } from "../lib/api";
 import { formatBytes, formatRamMb, formatUptime, loaderLabel, progressLabel } from "../lib/format";
 import { useStore, type CardState } from "../store";
@@ -23,7 +23,7 @@ export function InstanceCard({
   onEdit: () => void;
 }) {
   const state: CardState = useStore((s) => s.cards[inst.id]) ?? { phase: "idle" };
-  const { launch, stop, clearError, setError } = useStore.getState();
+  const { launch, stop, restart, clearError, setError } = useStore.getState();
   const client = inst.clients[0];
   const running = Boolean(client);
   // A running client shows what it runs: an edit made since applies on the next launch.
@@ -98,11 +98,20 @@ export function InstanceCard({
         </div>
       )}
 
+      {state.restartNeedsForce && running && (
+        <div className="flex items-center gap-2 rounded-btn border border-state-warn/40 bg-state-warn/5 p-2.5">
+          <p className="flex-1 text-xs text-text-primary">No se cerró solo para reiniciarse.</p>
+          <Button size="sm" variant="danger" onClick={() => void restart(inst.id, true, state.stopPid ?? client?.pid)}>
+            Forzar y reiniciar
+          </Button>
+        </div>
+      )}
+
       <div className="mt-auto flex gap-2">
-        {state.phase === "launching" ? (
+        {state.phase === "launching" || state.phase === "restarting" ? (
           <Button className="flex-1" disabled>
             <Loader2 size={16} className="animate-spin" />
-            Preparando...
+            {state.phase === "restarting" ? "Reiniciando..." : "Preparando..."}
           </Button>
         ) : running ? (
           <>
@@ -115,9 +124,18 @@ export function InstanceCard({
               {state.phase === "stopping" ? <Loader2 size={16} className="animate-spin" /> : <Square size={16} />}
               {state.phase === "stopping" ? "Cerrando..." : "Cerrar"}
             </Button>
-            {stuck && (
+            {stuck ? (
               <Button variant="danger" onClick={() => client && void stop(inst.id, true, client.pid)}>
                 Forzar cierre
+              </Button>
+            ) : (
+              <Button
+                variant="ghost"
+                disabled={state.phase === "stopping"}
+                onClick={() => client && void restart(inst.id, false, client.pid)}
+              >
+                <RotateCcw size={16} />
+                Reiniciar
               </Button>
             )}
           </>
@@ -143,13 +161,17 @@ function Status({
   uptime: number;
   stuck: boolean;
 }) {
-  if (state.phase === "launching") {
+  if (state.phase === "launching" || state.phase === "restarting") {
     const p = state.progress;
     const pct = p && p.total > 0 ? Math.round((p.done / p.total) * 100) : null;
     return (
       <div className="flex flex-col gap-1.5" aria-live="polite">
         <p className="truncate text-xs text-text-secondary">
-          {p ? progressLabel(p.stage, p.done, p.total) : "Consultando a Lunar"}
+          {p
+            ? progressLabel(p.stage, p.done, p.total)
+            : state.phase === "restarting"
+              ? "Esperando que Minecraft guarde y se cierre"
+              : "Consultando a Lunar"}
         </p>
         <div className="h-1 overflow-hidden rounded-full bg-bg-secondary">
           <div
@@ -161,11 +183,19 @@ function Status({
     );
   }
   if (client) {
+    // A window that does not close is unresponsive; no window at all is "sin ventana".
+    const label = !client.window && stuck ? "Sin ventana" : stuck ? "No responde" : "Abierto";
+    const ram =
+      client.level === "critical" ? "RAM crítica" : client.level === "warn" ? "RAM alta" : null;
+    const tone = client.level === "critical" ? "critical" : client.level === "warn" || stuck ? "warn" : "running";
     return (
-      <p className="flex items-center gap-2 text-xs text-text-secondary">
-        <StatusDot tone={stuck ? "warn" : "running"} />
-        <span className="text-text-primary">{stuck ? "Sin ventana" : "Abierto"}</span>
-        <span>· {formatBytes(client.private_bytes)}</span>
+      <p className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-text-secondary">
+        <StatusDot tone={tone} />
+        <span className="text-text-primary">{label}</span>
+        <span className={ram ? (client.level === "critical" ? "text-state-critical" : "text-state-warn") : undefined}>
+          · {formatBytes(client.private_bytes)}
+          {ram && ` (${ram})`}
+        </span>
         <span>· {formatUptime(uptime)}</span>
       </p>
     );

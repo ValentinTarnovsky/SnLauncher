@@ -67,6 +67,8 @@ pub struct Request<'a> {
     /// The instance's saved settings: once the instance is claimed this file must still exist,
     /// so a launch never revives an instance deleted a moment before.
     pub config: Option<&'a Path>,
+    /// Hard cap on the client's commit, in MB (see `job`); `None` leaves it uncapped.
+    pub memory_cap_mb: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -78,6 +80,8 @@ pub struct Started {
     pub stdout_log: PathBuf,
     /// Account the game starts with (the active one of the accounts file it reads).
     pub account: String,
+    /// Why the memory cap asked for could not be set (the client runs without it).
+    pub cap_failed: Option<String>,
 }
 
 /// One preparation at a time inside this process; files shared with other processes are
@@ -331,6 +335,7 @@ pub async fn launch(ctx: &Ctx, req: &Request<'_>) -> Result<Started> {
         }),
         log_config: &log_config,
         ichor_log: &logs_dir.join("ichor-boot.log"),
+        crash_dir: &inst_dir.join("logs"),
         width: req.width,
         height: req.height,
         ipc_port,
@@ -354,6 +359,13 @@ pub async fn launch(ctx: &Ctx, req: &Request<'_>) -> Result<Started> {
             stdout_log.display()
         )));
     };
+    // Without the cap the client still runs and the guardian's warnings still apply, but the
+    // caller is told, so nobody believes it is protected.
+    let cap_failed = req.memory_cap_mb.and_then(|cap_mb| {
+        crate::job::cap(&child, pid, created, cap_mb * 1024 * 1024)
+            .err()
+            .map(|e| e.to_string())
+    });
     // Backup record for when the process list cannot be read (see `Claim::take`).
     let record = serde_json::json!({ "pid": pid, "created": created }).to_string();
     if let Err(e) = download::write_atomic(&inst_dir.join(RUNNING_FILE), record.as_bytes()) {
@@ -366,6 +378,7 @@ pub async fn launch(ctx: &Ctx, req: &Request<'_>) -> Result<Started> {
         command: plan.display(&session.access_token),
         stdout_log,
         account: session.name,
+        cap_failed,
     })
 }
 

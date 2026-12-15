@@ -41,6 +41,9 @@ pub struct Inputs<'a> {
     pub fabric: Option<FabricInputs<'a>>,
     pub log_config: &'a Path,
     pub ichor_log: &'a Path,
+    /// Folder for the JVM's crash reports (`hs_err_pid<pid>.log`), which also say when the
+    /// memory cap ended a client.
+    pub crash_dir: &'a Path,
     pub width: u32,
     pub height: u32,
     /// `Some(port)`: the game talks to that IPC port instead of the official launcher's.
@@ -106,6 +109,10 @@ pub fn build(i: &Inputs) -> Plan {
     args.push(format!("-Dichor.logsFile={}", p(i.ichor_log)));
     args.push("-Dichor.usingIsolatedProfiles=true".into());
     args.push("-XX:-CreateCoredumpOnCrash".into());
+    args.push(format!(
+        "-XX:ErrorFile={}",
+        i.crash_dir.join("hs_err_pid%p.log").display()
+    ));
     args.push("-cp".into());
     args.push(
         class_path
@@ -203,15 +210,26 @@ pub fn spawn(plan: &Plan, stdout_log: &Path) -> Result<std::process::Child> {
     if let Some(dir) = stdout_log.parent() {
         std::fs::create_dir_all(dir)?;
     }
+    // Out of whatever job started SnLauncher (an agent's terminal, an IDE) when allowed, so
+    // closing that terminal never takes the game with it.
+    const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+    const ACCESS_DENIED: i32 = 5;
     let log = std::fs::File::create(stdout_log)?;
-    let child = Command::new(&plan.program)
-        .args(&plan.args)
-        .current_dir(&plan.cwd)
-        .stdin(Stdio::null())
-        .stdout(log.try_clone()?)
-        .stderr(log)
-        .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
-        .spawn()?;
+    let start = |flags: u32| -> std::io::Result<std::process::Child> {
+        Command::new(&plan.program)
+            .args(&plan.args)
+            .current_dir(&plan.cwd)
+            .stdin(Stdio::null())
+            .stdout(log.try_clone()?)
+            .stderr(log.try_clone()?)
+            .creation_flags(flags)
+            .spawn()
+    };
+    let flags = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP;
+    let child = match start(flags | CREATE_BREAKAWAY_FROM_JOB) {
+        Err(e) if e.raw_os_error() == Some(ACCESS_DENIED) => start(flags)?,
+        other => other?,
+    };
     Ok(child)
 }
 
@@ -260,6 +278,7 @@ mod tests {
             }),
             log_config: &root.join("log4j2.xml"),
             ichor_log: &root.join("ichor.log"),
+            crash_dir: &root.join("logs"),
             width: 960,
             height: 540,
             ipc_port: None,

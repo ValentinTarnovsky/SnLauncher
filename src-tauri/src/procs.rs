@@ -154,6 +154,36 @@ pub struct Running {
     pub created: u64,
     /// The `--version` it was started with (an edit of the instance does not change it).
     pub version: Option<String>,
+    /// Its `-Xmx`, in MB.
+    pub xmx_mb: Option<u32>,
+}
+
+/// `-Xmx4096m`, `-Xmx4g`, `-Xmx4G` -> MB.
+pub fn parse_xmx(arg: &str) -> Option<u32> {
+    let v = arg.strip_prefix("-Xmx")?;
+    let (num, unit) = v.split_at(v.find(|c: char| !c.is_ascii_digit())?);
+    let n: u64 = num.parse().ok()?;
+    let mb = match unit {
+        "m" | "M" => n,
+        "g" | "G" => n * 1024,
+        "k" | "K" => n / 1024,
+        _ => return None,
+    };
+    u32::try_from(mb).ok()
+}
+
+/// The PC's committed memory and its commit limit (RAM + page file), in bytes.
+pub fn system_commit() -> Option<(u64, u64)> {
+    use windows_sys::Win32::System::ProcessStatus::{GetPerformanceInfo, PERFORMANCE_INFORMATION};
+    // SAFETY: zeroed POD struct with its size passed.
+    let mut pi: PERFORMANCE_INFORMATION = unsafe { std::mem::zeroed() };
+    let cb = std::mem::size_of::<PERFORMANCE_INFORMATION>() as u32;
+    // SAFETY: valid out pointer of the given size.
+    if unsafe { GetPerformanceInfo(&mut pi, cb) } == 0 {
+        return None;
+    }
+    let page = pi.PageSize as u64;
+    Some((pi.CommitTotal as u64 * page, pi.CommitLimit as u64 * page))
 }
 
 /// Every process carrying an instance marker, read in one pass.
@@ -216,6 +246,7 @@ fn snapshot(app_dir: &std::path::Path) -> Option<Snapshot> {
             .find(|w| w[0].to_str() == Some("--version"))
             .and_then(|w| w[1].to_str())
             .map(str::to_string);
+        let xmx_mb = p.cmd().iter().find_map(|a| parse_xmx(a.to_str()?));
         match query(pid) {
             Some(info) => {
                 found.insert(
@@ -224,6 +255,7 @@ fn snapshot(app_dir: &std::path::Path) -> Option<Snapshot> {
                         pid,
                         created: info.created,
                         version,
+                        xmx_mb,
                     },
                 );
             }
@@ -444,6 +476,16 @@ mod tests {
         assert_eq!(a, b, "case and trailing separator do not matter");
         assert_ne!(a, c);
         assert!(a.starts_with("test@") && a.len() == "test@".len() + 8);
+    }
+
+    #[test]
+    fn xmx_and_commit_are_read() {
+        assert_eq!(parse_xmx("-Xmx4096m"), Some(4096));
+        assert_eq!(parse_xmx("-Xmx6G"), Some(6144));
+        assert_eq!(parse_xmx("-Xms512m"), None);
+        assert_eq!(parse_xmx("-Xmx"), None);
+        let (used, limit) = system_commit().unwrap();
+        assert!(used > 0 && limit >= used);
     }
 
     #[test]

@@ -6,7 +6,7 @@
 //! Protocol: the client writes one JSON line (`snl_protocol::Request`); the server answers
 //! with zero or more event lines (`{"event":"progress",...}`) and one final `Response` line.
 
-use crate::commands::launch_with_events;
+use crate::commands::{launch_with_events, restart_with_events};
 use crate::download::{Progress, write_atomic};
 use crate::service::Service;
 use snl_protocol::{APP_PATH_FILE, RUNTIME_FILE, Request, Response, RuntimeFile};
@@ -43,7 +43,11 @@ pub fn start(app: AppHandle, svc: Arc<Service>) -> crate::error::Result<PathBuf>
         })?
         .as_bytes(),
     )?;
-    if let Ok(exe) = std::env::current_exe() {
+    // Only a packaged build is where `snl` should start the app from; a development build
+    // (`tauri dev`) needs its dev server and would leave `snl` pointing at a dead window.
+    if !tauri::is_dev()
+        && let Ok(exe) = std::env::current_exe()
+    {
         let _ = write_atomic(
             &app_dir.join(APP_PATH_FILE),
             exe.to_string_lossy().as_bytes(),
@@ -118,7 +122,30 @@ async fn handle(
                 Err(e) => Response::err(e.to_string()),
             }
         }
-        "launch" => launch(&mut w, &req.params, app, svc).await?,
+        "launch" => launch(&mut w, &req.params, app, svc, None).await?,
+        "restart" => {
+            let force = req.params.get("force").and_then(|v| v.as_bool()) == Some(true);
+            launch(&mut w, &req.params, app, svc, Some(force)).await?
+        }
+        "logs" => {
+            let tail = req
+                .params
+                .get("tail")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(50)
+                .min(10_000) as usize;
+            match resolve(&svc, &req.params).await {
+                Ok(id) => {
+                    let s = svc.clone();
+                    match tauri::async_runtime::spawn_blocking(move || s.logs(&id, tail)).await {
+                        Ok(Ok(logs)) => Response::ok(serde_json::json!(logs)),
+                        Ok(Err(e)) => Response::err(e.to_string()),
+                        Err(e) => Response::err(e.to_string()),
+                    }
+                }
+                Err(e) => Response::err(e),
+            }
+        }
         "stop" => {
             let force = req.params.get("force").and_then(|v| v.as_bool()) == Some(true);
             match resolve(&svc, &req.params).await {
@@ -146,12 +173,14 @@ async fn handle(
     send(&mut w, &response).await
 }
 
-/// Launches and streams its progress as event lines until the client process has started.
+/// Launches (or, with `restart: Some(force)`, restarts) and streams its progress as event lines
+/// until the client process has started.
 async fn launch<W: AsyncWriteExt + Unpin>(
     w: &mut W,
     params: &serde_json::Value,
     app: AppHandle,
     svc: Arc<Service>,
+    restart: Option<bool>,
 ) -> io::Result<Response> {
     let id = match resolve(&svc, params).await {
         Ok(id) => id,
@@ -160,15 +189,17 @@ async fn launch<W: AsyncWriteExt + Unpin>(
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Progress>();
     let task_id = id.clone();
     let task = tauri::async_runtime::spawn(async move {
-        launch_with_events(
-            &app,
-            svc,
-            task_id,
-            Some(Box::new(move |p| {
-                let _ = tx.send(p);
-            })),
-        )
-        .await
+        let sink: Box<dyn Fn(Progress) + Send + Sync> = Box::new(move |p| {
+            let _ = tx.send(p);
+        });
+        match restart {
+            None => launch_with_events(&app, svc, task_id, Some(sink))
+                .await
+                .map(|s| (Some(s.pid), Some(s.account), "started")),
+            Some(force) => restart_with_events(&app, svc, task_id, force, None, Some(sink))
+                .await
+                .map(|r| (r.pid, r.account, r.outcome)),
+        }
     });
     // The channel closes when the launch finishes and drops its progress callback. A client
     // that went away does not stop the launch: writes just stop.
@@ -186,10 +217,11 @@ async fn launch<W: AsyncWriteExt + Unpin>(
         client_gone = write_line(w, &ev).await.is_err();
     }
     Ok(match task.await {
-        Ok(Ok(started)) => Response::ok(serde_json::json!({
+        Ok(Ok((pid, account, outcome))) => Response::ok(serde_json::json!({
             "instance": id,
-            "pid": started.pid,
-            "account": started.account,
+            "outcome": outcome,
+            "pid": pid,
+            "account": account,
         })),
         Ok(Err(e)) => Response::err(e.message),
         Err(e) => Response::err(e.to_string()),

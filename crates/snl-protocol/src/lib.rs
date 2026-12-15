@@ -116,6 +116,74 @@ pub struct AppView {
     pub instances: Vec<InstanceView>,
     /// Physical memory of the PC, to bound the RAM slider.
     pub total_ram_mb: u64,
+    /// The PC's committed memory, what the RAM guardian watches system-wide.
+    pub memory: MemoryView,
+}
+
+/// How full the PC's memory is: committed bytes against the commit limit (RAM + page file),
+/// the number that, once exhausted, crashes programs.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MemoryView {
+    pub commit_bytes: u64,
+    pub commit_limit_bytes: u64,
+    /// `ok`, `warn` or `critical`, by the guardian's settings.
+    pub level: String,
+}
+
+/// App settings, edited in Ajustes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub guard: GuardSettings,
+    /// Closing the window keeps SnLauncher in the tray, still watching memory.
+    pub close_to_tray: bool,
+    /// Start SnLauncher (in the tray) when Windows starts.
+    pub start_with_windows: bool,
+    /// The "still in the tray" notice was shown once already.
+    pub tray_hint_shown: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            guard: GuardSettings::default(),
+            close_to_tray: true,
+            start_with_windows: false,
+            tray_hint_shown: false,
+        }
+    }
+}
+
+/// The RAM guardian. A client's levels are measured above its own `-Xmx`: a 4 GB client warns
+/// at 4 + `warn_over_mb`. The system levels are percentages of the commit limit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GuardSettings {
+    pub enabled: bool,
+    pub warn_over_mb: u32,
+    pub critical_over_mb: u32,
+    /// Hard cap through a Windows job object: past it only that client closes.
+    pub cap_enabled: bool,
+    pub cap_over_mb: u32,
+    pub system_warn_pct: u8,
+    pub system_critical_pct: u8,
+    /// Remind once a day about a client open longer than this; 0 turns it off.
+    pub reminder_hours: u32,
+}
+
+impl Default for GuardSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            warn_over_mb: 3072,
+            critical_over_mb: 6144,
+            cap_enabled: true,
+            cap_over_mb: 8192,
+            system_warn_pct: 75,
+            system_critical_pct: 88,
+            reminder_hours: 48,
+        }
+    }
 }
 
 /// A running Minecraft client started by SnLauncher.
@@ -131,6 +199,10 @@ pub struct ClientView {
     pub private_bytes: u64,
     /// Has a visible window; a client without one is still starting or stuck closing.
     pub window: bool,
+    /// The guardian's level for it: `ok`, `warn` or `critical`.
+    pub level: String,
+    /// Its `-Xmx` in MB, when known.
+    pub xmx_mb: Option<u32>,
 }
 
 /// What SnLauncher sees of the Lunar install.
@@ -153,9 +225,150 @@ pub struct AccountView {
     pub expired: bool,
 }
 
+/// Hides session tokens in a line of game output, the same way wherever it is shown: any JWT,
+/// wherever it starts (a URL path, a JSON value), and the value of an access token field or
+/// argument (`--accessToken X`, `accessToken=X`, `"accessToken": "Bearer X"`, `access_token`).
+pub fn redact(line: &str) -> String {
+    redact_fields(&redact_jwts(line))
+}
+
+/// Every run of JWT characters that starts with `eyJ` (a base64 JSON header) and has at least
+/// two dots.
+fn redact_jwts(line: &str) -> String {
+    let jwt_char = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.');
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(at) = rest.find("eyJ") {
+        let (before, from) = rest.split_at(at);
+        out.push_str(before);
+        let len = from.find(|c: char| !jwt_char(c)).unwrap_or(from.len());
+        let run = &from[..len];
+        if len > 40 && run.matches('.').count() >= 2 {
+            out.push_str("<redacted>");
+        } else {
+            out.push_str(run);
+        }
+        rest = &from[len..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The value after an access token key, skipping a `Bearer` scheme word.
+fn redact_fields(line: &str) -> String {
+    let word =
+        |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+' | '/' | '~' | '=');
+    let mut out = String::with_capacity(line.len());
+    let mut hide_next = false;
+    let mut rest = line;
+    while !rest.is_empty() {
+        let is_word = rest.starts_with(word);
+        let end = rest
+            .find(|c: char| word(c) != is_word)
+            .unwrap_or(rest.len());
+        let (run, tail) = rest.split_at(end);
+        rest = tail;
+        if !is_word {
+            out.push_str(run);
+            continue;
+        }
+        if hide_next {
+            // Already hidden by the JWT pass, or a scheme word before the value.
+            let hidden = run == "redacted" && out.ends_with('<');
+            if run.eq_ignore_ascii_case("bearer") {
+                out.push_str(run);
+            } else if hidden {
+                out.push_str(run);
+                hide_next = false;
+            } else {
+                out.push_str("<redacted>");
+                hide_next = false;
+            }
+            continue;
+        }
+        // `accessToken=abc` is one run: the key, then the value after the `=`.
+        let (key, value) = match run.split_once('=') {
+            Some((k, v)) => (k, Some(v)),
+            None => (run, None),
+        };
+        let lower = key.trim_start_matches('-').to_ascii_lowercase();
+        let is_key = lower == "accesstoken" || lower == "access_token";
+        match (is_key, value) {
+            (true, Some(v)) if !v.is_empty() => {
+                out.push_str(key);
+                out.push_str("=<redacted>");
+            }
+            (true, _) => {
+                out.push_str(run);
+                hide_next = true;
+            }
+            (false, _) => out.push_str(run),
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tokens_are_hidden_in_every_shape() {
+        let jwt = format!("eyJhbGciOiJIUzI1NiJ9.{}.sig_-x", "a".repeat(60));
+        for (input, want) in [
+            (
+                format!("[12:00] --accessToken {jwt} --uuid 123"),
+                "[12:00] --accessToken <redacted> --uuid 123".to_string(),
+            ),
+            (
+                format!("{{\"token\":\"{jwt}\"}}"),
+                "{\"token\":\"<redacted>\"}".to_string(),
+            ),
+            (format!("a\t{jwt}\tb"), "a\t<redacted>\tb".to_string()),
+            (
+                "--accessToken opaque-value-1 --x".into(),
+                "--accessToken <redacted> --x".into(),
+            ),
+            (
+                "accessToken=abc123&y=1".into(),
+                "accessToken=<redacted>&y=1".into(),
+            ),
+            (
+                "{\"accessToken\": \"abc.def\", \"n\": 1}".into(),
+                "{\"accessToken\": \"<redacted>\", \"n\": 1}".into(),
+            ),
+            (
+                "access_token: zzz".into(),
+                "access_token: <redacted>".into(),
+            ),
+            (
+                "plain line, nothing here".into(),
+                "plain line, nothing here".into(),
+            ),
+            (
+                format!("GET /session/{jwt}/profile 200"),
+                "GET /session/<redacted>/profile 200".into(),
+            ),
+            (
+                format!("url=https://x.net/a?t={jwt}&b=1"),
+                "url=https://x.net/a?t=<redacted>&b=1".into(),
+            ),
+            (
+                "\"accessToken\": \"Bearer opaque123\"".into(),
+                "\"accessToken\": \"Bearer <redacted>\"".into(),
+            ),
+            (
+                "accessToken: bearer zz9 next".into(),
+                "accessToken: bearer <redacted> next".into(),
+            ),
+            (
+                "eyJ short.one.two stays".into(),
+                "eyJ short.one.two stays".into(),
+            ),
+        ] {
+            assert_eq!(redact(&input), want);
+        }
+    }
 
     #[test]
     fn response_round_trip_omits_empty_fields() {

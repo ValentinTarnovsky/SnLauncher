@@ -3,14 +3,16 @@
 
 use crate::download::{OnProgress, Progress};
 use crate::error::{Error, Result};
+use crate::guard::{self, Level};
 use crate::instances::{self, Instance};
 use crate::lunar::accounts::{self, Accounts};
 use crate::lunar::install::{self, LunarInstall};
 use crate::lunar::versions;
 use crate::procs;
 use crate::runner::{self, Ctx, Request, Started};
+use crate::settings::{self, Settings};
 use serde::Serialize;
-use snl_protocol::{AppView, ClientView, InstanceDraft, InstanceView, LunarView};
+use snl_protocol::{AppView, ClientView, InstanceDraft, InstanceView, LunarView, MemoryView};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -20,7 +22,27 @@ pub struct Service {
     /// Built once Lunar is found; looked for again while it is missing.
     ctx: Mutex<Option<Arc<Ctx>>>,
     total_ram_mb: u64,
+    settings: Mutex<Settings>,
+    /// The RAM guardian's memory between ticks (see `guard`).
+    pub guard: Mutex<guard::State>,
 }
+
+/// What closing a client before a restart came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CloseWait {
+    /// It closed (or was not running): free to start again.
+    Closed,
+    /// It did not close on its own (no window, refused, or still open after the wait): only a
+    /// forced close ends it.
+    NeedsForce,
+    /// The client the caller meant is gone and another one of the instance runs now: left
+    /// alone.
+    Replaced,
+}
+
+/// How long a restart waits for Minecraft to save and close before asking to force it.
+const CLOSE_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// What a stop request did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -44,15 +66,31 @@ impl Service {
         let total_ram_mb = total_ram_mb();
         // A failure here only means no "Principal" instance; the app still opens.
         let _ = instances::ensure_default(&app_dir, total_ram_mb);
+        let settings = settings::load(&app_dir);
         Self {
             app_dir,
             ctx: Mutex::new(None),
             total_ram_mb,
+            settings: Mutex::new(settings),
+            guard: Mutex::new(guard::State::default()),
         }
     }
 
     pub fn app_dir(&self) -> &Path {
         &self.app_dir
+    }
+
+    pub fn settings(&self) -> Settings {
+        self.settings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn save_settings(&self, s: Settings) -> Result<Settings> {
+        settings::save(&self.app_dir, &s)?;
+        *self.settings.lock().unwrap_or_else(|e| e.into_inner()) = s.clone();
+        Ok(s)
     }
 
     fn ctx(&self) -> Result<Arc<Ctx>> {
@@ -73,15 +111,27 @@ impl Service {
         } else {
             procs::pids_with_windows()
         };
+        let g = self.settings().guard;
         let instances = instances::list(&self.app_dir)
             .into_iter()
-            .map(|i| view(i, &running, &windows))
+            .map(|i| {
+                let mut v = view(i, &running, &windows);
+                for c in &mut v.clients {
+                    if g.enabled {
+                        c.level = guard::client_level(&g, c.private_bytes, c.xmx_mb)
+                            .as_str()
+                            .into();
+                    }
+                }
+                v
+            })
             .collect();
         AppView {
             lunar: self.lunar_view(),
             versions: versions::views(),
             instances,
             total_ram_mb: self.total_ram_mb,
+            memory: memory_view(&g),
         }
     }
 
@@ -123,6 +173,9 @@ impl Service {
     pub async fn launch(&self, id: &str, on_progress: OnProgress) -> Result<Started> {
         let inst = instances::get(&self.app_dir, id)?;
         let ctx = self.ctx()?;
+        let g = self.settings().guard;
+        let memory_cap_mb =
+            (g.enabled && g.cap_enabled).then(|| u64::from(inst.ram_mb) + u64::from(g.cap_over_mb));
         runner::launch(
             &ctx,
             &Request {
@@ -135,6 +188,7 @@ impl Service {
                 height: inst.height,
                 on_progress,
                 config: Some(&instances::config_file(&self.app_dir, &inst.id)?),
+                memory_cap_mb,
             },
         )
         .await
@@ -166,6 +220,139 @@ impl Service {
         }
     }
 
+    /// Closes the instance's client for a restart and waits until it is gone: asks it to close
+    /// and gives Minecraft up to 30 s to save; with `force`, ends whatever is still running.
+    /// `expected`: the client the caller meant (pid, and its start time when known); when
+    /// another one runs now it is left alone. Blocking.
+    pub fn close_and_wait(
+        &self,
+        id: &str,
+        force: bool,
+        expected: Option<(u32, Option<u64>)>,
+    ) -> Result<CloseWait> {
+        crate::paths::check_id(id)?;
+        let Some((pid, created)) = runner::running_client(&self.app_dir, id) else {
+            return Ok(CloseWait::Closed);
+        };
+        if let Some((want_pid, want_created)) = expected
+            && (want_pid != pid || want_created.is_some_and(|c| c != created))
+        {
+            return Ok(CloseWait::Replaced);
+        }
+        let gone = |limit: std::time::Duration| {
+            let end = std::time::Instant::now() + limit;
+            while std::time::Instant::now() < end {
+                if procs::state(pid, created) == procs::State::Gone {
+                    return true;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
+            false
+        };
+        let asked = procs::close_windows(pid) == procs::Close::Sent;
+        if asked && gone(CLOSE_WAIT) {
+            return Ok(CloseWait::Closed);
+        }
+        if !force {
+            return Ok(CloseWait::NeedsForce);
+        }
+        match procs::terminate(pid, created) {
+            Ok(_) if gone(std::time::Duration::from_secs(10)) => Ok(CloseWait::Closed),
+            Ok(_) => Ok(CloseWait::NeedsForce),
+            Err(e) => Err(Error::Invalid(format!(
+                "Windows no dejó cerrar el cliente ({e})."
+            ))),
+        }
+    }
+
+    /// The last `tail` lines of the instance's game output (tokens hidden), the file they come
+    /// from and the byte offset they end at, where following it goes on. Reads at most the
+    /// last 2 MB, however big the file is.
+    pub fn logs(&self, id: &str, tail: usize) -> Result<Logs> {
+        let inst = instances::get(&self.app_dir, id)?;
+        let file = self
+            .app_dir
+            .join("instances")
+            .join(&inst.id)
+            .join("logs")
+            .join("stdout.log");
+        let (lines, end) = match std::fs::File::open(&file) {
+            Ok(f) => last_lines(f, tail, 2 * 1024 * 1024)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Vec::new(), 0),
+            Err(e) => return Err(e.into()),
+        };
+        Ok(Logs {
+            path: file,
+            lines: lines.iter().map(|l| snl_protocol::redact(l)).collect(),
+            end,
+        })
+    }
+
+    /// One guardian tick: measures and returns what to tell the user.
+    pub fn guard_tick(&self) -> Vec<guard::Action> {
+        let g = self.settings().guard;
+        if !g.enabled {
+            return Vec::new();
+        }
+        let running = procs::running_instances(&self.app_dir);
+        let names: HashMap<String, String> = instances::list(&self.app_dir)
+            .into_iter()
+            .map(|i| (i.id, i.name))
+            .collect();
+        let private = |pid: u32| procs::query(pid).map(|p| p.private_bytes).unwrap_or(0);
+        let logs = self.app_dir.join("instances");
+        let report = |t: &guard::Tracked| {
+            if procs::state(t.pid, t.created) != procs::State::Gone {
+                return None;
+            }
+            // Its crash report, if it wrote one: a report older than the client is from an
+            // earlier process that had the same PID.
+            let file = logs
+                .join(&t.instance_id)
+                .join("logs")
+                .join(format!("hs_err_pid{}.log", t.pid));
+            let fresh = std::fs::metadata(&file)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
+                .is_some_and(|m| m.as_secs() + 2 >= t.started_unix);
+            if !fresh {
+                return Some(String::new());
+            }
+            let head = std::fs::File::open(&file).and_then(|f| {
+                use std::io::Read;
+                let mut b = Vec::new();
+                f.take(4096).read_to_end(&mut b).map(|_| b)
+            });
+            Some(
+                head.map(|b| String::from_utf8_lossy(&b).into_owned())
+                    .unwrap_or_default(),
+            )
+        };
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        self.guard.lock().unwrap_or_else(|e| e.into_inner()).tick(
+            &g,
+            &running,
+            &names,
+            &private,
+            &report,
+            procs::system_commit(),
+            std::time::Instant::now(),
+            now_unix,
+        )
+    }
+
+    pub fn guard_alert(&self) -> Option<guard::Alert> {
+        self.guard
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .alert
+            .clone()
+    }
+
     /// Opens the official Lunar launcher, which the game needs to refresh an expired session.
     pub fn open_official_launcher(&self) -> Result<()> {
         let exe = install::official_launcher_exe().ok_or_else(|| {
@@ -192,6 +379,8 @@ fn view(
             started_at: procs::filetime_to_unix(r.created),
             private_bytes: procs::query(r.pid).map(|p| p.private_bytes).unwrap_or(0),
             window: windows.contains(&r.pid),
+            level: Level::Ok.as_str().into(),
+            xmx_mb: r.xmx_mb,
         })
         .into_iter()
         .collect();
@@ -207,6 +396,73 @@ fn view(
         height: inst.height,
         clients,
     }
+}
+
+fn memory_view(g: &snl_protocol::GuardSettings) -> MemoryView {
+    let Some((used, limit)) = procs::system_commit() else {
+        return MemoryView::default();
+    };
+    MemoryView {
+        commit_bytes: used,
+        commit_limit_bytes: limit,
+        level: guard::system_level(g, guard::percent(used, limit))
+            .as_str()
+            .into(),
+    }
+}
+
+/// A log line with anything that looks like a session token hidden.
+/// What `Service::logs` read.
+#[derive(Debug, Serialize)]
+pub struct Logs {
+    pub path: PathBuf,
+    pub lines: Vec<String>,
+    /// Byte offset the lines end at: the last complete line, so a half-written one is read
+    /// again by whoever follows the file from here.
+    pub end: u64,
+}
+
+/// The last `n` complete lines of `f`, reading at most its last `max` bytes, and the offset
+/// right after the last of them.
+fn last_lines(mut f: std::fs::File, n: usize, max: u64) -> Result<(Vec<String>, u64)> {
+    use std::io::{Read, Seek, SeekFrom};
+    let len = f.metadata()?.len();
+    let from = len.saturating_sub(max);
+    f.seek(SeekFrom::Start(from))?;
+    let mut buf = Vec::with_capacity((len - from) as usize);
+    f.take(len - from).read_to_end(&mut buf)?;
+    // Only complete lines: up to the last newline, and from the first one when the read
+    // started in the middle of the file.
+    let Some(last_nl) = buf.iter().rposition(|&b| b == b'\n') else {
+        return Ok((Vec::new(), from));
+    };
+    let start = if from == 0 {
+        0
+    } else {
+        buf.iter()
+            .position(|&b| b == b'\n')
+            .map_or(last_nl + 1, |i| i + 1)
+    };
+    let end = from + last_nl as u64 + 1;
+    let body = if start <= last_nl {
+        &buf[start..last_nl]
+    } else {
+        &[][..]
+    };
+    let text = String::from_utf8_lossy(body);
+    let all: Vec<&str> = if start <= last_nl {
+        text.split('\n').collect()
+    } else {
+        Vec::new()
+    };
+    let skip = all.len().saturating_sub(n);
+    Ok((
+        all[skip..]
+            .iter()
+            .map(|l| l.trim_end_matches('\r').to_string())
+            .collect(),
+        end,
+    ))
 }
 
 fn total_ram_mb() -> u64 {
@@ -253,6 +509,24 @@ mod tests {
         assert_eq!(seen.first(), Some(&0));
         assert_eq!(seen.last(), Some(&1000));
         assert!(seen.len() < 50, "burst was throttled: {}", seen.len());
+    }
+
+    #[test]
+    fn log_tails_are_bounded_and_end_at_a_whole_line() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("stdout.log");
+        std::fs::write(&f, "one\r\ntwo\nthree\nhalf").unwrap();
+        let open = || std::fs::File::open(&f).unwrap();
+        let (lines, end) = last_lines(open(), 2, 1 << 20).unwrap();
+        assert_eq!(lines, ["two", "three"]);
+        assert_eq!(end, 15, "right after three's newline");
+        assert_eq!(last_lines(open(), 0, 1 << 20).unwrap().0.len(), 0);
+        // A read that starts mid-file drops the line it cut.
+        assert_eq!(last_lines(open(), 10, 16).unwrap().0, ["two", "three"]);
+        assert_eq!(last_lines(open(), 10, 12).unwrap().0, ["three"]);
+        assert_eq!(last_lines(open(), 10, 7).unwrap().0, Vec::<String>::new());
+        std::fs::write(&f, "").unwrap();
+        assert_eq!(last_lines(open(), 5, 100).unwrap(), (Vec::new(), 0));
     }
 
     #[test]

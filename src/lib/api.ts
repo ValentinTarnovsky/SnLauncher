@@ -16,7 +16,50 @@ export interface ClientView {
   started_at: number;
   private_bytes: number;
   window: boolean;
+  /** The RAM guardian's level for this client. */
+  level: Level;
+  xmx_mb: number | null;
 }
+
+export type Level = "ok" | "warn" | "critical";
+
+export interface MemoryView {
+  commit_bytes: number;
+  commit_limit_bytes: number;
+  level: Level;
+}
+
+export interface GuardSettings {
+  enabled: boolean;
+  warn_over_mb: number;
+  critical_over_mb: number;
+  cap_enabled: boolean;
+  cap_over_mb: number;
+  system_warn_pct: number;
+  system_critical_pct: number;
+  reminder_hours: number;
+}
+
+export interface Settings {
+  guard: GuardSettings;
+  close_to_tray: boolean;
+  start_with_windows: boolean;
+  tray_hint_shown: boolean;
+}
+
+/** What the guardian's popup asks about. */
+export interface GuardAlert {
+  id: number;
+  kind: "critical" | "capped" | "needs_force";
+  instance_id: string;
+  instance_name: string;
+  private_bytes: number;
+  xmx_mb: number | null;
+  system_pct: number;
+  because_system: boolean;
+}
+
+export type GuardAnswer = "restart" | "force" | "reopen" | "snooze" | "ignore" | "dismiss";
 
 export interface InstanceView {
   /** Never reused: an instance created later with the same id has another uid. */
@@ -51,6 +94,7 @@ export interface AppView {
   versions: VersionView[];
   instances: InstanceView[];
   total_ram_mb: number;
+  memory: MemoryView;
 }
 
 export interface InstanceDraft {
@@ -110,6 +154,16 @@ export const api = {
     invoke<StopOutcome>("stop_instance", { id, force, pid }),
   openOfficialLauncher: () => invoke<void>("open_official_launcher"),
   openInstanceFolder: (id: string) => invoke<void>("open_instance_folder", { id }),
+  /** `pid`: the client meant; another one started since is left alone ("replaced"). */
+  restartInstance: (id: string, force: boolean, pid?: number) =>
+    invoke<{ outcome: "restarted" | "needs_force" | "replaced"; pid: number | null; account: string | null }>(
+      "restart_instance",
+      { id, force, pid: pid ?? null },
+    ),
+  getSettings: () => invoke<Settings>("get_settings"),
+  saveSettings: (settings: Settings) => invoke<Settings>("save_settings", { settings }),
+  guardAlert: () => invoke<GuardAlert | null>("guard_alert"),
+  guardAction: (id: number, action: GuardAnswer) => invoke<void>("guard_action", { id, action }),
   onLaunchProgress: (cb: (p: LaunchProgress) => void): Promise<UnlistenFn> =>
     listen<LaunchProgress>("launch-progress", (e) => cb(e.payload)),
   /** Every launch ends with this, also the ones started from the `snl` CLI. */

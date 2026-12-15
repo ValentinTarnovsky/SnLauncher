@@ -1,10 +1,13 @@
 //! Tauri commands: thin wrappers over `Service`. Blocking work runs off the main thread so the
 //! window never freezes.
 
+use crate::appwin;
 use crate::download::{OnProgress, Progress};
 use crate::error::Error;
+use crate::guard;
 use crate::runner::Started;
-use crate::service::{Service, StopOutcome, throttled};
+use crate::service::{CloseWait, Service, StopOutcome, throttled};
+use crate::settings::Settings;
 use serde::Serialize;
 use snl_protocol::{AppView, InstanceDraft, InstanceView};
 use std::sync::Arc;
@@ -138,6 +141,17 @@ pub(crate) async fn launch_with_events(
             .map_err(UiError::from)
     })
     .await;
+    if let Ok(Started {
+        cap_failed: Some(why),
+        ..
+    }) = &result
+    {
+        appwin::notify(
+            app,
+            "Este cliente no tiene tope de memoria",
+            &format!("Windows no dejó ponerle el tope ({why}). Los avisos del guardián siguen."),
+        );
+    }
     let _ = app.emit(
         "launch-finished",
         FinishedEvent {
@@ -190,4 +204,142 @@ pub async fn open_instance_folder(svc: Svc<'_>, id: String) -> Res<()> {
         code: "error",
         message: format!("No pude abrir la carpeta: {e}"),
     })
+}
+
+#[tauri::command]
+pub async fn get_settings(svc: Svc<'_>) -> Res<Settings> {
+    Ok(svc.settings())
+}
+
+#[tauri::command]
+pub async fn save_settings(svc: Svc<'_>, settings: Settings) -> Res<Settings> {
+    let s = svc.inner().clone();
+    blocking(move || Ok(s.save_settings(settings)?)).await
+}
+
+/// What a restart came to.
+#[derive(Debug, Serialize)]
+pub struct Restarted {
+    /// `restarted`; `needs_force` when the client did not close on its own; `replaced` when
+    /// the client meant is gone and another one of the instance runs (left alone).
+    pub outcome: &'static str,
+    pub pid: Option<u32>,
+    pub account: Option<String>,
+}
+
+/// Closes the client (waiting for Minecraft to save) and starts it again. Shared by the window,
+/// the popup and `snl restart`.
+pub(crate) async fn restart_with_events(
+    app: &AppHandle,
+    svc: Arc<Service>,
+    id: String,
+    force: bool,
+    expected: Option<(u32, Option<u64>)>,
+    sink: Option<Box<dyn Fn(Progress) + Send + Sync>>,
+) -> Res<Restarted> {
+    let s = svc.clone();
+    let close_id = id.clone();
+    let wait = blocking(move || Ok(s.close_and_wait(&close_id, force, expected)?)).await?;
+    let outcome = match wait {
+        CloseWait::Closed => None,
+        CloseWait::NeedsForce => Some("needs_force"),
+        CloseWait::Replaced => Some("replaced"),
+    };
+    if let Some(outcome) = outcome {
+        return Ok(Restarted {
+            outcome,
+            pid: None,
+            account: None,
+        });
+    }
+    let started = launch_with_events(app, svc, id, sink).await?;
+    Ok(Restarted {
+        outcome: "restarted",
+        pid: Some(started.pid),
+        account: Some(started.account),
+    })
+}
+
+/// `pid`: the client the window meant; another one started since is never touched.
+#[tauri::command]
+pub async fn restart_instance(
+    app: AppHandle,
+    svc: Svc<'_>,
+    id: String,
+    force: bool,
+    pid: Option<u32>,
+) -> Res<Restarted> {
+    let expected = pid.map(|p| (p, None));
+    restart_with_events(&app, svc.inner().clone(), id, force, expected, None).await
+}
+
+#[tauri::command]
+pub async fn guard_alert(svc: Svc<'_>) -> Res<Option<guard::Alert>> {
+    Ok(svc.guard_alert())
+}
+
+/// The popup's answer to alert `id`: `restart`, `force`, `reopen`, `snooze` (10 min),
+/// `ignore` (1 h) or `dismiss`. An answer to an alert that is no longer current does nothing.
+#[tauri::command]
+pub async fn guard_action(app: AppHandle, svc: Svc<'_>, id: u64, action: String) -> Res<()> {
+    let s = svc.inner().clone();
+    let alert = s.guard.lock().unwrap_or_else(|e| e.into_inner()).answer(id);
+    // An answer to an older alert leaves the popup alone: it shows a newer one.
+    let Some(alert) = alert else {
+        return Ok(());
+    };
+    appwin::close_guard(&app);
+    let now = std::time::Instant::now();
+    match action.as_str() {
+        "snooze" => {
+            s.guard
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .quiet(&alert, guard::SNOOZE, now)
+        }
+        "ignore" => {
+            s.guard
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .quiet(&alert, guard::IGNORE, now)
+        }
+        "dismiss" => {}
+        "restart" | "force" | "reopen" => {
+            let force = action == "force";
+            tauri::async_runtime::spawn(async move {
+                let id = alert.instance_id.clone();
+                let result = if alert.kind == "capped" {
+                    launch_with_events(&app, s.clone(), id, None)
+                        .await
+                        .map(|_| None)
+                } else {
+                    let expected = Some((alert.pid, Some(alert.created)));
+                    restart_with_events(&app, s.clone(), id, force, expected, None)
+                        .await
+                        .map(|r| (r.outcome == "needs_force").then_some(()))
+                };
+                match result {
+                    Ok(Some(())) => {
+                        s.guard
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .raise(guard::Alert {
+                                kind: "needs_force",
+                                ..alert
+                            });
+                        appwin::open_guard(&app);
+                    }
+                    Ok(None) => {}
+                    Err(e) => appwin::notify(&app, "No pude reiniciar el cliente", &e.message),
+                }
+            });
+        }
+        other => {
+            return Err(UiError {
+                code: "error",
+                message: format!("Acción desconocida: {other}."),
+            });
+        }
+    }
+    Ok(())
 }

@@ -11,7 +11,7 @@ import {
 
 /** What a card is doing right now, beyond what the process list says. */
 export interface CardState {
-  phase: "idle" | "launching" | "stopping";
+  phase: "idle" | "launching" | "stopping" | "restarting";
   progress?: LaunchProgress;
   error?: UiError;
   /** When Cerrar was pressed (ms), to offer a forced close if it takes too long. */
@@ -24,6 +24,8 @@ export interface CardState {
   refused?: boolean;
   /** Launch attempt started elsewhere (the `snl` CLI) that this card follows. */
   external?: string;
+  /** A restart that did not close on its own: the card offers to force it. */
+  restartNeedsForce?: boolean;
 }
 
 interface Store {
@@ -33,6 +35,7 @@ interface Store {
   refresh: () => Promise<void>;
   launch: (id: string) => Promise<void>;
   stop: (id: string, force: boolean, pid: number) => Promise<void>;
+  restart: (id: string, force: boolean, pid?: number) => Promise<void>;
   /** Creates (no target) or edits an instance; throws the UiError for the dialog to show. */
   save: (draft: InstanceDraft, target?: { id: string; uid: string }) => Promise<void>;
   remove: (id: string, uid: string) => Promise<void>;
@@ -116,6 +119,22 @@ export const useStore = create<Store>((set, get) => {
       await get().refresh();
     },
 
+    restart: async (id, force, pid) => {
+      patch(id, { phase: "restarting", error: undefined, restartNeedsForce: false, noWindow: false });
+      try {
+        const r = await api.restartInstance(id, force, pid);
+        patch(id, {
+          phase: "idle",
+          progress: undefined,
+          restartNeedsForce: r.outcome === "needs_force",
+          stopPid: r.outcome === "needs_force" ? pid : undefined,
+        });
+      } catch (e) {
+        patch(id, { phase: "idle", progress: undefined, error: asUiError(e) });
+      }
+      await get().refresh();
+    },
+
     save: async (draft, target) => {
       try {
         if (target) await api.updateInstance(target.id, target.uid, draft);
@@ -155,6 +174,8 @@ export const useStore = create<Store>((set, get) => {
         patch(p.instance_id, null);
         patch(p.instance_id, { phase: "launching", progress: p, external: p.attempt });
       } else if (c.phase === "launching" && (!c.external || c.external === p.attempt)) {
+        patch(p.instance_id, { progress: p });
+      } else if (c.phase === "restarting") {
         patch(p.instance_id, { progress: p });
       }
     },
