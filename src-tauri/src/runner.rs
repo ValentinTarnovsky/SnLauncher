@@ -254,7 +254,7 @@ pub async fn launch(ctx: &Ctx, req: &Request<'_>) -> Result<Started> {
         let fetched = api::fetch(
             &ctx.http,
             req.version,
-            loader.module(),
+            &versions::module(req.version).unwrap_or_else(|| loader.module().to_string()),
             &installation_id,
             &cache_dir,
         )
@@ -281,7 +281,15 @@ pub async fn launch(ctx: &Ctx, req: &Request<'_>) -> Result<Started> {
             Loader::Fabric => Some(fabric_loader(ctx, &fetched.meta, req.version, &major).await?),
             Loader::OptiFine => None,
         };
-        let asset_index = li.asset_index(req.version)?;
+        // Lunar's list names the index (and where to get it); the built-in list only knows
+        // the ones measured, which must already be on disk.
+        let asset_index = match versions::assets(req.version) {
+            Some(index) => {
+                download::ensure_assets(&ctx.http, li, &index, &ctx.app_dir, &req.on_progress)
+                    .await?
+            }
+            None => li.asset_index(req.version)?,
+        };
         // Only now, with every file, the loader and the assets in place, does this answer
         // become the offline fallback.
         fetched.remember(req.version, &cache_dir)?;

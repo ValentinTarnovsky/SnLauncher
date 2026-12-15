@@ -95,6 +95,8 @@ pub enum StopOutcome {
 impl Service {
     pub fn new(app_dir: PathBuf) -> Self {
         let total_ram_mb = total_ram_mb();
+        // Lunar's version list as saved last time; `lib.rs` refreshes it from the network.
+        versions::load_cached(&app_dir);
         // A failure here only means no "Principal" instance; the app still opens.
         let _ = instances::ensure_default(&app_dir, total_ram_mb);
         runner::sweep_trash(&app_dir);

@@ -35,6 +35,7 @@ pub fn run() {
     let app_dir = snl_protocol::app_data_dir()
         .unwrap_or_else(|| std::path::PathBuf::from(snl_protocol::APP_DIR_NAME));
     let cli_dir = app_dir.clone();
+    let versions_dir = app_dir.clone();
     let service = std::sync::Arc::new(service::Service::new(app_dir));
     let ctl_service = service.clone();
     let guard_service = service.clone();
@@ -66,6 +67,18 @@ pub fn run() {
                 Ok(path) => *runtime_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(path),
                 Err(e) => eprintln!("snl control pipe unavailable: {e}"),
             }
+            // Lunar's version list: now, then every 6 hours (a failure keeps the saved one).
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    let id = lunar::install::LunarInstall::detect()
+                        .map(|li| li.installation_id())
+                        .unwrap_or_else(|| uuid::Uuid::nil().to_string());
+                    if let Err(e) = lunar::versions::refresh(&versions_dir, &id).await {
+                        eprintln!("version list not refreshed: {e}");
+                    }
+                    tokio::time::sleep(std::time::Duration::from_secs(6 * 3600)).await;
+                }
+            });
             appwin::tray(app.handle())?;
             if !hidden {
                 appwin::show_main(app.handle());
