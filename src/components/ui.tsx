@@ -10,8 +10,9 @@ const base =
   "inline-flex items-center justify-center gap-2 rounded-btn font-medium transition-[transform,filter,background-color,border-color] duration-200 ease-out focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-violet focus-visible:ring-offset-2 focus-visible:ring-offset-bg-primary active:scale-[0.98] disabled:pointer-events-none disabled:opacity-50";
 
 const variants: Record<Variant, string> = {
+  // A block-like button, the Minecraft touch: lit top edge, shaded bottom edge, pixel type.
   primary:
-    "text-white bg-[linear-gradient(135deg,var(--color-accent-violet),var(--color-accent-blue))] shadow-[0_8px_24px_-12px_rgba(99,102,241,0.6)] hover:brightness-110",
+    "rounded-[6px] font-pixel text-[15px] font-bold uppercase tracking-[0.06em] text-white bg-[linear-gradient(180deg,#8184f8_0%,#6366f1_55%,#5558e6_100%)] shadow-[inset_0_-4px_0_rgba(15,12,60,0.55),inset_0_3px_0_rgba(255,255,255,0.28),0_0_0_2px_#1e1b4b,0_10px_24px_-14px_rgba(99,102,241,0.9)] hover:brightness-110",
   ghost: "text-text-primary border border-border bg-transparent hover:bg-card hover:border-accent-violet/40",
   danger: "text-state-critical border border-border bg-transparent hover:bg-state-critical/10 hover:border-state-critical/50",
 };

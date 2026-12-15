@@ -3,6 +3,8 @@ import { api, asUiError, type ClientView, type InstanceView, type VersionView } 
 import { formatBytes, formatRamMb, formatUptime, loaderLabel, progressLabel } from "../lib/format";
 import { useStore, type CardState } from "../store";
 import { Button, IconButton, Sparkline, StatusDot } from "./ui";
+import { blockFor } from "../lib/blocks";
+import { BlockIcon } from "./BlockIcon";
 
 /** A client this long without a window is not just starting any more. */
 const NO_WINDOW_AFTER_S = 90;
@@ -45,9 +47,10 @@ export function InstanceCard({
       : "Cuenta propia (la última que usó)";
 
   return (
-    <article className="flex flex-col gap-3 rounded-card border border-border bg-card p-4">
-      <header className="flex items-start justify-between gap-2">
-        <div className="min-w-0">
+    <article className="flex flex-col gap-3 rounded-card border border-border bg-card/70 p-4 backdrop-blur-md">
+      <header className="flex items-start justify-between gap-3">
+        <BlockIcon src={blockFor(inst.version, versions.find((v) => v.id === inst.version)?.loader)} />
+        <div className="min-w-0 flex-1">
           <h3 className="truncate text-sm font-semibold">{inst.name}</h3>
           <p className="mt-0.5 text-xs text-text-secondary">
             <span className="font-mono">{shownVersion}</span> · {loaderLabel(loader)} · {formatRamMb(inst.ram_mb)}
@@ -87,7 +90,10 @@ export function InstanceCard({
       <Status state={state} client={client} uptime={uptime} stuck={Boolean(stuck)} />
 
       {state.error && (
-        <div role="alert" className="flex flex-col gap-2 rounded-btn border border-state-critical/40 bg-state-critical/5 p-2.5">
+        <div
+          role="alert"
+          className="flex flex-col gap-2 rounded-btn border border-state-critical/40 bg-state-critical/5 p-2.5"
+        >
           <div className="flex items-start gap-2">
             <p className="flex-1 text-xs leading-relaxed text-state-critical">{state.error.message}</p>
             <button
@@ -198,8 +204,7 @@ function Status({
   if (client) {
     // A window that does not close is unresponsive; no window at all is "sin ventana".
     const label = !client.window && stuck ? "Sin ventana" : stuck ? "No responde" : "Abierto";
-    const ram =
-      client.level === "critical" ? "RAM crítica" : client.level === "warn" ? "RAM alta" : null;
+    const ram = client.level === "critical" ? "RAM crítica" : client.level === "warn" ? "RAM alta" : null;
     const tone = client.level === "critical" ? "critical" : client.level === "warn" || stuck ? "warn" : "running";
     return (
       <p className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-text-secondary">
@@ -211,7 +216,10 @@ function Status({
         </span>
         <span>· {formatUptime(uptime)}</span>
         <span className="ml-auto" title="RAM de los últimos minutos">
-          <Sparkline values={client.ram_history} tone={tone === "critical" ? "critical" : tone === "warn" ? "warn" : "running"} />
+          <Sparkline
+            values={client.ram_history}
+            tone={tone === "critical" ? "critical" : tone === "warn" ? "warn" : "running"}
+          />
         </span>
       </p>
     );

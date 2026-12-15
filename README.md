@@ -15,7 +15,7 @@
 
 </div>
 
-<p align="center"><img src="docs/screenshots/home.png" width="860" alt="Inicio de SnLauncher: instancias con su RAM en vivo y un preset de multi-apertura" /></p>
+<p align="center"><img src="docs/screenshots/home.webp" width="860" alt="Inicio de SnLauncher: instancias con su RAM en vivo y un preset de multi-apertura" /></p>
 
 ## Qué es
 
@@ -28,15 +28,16 @@ SnLauncher reemplaza solo el **launcher** de Lunar Client. El juego que abre es 
 - **Todas las versiones de Lunar:** la lista sale de Lunar (incluidas las 26.x) y lo que falte se baja con chequeo de sha1.
 - **Liviano:** sin publicidad, sin overlays y sin procesos de fondo de terceros. Queda en la bandeja y puede arrancar con Windows.
 - **CLI `snl`:** cualquier agente (Claude, Codex) o script abre, mira y cierra clientes desde la terminal.
+- **Con aire de Minecraft:** un paisaje de noche de fondo, un bloque por tipo de versión y letra pixelada, todo liviano (unos 70 KB de imágenes, originales de SnDevelopment; letra Pixelify Sans, licencia SIL OFL).
 
 <table>
   <tr>
-    <td><img src="docs/screenshots/preset.png" alt="Editor de presets" /></td>
-    <td><img src="docs/screenshots/mods.png" alt="Mods de una instancia" /></td>
+    <td><img src="docs/screenshots/preset.webp" alt="Editor de presets" /></td>
+    <td><img src="docs/screenshots/mods.webp" alt="Mods de una instancia" /></td>
   </tr>
   <tr>
-    <td><img src="docs/screenshots/settings.png" alt="Ajustes del guardián de RAM" /></td>
-    <td align="center"><img src="docs/screenshots/guard.png" width="420" alt="Aviso del guardián de RAM" /></td>
+    <td><img src="docs/screenshots/settings.webp" alt="Ajustes del guardián de RAM" /></td>
+    <td align="center"><img src="docs/screenshots/guard.webp" width="420" alt="Aviso del guardián de RAM" /></td>
   </tr>
 </table>
 

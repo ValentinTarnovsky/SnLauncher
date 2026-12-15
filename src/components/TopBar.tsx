@@ -25,10 +25,10 @@ export function TopBar({
     // double click maximizes it; text and icons let the click through, buttons keep theirs.
     <header
       data-tauri-drag-region
-      className="flex h-12 shrink-0 select-none items-center gap-3 border-b border-border bg-bg-secondary pl-4"
+      className="flex h-12 shrink-0 select-none items-center gap-3 border-b border-border bg-bg-secondary/70 pl-4 backdrop-blur-md"
     >
       <img src={logo} alt="" width={24} height={24} draggable={false} className="pointer-events-none" />
-      <h1 className="pointer-events-none text-sm font-semibold tracking-tight">
+      <h1 className="pointer-events-none font-pixel text-lg font-bold tracking-wide">
         <span className="bg-gradient-to-br from-accent-violet to-accent-blue bg-clip-text text-transparent">Sn</span>
         Launcher
       </h1>
