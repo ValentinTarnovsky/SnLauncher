@@ -87,7 +87,26 @@ fn client_state(window: bool, up_secs: u64) -> &'static str {
     }
 }
 
+fn level_label(level: &str) -> &'static str {
+    match level {
+        "warn" => "alta",
+        "critical" => "crítica",
+        _ => "normal",
+    }
+}
+
 pub fn status(v: &Value) {
+    let m = &v["memory"];
+    let (used, limit) = (n(&m["commit_bytes"]), n(&m["commit_limit_bytes"]));
+    if let Some(pct) = (used * 100).checked_div(limit) {
+        println!(
+            "Memoria de la PC: {}% ({} de {}), {}",
+            pct,
+            gb_from_bytes(used),
+            gb_from_bytes(limit),
+            level_label(s(&m["level"]))
+        );
+    }
     let lunar = &v["lunar"];
     if lunar["found"] == true {
         let official = if lunar["official_launcher_open"] == true {
@@ -117,10 +136,19 @@ pub fn instances(v: &Value) {
         let state = match i["clients"].as_array().and_then(|c| c.first()) {
             Some(c) => {
                 let up = now().saturating_sub(n(&c["started_at"]));
+                let level = s(&c["level"]);
+                let ram = match level {
+                    "warn" | "critical" => format!(
+                        "{} (RAM {})",
+                        gb_from_bytes(n(&c["private_bytes"])),
+                        level_label(level)
+                    ),
+                    _ => gb_from_bytes(n(&c["private_bytes"])),
+                };
                 format!(
                     "{} · {} · {} · pid {}",
                     client_state(c["window"] == true, up),
-                    gb_from_bytes(n(&c["private_bytes"])),
+                    ram,
                     uptime(up),
                     n(&c["pid"]),
                 )
@@ -134,7 +162,13 @@ pub fn instances(v: &Value) {
         rows.push(vec![
             s(&i["id"]).into(),
             name,
-            s(&i["version"]).into(),
+            // A running client shows the version it runs (an edit applies on the next launch).
+            i["clients"]
+                .as_array()
+                .and_then(|c| c.first())
+                .and_then(|c| c["version"].as_str())
+                .unwrap_or_else(|| s(&i["version"]))
+                .into(),
             gb_from_mb(n(&i["ram_mb"])),
             state,
         ]);
@@ -180,12 +214,77 @@ pub fn progress(ev: &Value) {
 }
 
 pub fn launched(v: &Value) {
+    let inst = s(&v["instance"]);
+    if v["outcome"] == "needs_force" {
+        println!(
+            "{inst} no se cerró solo (no respondió a tiempo o no tiene ventana). Para reiniciarla igual: snl restart {inst} --force"
+        );
+        return;
+    }
     println!(
-        "Abierta {} (pid {}) con la cuenta {}.",
-        s(&v["instance"]),
+        "Abierta {inst} (pid {}) con la cuenta {}.",
         n(&v["pid"]),
         s(&v["account"])
     );
+}
+
+pub fn log_lines(v: &Value) {
+    if let Some(lines) = v["lines"].as_array() {
+        for l in lines {
+            println!("{}", s(l));
+        }
+    }
+}
+
+/// Prints what is appended to `path` until interrupted (Ctrl+C), like `tail -f`. Tokens are
+/// hidden the same way the app hides them.
+pub fn follow(path: &std::path::Path, json: bool) -> std::process::ExitCode {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut pos = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let mut pending = String::new();
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let Ok(mut f) = std::fs::File::open(path) else {
+            continue;
+        };
+        let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+        if len < pos {
+            pos = 0; // a new client started and rewrote the file
+        }
+        if len == pos || f.seek(SeekFrom::Start(pos)).is_err() {
+            continue;
+        }
+        let mut buf = Vec::new();
+        if f.read_to_end(&mut buf).is_err() {
+            continue;
+        }
+        pos += buf.len() as u64;
+        pending.push_str(&String::from_utf8_lossy(&buf));
+        while let Some(i) = pending.find('\n') {
+            let line: String = pending.drain(..=i).collect();
+            let line = redact(line.trim_end_matches(['\r', '\n']));
+            if json {
+                println!("{}", serde_json::json!({ "line": line }));
+            } else {
+                println!("{line}");
+            }
+        }
+    }
+}
+
+/// Hides anything that looks like a session token (a JWT).
+fn redact(line: &str) -> String {
+    line.split(' ')
+        .map(|w| {
+            let core = w.trim_matches('"');
+            if core.len() > 60 && core.starts_with("ey") && core.matches('.').count() >= 2 {
+                "<redacted>"
+            } else {
+                w
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// `v.instance` is the resolved id, safe to paste into the suggested command.

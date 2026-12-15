@@ -67,6 +67,8 @@ pub struct Request<'a> {
     /// The instance's saved settings: once the instance is claimed this file must still exist,
     /// so a launch never revives an instance deleted a moment before.
     pub config: Option<&'a Path>,
+    /// Hard cap on the client's commit, in MB (see `job`); `None` leaves it uncapped.
+    pub memory_cap_mb: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -331,6 +333,7 @@ pub async fn launch(ctx: &Ctx, req: &Request<'_>) -> Result<Started> {
         }),
         log_config: &log_config,
         ichor_log: &logs_dir.join("ichor-boot.log"),
+        crash_dir: &inst_dir.join("logs"),
         width: req.width,
         height: req.height,
         ipc_port,
@@ -354,6 +357,12 @@ pub async fn launch(ctx: &Ctx, req: &Request<'_>) -> Result<Started> {
             stdout_log.display()
         )));
     };
+    if let Some(cap_mb) = req.memory_cap_mb {
+        // Without the cap the client still runs; the guardian's warnings still apply.
+        if let Err(e) = crate::job::cap(&child, pid, created, cap_mb * 1024 * 1024) {
+            eprintln!("memory cap not applied to {pid}: {e}");
+        }
+    }
     // Backup record for when the process list cannot be read (see `Claim::take`).
     let record = serde_json::json!({ "pid": pid, "created": created }).to_string();
     if let Err(e) = download::write_atomic(&inst_dir.join(RUNNING_FILE), record.as_bytes()) {

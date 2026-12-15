@@ -116,6 +116,74 @@ pub struct AppView {
     pub instances: Vec<InstanceView>,
     /// Physical memory of the PC, to bound the RAM slider.
     pub total_ram_mb: u64,
+    /// The PC's committed memory, what the RAM guardian watches system-wide.
+    pub memory: MemoryView,
+}
+
+/// How full the PC's memory is: committed bytes against the commit limit (RAM + page file),
+/// the number that, once exhausted, crashes programs.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MemoryView {
+    pub commit_bytes: u64,
+    pub commit_limit_bytes: u64,
+    /// `ok`, `warn` or `critical`, by the guardian's settings.
+    pub level: String,
+}
+
+/// App settings, edited in Ajustes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub guard: GuardSettings,
+    /// Closing the window keeps SnLauncher in the tray, still watching memory.
+    pub close_to_tray: bool,
+    /// Start SnLauncher (in the tray) when Windows starts.
+    pub start_with_windows: bool,
+    /// The "still in the tray" notice was shown once already.
+    pub tray_hint_shown: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            guard: GuardSettings::default(),
+            close_to_tray: true,
+            start_with_windows: false,
+            tray_hint_shown: false,
+        }
+    }
+}
+
+/// The RAM guardian. A client's levels are measured above its own `-Xmx`: a 4 GB client warns
+/// at 4 + `warn_over_mb`. The system levels are percentages of the commit limit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GuardSettings {
+    pub enabled: bool,
+    pub warn_over_mb: u32,
+    pub critical_over_mb: u32,
+    /// Hard cap through a Windows job object: past it only that client closes.
+    pub cap_enabled: bool,
+    pub cap_over_mb: u32,
+    pub system_warn_pct: u8,
+    pub system_critical_pct: u8,
+    /// Remind once a day about a client open longer than this; 0 turns it off.
+    pub reminder_hours: u32,
+}
+
+impl Default for GuardSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            warn_over_mb: 3072,
+            critical_over_mb: 6144,
+            cap_enabled: true,
+            cap_over_mb: 8192,
+            system_warn_pct: 75,
+            system_critical_pct: 88,
+            reminder_hours: 48,
+        }
+    }
 }
 
 /// A running Minecraft client started by SnLauncher.
@@ -131,6 +199,10 @@ pub struct ClientView {
     pub private_bytes: u64,
     /// Has a visible window; a client without one is still starting or stuck closing.
     pub window: bool,
+    /// The guardian's level for it: `ok`, `warn` or `critical`.
+    pub level: String,
+    /// Its `-Xmx` in MB, when known.
+    pub xmx_mb: Option<u32>,
 }
 
 /// What SnLauncher sees of the Lunar install.

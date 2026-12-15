@@ -3,14 +3,16 @@
 
 use crate::download::{OnProgress, Progress};
 use crate::error::{Error, Result};
+use crate::guard::{self, Level};
 use crate::instances::{self, Instance};
 use crate::lunar::accounts::{self, Accounts};
 use crate::lunar::install::{self, LunarInstall};
 use crate::lunar::versions;
 use crate::procs;
 use crate::runner::{self, Ctx, Request, Started};
+use crate::settings::{self, Settings};
 use serde::Serialize;
-use snl_protocol::{AppView, ClientView, InstanceDraft, InstanceView, LunarView};
+use snl_protocol::{AppView, ClientView, InstanceDraft, InstanceView, LunarView, MemoryView};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -20,7 +22,24 @@ pub struct Service {
     /// Built once Lunar is found; looked for again while it is missing.
     ctx: Mutex<Option<Arc<Ctx>>>,
     total_ram_mb: u64,
+    settings: Mutex<Settings>,
+    /// The RAM guardian's memory between ticks (see `guard`).
+    pub guard: Mutex<guard::State>,
 }
+
+/// What closing a client before a restart came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CloseWait {
+    /// It closed (or was not running): free to start again.
+    Closed,
+    /// It did not close on its own (no window, refused, or still open after the wait): only a
+    /// forced close ends it.
+    NeedsForce,
+}
+
+/// How long a restart waits for Minecraft to save and close before asking to force it.
+const CLOSE_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// What a stop request did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -44,15 +63,31 @@ impl Service {
         let total_ram_mb = total_ram_mb();
         // A failure here only means no "Principal" instance; the app still opens.
         let _ = instances::ensure_default(&app_dir, total_ram_mb);
+        let settings = settings::load(&app_dir);
         Self {
             app_dir,
             ctx: Mutex::new(None),
             total_ram_mb,
+            settings: Mutex::new(settings),
+            guard: Mutex::new(guard::State::default()),
         }
     }
 
     pub fn app_dir(&self) -> &Path {
         &self.app_dir
+    }
+
+    pub fn settings(&self) -> Settings {
+        self.settings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn save_settings(&self, s: Settings) -> Result<Settings> {
+        settings::save(&self.app_dir, &s)?;
+        *self.settings.lock().unwrap_or_else(|e| e.into_inner()) = s.clone();
+        Ok(s)
     }
 
     fn ctx(&self) -> Result<Arc<Ctx>> {
@@ -73,15 +108,27 @@ impl Service {
         } else {
             procs::pids_with_windows()
         };
+        let g = self.settings().guard;
         let instances = instances::list(&self.app_dir)
             .into_iter()
-            .map(|i| view(i, &running, &windows))
+            .map(|i| {
+                let mut v = view(i, &running, &windows);
+                for c in &mut v.clients {
+                    if g.enabled {
+                        c.level = guard::client_level(&g, c.private_bytes, c.xmx_mb)
+                            .as_str()
+                            .into();
+                    }
+                }
+                v
+            })
             .collect();
         AppView {
             lunar: self.lunar_view(),
             versions: versions::views(),
             instances,
             total_ram_mb: self.total_ram_mb,
+            memory: memory_view(&g),
         }
     }
 
@@ -123,6 +170,9 @@ impl Service {
     pub async fn launch(&self, id: &str, on_progress: OnProgress) -> Result<Started> {
         let inst = instances::get(&self.app_dir, id)?;
         let ctx = self.ctx()?;
+        let g = self.settings().guard;
+        let memory_cap_mb =
+            (g.enabled && g.cap_enabled).then(|| u64::from(inst.ram_mb) + u64::from(g.cap_over_mb));
         runner::launch(
             &ctx,
             &Request {
@@ -135,6 +185,7 @@ impl Service {
                 height: inst.height,
                 on_progress,
                 config: Some(&instances::config_file(&self.app_dir, &inst.id)?),
+                memory_cap_mb,
             },
         )
         .await
@@ -166,6 +217,105 @@ impl Service {
         }
     }
 
+    /// Closes the instance's client for a restart and waits until it is gone: asks it to close
+    /// and gives Minecraft up to 30 s to save; with `force`, ends whatever is still running.
+    /// Blocking.
+    pub fn close_and_wait(&self, id: &str, force: bool) -> Result<CloseWait> {
+        crate::paths::check_id(id)?;
+        let Some((pid, created)) = runner::running_client(&self.app_dir, id) else {
+            return Ok(CloseWait::Closed);
+        };
+        let gone = |limit: std::time::Duration| {
+            let end = std::time::Instant::now() + limit;
+            while std::time::Instant::now() < end {
+                if procs::state(pid, created) == procs::State::Gone {
+                    return true;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
+            false
+        };
+        let asked = procs::close_windows(pid) == procs::Close::Sent;
+        if asked && gone(CLOSE_WAIT) {
+            return Ok(CloseWait::Closed);
+        }
+        if !force {
+            return Ok(CloseWait::NeedsForce);
+        }
+        match procs::terminate(pid, created) {
+            Ok(_) if gone(std::time::Duration::from_secs(10)) => Ok(CloseWait::Closed),
+            Ok(_) => Ok(CloseWait::NeedsForce),
+            Err(e) => Err(Error::Invalid(format!(
+                "Windows no dejó cerrar el cliente ({e})."
+            ))),
+        }
+    }
+
+    /// The last `tail` lines of the instance's game output, and the file they come from.
+    pub fn logs(&self, id: &str, tail: usize) -> Result<(PathBuf, Vec<String>)> {
+        let inst = instances::get(&self.app_dir, id)?;
+        let file = self
+            .app_dir
+            .join("instances")
+            .join(&inst.id)
+            .join("logs")
+            .join("stdout.log");
+        let text = match std::fs::read(&file) {
+            Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(e.into()),
+        };
+        let lines: Vec<&str> = text.lines().collect();
+        let from = lines.len().saturating_sub(tail);
+        Ok((file, lines[from..].iter().map(|l| redact(l)).collect()))
+    }
+
+    /// One guardian tick: measures and returns what to tell the user.
+    pub fn guard_tick(&self) -> Vec<guard::Action> {
+        let g = self.settings().guard;
+        if !g.enabled {
+            return Vec::new();
+        }
+        let running = procs::running_instances(&self.app_dir);
+        let names: HashMap<String, String> = instances::list(&self.app_dir)
+            .into_iter()
+            .map(|i| (i.id, i.name))
+            .collect();
+        let private = |pid: u32| procs::query(pid).map(|p| p.private_bytes).unwrap_or(0);
+        let logs = self.app_dir.join("instances");
+        let report = |t: &guard::Tracked| {
+            let dir = logs.join(&t.instance_id).join("logs");
+            let head = |p: PathBuf, n: usize| {
+                std::fs::read(p)
+                    .map(|b| String::from_utf8_lossy(&b[..b.len().min(n)]).into_owned())
+                    .unwrap_or_default()
+            };
+            head(dir.join(format!("hs_err_pid{}.log", t.pid)), 4096)
+        };
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        self.guard.lock().unwrap_or_else(|e| e.into_inner()).tick(
+            &g,
+            &running,
+            &names,
+            &private,
+            &report,
+            procs::system_commit(),
+            std::time::Instant::now(),
+            now_unix,
+        )
+    }
+
+    pub fn guard_alert(&self) -> Option<guard::Alert> {
+        self.guard
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .alert
+            .clone()
+    }
+
     /// Opens the official Lunar launcher, which the game needs to refresh an expired session.
     pub fn open_official_launcher(&self) -> Result<()> {
         let exe = install::official_launcher_exe().ok_or_else(|| {
@@ -192,6 +342,8 @@ fn view(
             started_at: procs::filetime_to_unix(r.created),
             private_bytes: procs::query(r.pid).map(|p| p.private_bytes).unwrap_or(0),
             window: windows.contains(&r.pid),
+            level: Level::Ok.as_str().into(),
+            xmx_mb: r.xmx_mb,
         })
         .into_iter()
         .collect();
@@ -207,6 +359,36 @@ fn view(
         height: inst.height,
         clients,
     }
+}
+
+fn memory_view(g: &snl_protocol::GuardSettings) -> MemoryView {
+    let Some((used, limit)) = procs::system_commit() else {
+        return MemoryView::default();
+    };
+    MemoryView {
+        commit_bytes: used,
+        commit_limit_bytes: limit,
+        level: guard::system_level(g, guard::percent(used, limit))
+            .as_str()
+            .into(),
+    }
+}
+
+/// A log line with anything that looks like a session token hidden.
+fn redact(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    for word in line.split_inclusive(|c: char| c.is_whitespace() || c == '"') {
+        let core = word.trim_end_matches(|c: char| c.is_whitespace() || c == '"');
+        let looks_like_jwt =
+            core.len() > 60 && core.starts_with("ey") && core.matches('.').count() >= 2;
+        if looks_like_jwt {
+            out.push_str("<redacted>");
+            out.push_str(&word[core.len()..]);
+        } else {
+            out.push_str(word);
+        }
+    }
+    out
 }
 
 fn total_ram_mb() -> u64 {
@@ -253,6 +435,21 @@ mod tests {
         assert_eq!(seen.first(), Some(&0));
         assert_eq!(seen.last(), Some(&1000));
         assert!(seen.len() < 50, "burst was throttled: {}", seen.len());
+    }
+
+    #[test]
+    fn tokens_never_leave_through_logs() {
+        let jwt = format!(
+            "eyJhbGciOi{}.eyJzdWIiOi{}.sig{}",
+            "a".repeat(30),
+            "b".repeat(30),
+            "c".repeat(10)
+        );
+        let line = format!("[12:00] --accessToken {jwt} --uuid 123");
+        let out = redact(&line);
+        assert!(!out.contains(&jwt));
+        assert_eq!(out, "[12:00] --accessToken <redacted> --uuid 123");
+        assert_eq!(redact("plain line"), "plain line");
     }
 
     #[test]

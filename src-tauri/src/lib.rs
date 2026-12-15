@@ -1,12 +1,15 @@
 //! SnLauncher core: launches Lunar Client's Minecraft without the official launcher.
 
+mod appwin;
 mod cli_install;
 mod commands;
 mod ctl;
 pub mod download;
 pub mod error;
+pub mod guard;
 pub mod instances;
 pub mod isolation;
+pub mod job;
 pub mod launch;
 pub mod lock;
 pub mod lunar;
@@ -15,29 +18,34 @@ pub mod paths;
 pub mod procs;
 pub mod runner;
 pub mod service;
+pub mod settings;
 pub mod signature;
 pub mod store;
 
+/// Started by `snl` or at Windows startup: tray only, no window.
+pub const HIDDEN_ARG: &str = "--hidden";
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    use tauri::Manager;
+    let hidden = std::env::args().any(|a| a == HIDDEN_ARG);
     let app_dir = snl_protocol::app_data_dir()
         .unwrap_or_else(|| std::path::PathBuf::from(snl_protocol::APP_DIR_NAME));
     let cli_dir = app_dir.clone();
     let service = std::sync::Arc::new(service::Service::new(app_dir));
     let ctl_service = service.clone();
+    let guard_service = service.clone();
+    let exit_service = service.clone();
     let runtime_file = std::sync::Arc::new(std::sync::Mutex::new(None::<std::path::PathBuf>));
     let runtime_slot = runtime_file.clone();
     let app = tauri::Builder::default()
         // First: a second SnLauncher only brings this one to the front.
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            if let Some(w) = app.get_webview_window("main") {
-                let _ = w.unminimize();
-                let _ = w.show();
-                let _ = w.set_focus();
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            if !args.iter().any(|a| a == HIDDEN_ARG) {
+                appwin::show_main(app);
             }
         }))
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_notification::init())
         .manage(service)
         .setup(move |app| {
             // Packaged builds (installer, portable zip) ship snl.exe next to the app: put it on
@@ -51,6 +59,25 @@ pub fn run() {
                 Ok(path) => *runtime_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(path),
                 Err(e) => eprintln!("snl control pipe unavailable: {e}"),
             }
+            appwin::tray(app.handle())?;
+            if !hidden {
+                appwin::show_main(app.handle());
+            }
+            // The RAM guardian watches with or without a window.
+            let handle = app.handle().clone();
+            std::thread::spawn(move || {
+                loop {
+                    std::thread::sleep(guard::TICK);
+                    for action in guard_service.guard_tick() {
+                        match action {
+                            guard::Action::Notify { title, body } => {
+                                appwin::notify(&handle, &title, &body)
+                            }
+                            guard::Action::Popup(_) => appwin::open_guard(&handle),
+                        }
+                    }
+                }
+            });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -62,18 +89,41 @@ pub fn run() {
             commands::stop_instance,
             commands::open_official_launcher,
             commands::open_instance_folder,
+            commands::get_settings,
+            commands::save_settings,
+            commands::restart_instance,
+            commands::guard_alert,
+            commands::guard_action,
         ])
         .build(tauri::generate_context!())
         .expect("error while building SnLauncher");
-    app.run(move |_, event| {
-        if let tauri::RunEvent::Exit = event
-            && let Some(path) = runtime_file
+    app.run(move |app, event| match event {
+        // The last window closed (not "Salir" from the tray): keep watching from the tray.
+        tauri::RunEvent::ExitRequested {
+            code: None, api, ..
+        } if exit_service.settings().close_to_tray => {
+            api.prevent_exit();
+            let mut s = exit_service.settings();
+            if !s.tray_hint_shown {
+                s.tray_hint_shown = true;
+                let _ = exit_service.save_settings(s);
+                appwin::notify(
+                    app,
+                    "SnLauncher sigue en la bandeja",
+                    "Vigila la memoria de tus clientes. Para cerrarlo del todo: clic derecho en el ícono, Salir.",
+                );
+            }
+        }
+        tauri::RunEvent::Exit => {
+            if let Some(path) = runtime_file
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .as_ref()
-        {
-            ctl::stop(path);
+            {
+                ctl::stop(path);
+            }
         }
+        _ => {}
     });
 }
 

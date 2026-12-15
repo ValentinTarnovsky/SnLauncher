@@ -123,11 +123,12 @@ fn start_app(dir: &Path) -> Result<(), String> {
 fn spawn_detached(exe: &Path) -> std::io::Result<()> {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{
-        CREATE_NEW_PROCESS_GROUP, CreateProcessW, DETACHED_PROCESS, PROCESS_INFORMATION,
-        STARTUPINFOW,
+        CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, CreateProcessW, DETACHED_PROCESS,
+        PROCESS_INFORMATION, STARTUPINFOW,
     };
     let app: Vec<u16> = exe.as_os_str().encode_wide().chain(Some(0)).collect();
-    let mut cmd: Vec<u16> = format!("\"{}\"", exe.display())
+    // Tray only: an agent's command should not pop a window up.
+    let mut cmd: Vec<u16> = format!("\"{}\" --hidden", exe.display())
         .encode_utf16()
         .chain(Some(0))
         .collect();
@@ -135,23 +136,37 @@ fn spawn_detached(exe: &Path) -> std::io::Result<()> {
     let mut si: STARTUPINFOW = unsafe { std::mem::zeroed() };
     si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
     let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
-    // SAFETY: NUL-terminated strings, valid structs; bInheritHandles = FALSE.
-    let ok = unsafe {
-        CreateProcessW(
-            app.as_ptr(),
-            cmd.as_mut_ptr(),
-            std::ptr::null(),
-            std::ptr::null(),
-            0,
-            DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP,
-            std::ptr::null(),
-            std::ptr::null(),
-            &si,
-            &mut pi,
-        )
+    // Its own working folder (the app's), so the caller's folder is never kept busy.
+    let cwd: Option<Vec<u16>> = exe
+        .parent()
+        .map(|d| d.as_os_str().encode_wide().chain(Some(0)).collect());
+    let cwd_ptr = cwd.as_ref().map_or(std::ptr::null(), |c| c.as_ptr());
+    let mut create = |flags: u32| {
+        // SAFETY: NUL-terminated strings, valid structs; bInheritHandles = FALSE.
+        unsafe {
+            CreateProcessW(
+                app.as_ptr(),
+                cmd.as_mut_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+                flags,
+                std::ptr::null(),
+                cwd_ptr,
+                &si,
+                &mut pi,
+            )
+        }
     };
-    if ok == 0 {
-        return Err(std::io::Error::last_os_error());
+    // Out of the caller's job when allowed (an agent's terminal), so closing it never closes
+    // SnLauncher.
+    const ACCESS_DENIED: i32 = 5;
+    let flags = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP;
+    if create(flags | CREATE_BREAKAWAY_FROM_JOB) == 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() != Some(ACCESS_DENIED) || create(flags) == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
     }
     // SAFETY: handles returned by CreateProcessW, closed once.
     unsafe {

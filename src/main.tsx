@@ -7,9 +7,11 @@ import "@fontsource/inter/700.css";
 import "@fontsource/jetbrains-mono/400.css";
 import "./styles/globals.css";
 import App from "./App";
+import { GuardPopup } from "./components/GuardPopup";
+
+// One bundle, two windows: the main one and the RAM guardian's popup (`#guard`).
+const isGuard = window.location.hash === "#guard";
 
 ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
-  <React.StrictMode>
-    <App />
-  </React.StrictMode>,
+  <React.StrictMode>{isGuard ? <GuardPopup /> : <App />}</React.StrictMode>,
 );

@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { Plus } from "lucide-react";
 import { InstanceCard } from "./components/InstanceCard";
 import { InstanceDialog } from "./components/InstanceDialog";
+import { SettingsDialog } from "./components/SettingsDialog";
 import { TopBar } from "./components/TopBar";
 import { Button } from "./components/ui";
 import { api, type InstanceView } from "./lib/api";
@@ -15,6 +16,7 @@ export default function App() {
   const loadError = useStore((s) => s.loadError);
   const [now, setNow] = useState(() => Date.now());
   const [dialog, setDialog] = useState<{ open: boolean; inst: InstanceView | null }>({ open: false, inst: null });
+  const [settingsOpen, setSettingsOpen] = useState(false);
 
   useEffect(() => {
     const { refresh, onProgress, onFinished } = useStore.getState();
@@ -42,7 +44,7 @@ export default function App() {
 
   return (
     <div className="flex h-full flex-col">
-      <TopBar view={view} onNew={() => setDialog({ open: true, inst: null })} />
+      <TopBar view={view} onNew={() => setDialog({ open: true, inst: null })} onSettings={() => setSettingsOpen(true)} />
       <main className="min-h-0 flex-1 overflow-y-auto px-6 py-5">
         {loadError && (
           <p role="alert" className="mb-4 text-sm text-state-critical">
@@ -80,6 +82,13 @@ export default function App() {
           </div>
         )}
       </main>
+      <SettingsDialog
+        open={settingsOpen}
+        onClose={() => {
+          setSettingsOpen(false);
+          void useStore.getState().refresh();
+        }}
+      />
       {view && (
         <InstanceDialog
           open={dialog.open}

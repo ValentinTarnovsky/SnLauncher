@@ -7,7 +7,7 @@ mod output;
 use serde_json::{Value, json};
 use std::process::ExitCode;
 
-const USAGE: &str = "Uso: snl <status|instances|versions|launch <instancia>|stop <instancia> [--force]|help [--agent]> [--json]";
+const USAGE: &str = "Uso: snl <status|instances|versions|launch <instancia>|stop <instancia> [--force]|restart <instancia> [--force]|logs <instancia> [--tail N] [--follow]|help [--agent]> [--json]";
 
 const AGENT_GUIDE: &str = include_str!("agent-guide.md");
 
@@ -24,22 +24,52 @@ fn usage_error(json_out: bool, why: &str) -> ExitCode {
     ExitCode::from(2)
 }
 
-fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let json_out = args.iter().any(|a| a == "--json");
-    let force = args.iter().any(|a| a == "--force");
-    let agent = args.iter().any(|a| a == "--agent");
-    let words: Vec<&str> = args
-        .iter()
-        .map(String::as_str)
-        .filter(|a| !a.starts_with("--"))
-        .collect();
-    if let Some(unknown) = args
-        .iter()
-        .find(|a| a.starts_with("--") && !["--json", "--force", "--agent"].contains(&a.as_str()))
-    {
-        return usage_error(json_out, &format!("Opción desconocida: {unknown}"));
+/// Flags and positional words. `--tail` takes the next argument as its value.
+struct Args {
+    json: bool,
+    force: bool,
+    agent: bool,
+    follow: bool,
+    tail: Option<u64>,
+    words: Vec<String>,
+}
+
+fn parse(raw: &[String]) -> Result<Args, String> {
+    let mut a = Args {
+        json: false,
+        force: false,
+        agent: false,
+        follow: false,
+        tail: None,
+        words: Vec::new(),
+    };
+    let mut it = raw.iter();
+    while let Some(x) = it.next() {
+        match x.as_str() {
+            "--json" => a.json = true,
+            "--force" => a.force = true,
+            "--agent" => a.agent = true,
+            "--follow" => a.follow = true,
+            "--tail" => {
+                let n = it.next().and_then(|v| v.parse().ok());
+                a.tail = Some(n.ok_or("--tail necesita un número de líneas.")?);
+            }
+            f if f.starts_with("--") => return Err(format!("Opción desconocida: {f}")),
+            w => a.words.push(w.to_string()),
+        }
     }
+    Ok(a)
+}
+
+fn main() -> ExitCode {
+    let raw: Vec<String> = std::env::args().skip(1).collect();
+    let json_wanted = raw.iter().any(|a| a == "--json");
+    let args = match parse(&raw) {
+        Ok(a) => a,
+        Err(e) => return usage_error(json_wanted, &e),
+    };
+    let (json_out, force, agent) = (args.json, args.force, args.agent);
+    let words: Vec<&str> = args.words.iter().map(String::as_str).collect();
 
     let (method, params) = match words.as_slice() {
         ["help"] | [] => {
@@ -54,10 +84,15 @@ fn main() -> ExitCode {
         ["status"] | ["instances"] | ["versions"] => ("status", Value::Null),
         ["launch", inst] => ("launch", json!({ "instance": inst })),
         ["stop", inst] => ("stop", json!({ "instance": inst, "force": force })),
+        ["restart", inst] => ("restart", json!({ "instance": inst, "force": force })),
+        ["logs", inst] => (
+            "logs",
+            json!({ "instance": inst, "tail": args.tail.unwrap_or(50) }),
+        ),
         _ => return usage_error(json_out, "Comando incompleto o desconocido."),
     };
 
-    let show_progress = method == "launch";
+    let show_progress = method == "launch" || method == "restart";
     let result = client::call(method, params, |ev| {
         if show_progress {
             output::progress(ev);
@@ -86,12 +121,22 @@ fn main() -> ExitCode {
             "status" => output::status(&result),
             "instances" => output::instances(&result),
             "versions" => output::versions(&result),
-            "launch" => output::launched(&result),
+            "launch" | "restart" => output::launched(&result),
             "stop" => output::stopped(&result),
+            "logs" => output::log_lines(&result),
             _ => {}
         }
     }
-    if words[0] == "stop" && (result["outcome"] == "no_window" || result["outcome"] == "refused") {
+    if words[0] == "logs" && args.follow {
+        let Some(path) = result["path"].as_str() else {
+            return ExitCode::FAILURE;
+        };
+        return output::follow(std::path::Path::new(path), json_out);
+    }
+    let needs_force = result["outcome"] == "no_window"
+        || result["outcome"] == "refused"
+        || result["outcome"] == "needs_force";
+    if needs_force {
         return ExitCode::from(3);
     }
     ExitCode::SUCCESS
