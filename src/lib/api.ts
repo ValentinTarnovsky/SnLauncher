@@ -245,7 +245,9 @@ export const api = {
   setMod: (id: string, file: string, on: boolean) => invoke<string>("set_mod", { id, file, on }),
   addMods: (id: string, paths: string[]) => invoke<string[]>("add_mods", { id, paths }),
   openModsFolder: (id: string) => invoke<void>("open_mods_folder", { id }),
-  stopOfficial: (pid: number, force: boolean) => invoke<StopOutcome>("stop_official", { pid, force }),
+  /** `pid` and `startedAt` as shown: another process is never touched. */
+  stopOfficial: (pid: number, startedAt: number, force: boolean) =>
+    invoke<StopOutcome>("stop_official", { pid, startedAt, force }),
   skillStatus: () => invoke<SkillStatus[]>("skill_status"),
   setSkill: (target: SkillTarget, on: boolean) => invoke<SkillStatus["state"]>("set_skill", { target, on }),
   getSettings: () => invoke<Settings>("get_settings"),

@@ -245,7 +245,6 @@ fn main() -> ExitCode {
             "instances" => result["instances"].clone(),
             "versions" => result["versions"].clone(),
             "presets" => result["presets"].clone(),
-            "mods" if method == "mods" => result["mods"].clone(),
             _ => result.clone(),
         };
         println!("{shown}");

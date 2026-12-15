@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { AlertTriangle, FolderOpen, Upload } from "lucide-react";
 import { api, asUiError, type InstanceView, type ModsView, type UiError } from "../lib/api";
@@ -13,13 +13,18 @@ export function ModsDialog({ inst, onClose }: { inst: InstanceView | null; onClo
   const [hover, setHover] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const id = inst?.id;
+  // Answers for an instance this dialog no longer shows are dropped.
+  const current = useRef<string | undefined>(id);
+  current.current = id;
 
   const load = async () => {
     if (!id) return;
+    const forId = id;
     try {
-      setView(await api.listMods(id));
+      const v = await api.listMods(forId);
+      if (current.current === forId) setView(v);
     } catch (e) {
-      setError(asUiError(e));
+      if (current.current === forId) setError(asUiError(e));
     }
   };
 
@@ -45,8 +50,12 @@ export function ModsDialog({ inst, onClose }: { inst: InstanceView | null; onClo
         setError(null);
         void api
           .addMods(id, jars)
-          .then((added) => setNotice(`Agregados: ${added.join(", ")}. Se cargan la próxima vez que la abras.`))
-          .catch((x) => setError(asUiError(x)))
+          .then((added) => {
+            if (current.current === id) setNotice(`Agregados: ${added.join(", ")}. Se cargan la próxima vez que la abras.`);
+          })
+          .catch((x) => {
+            if (current.current === id) setError(asUiError(x));
+          })
           .finally(() => {
             setBusy(null);
             void load();
@@ -63,7 +72,7 @@ export function ModsDialog({ inst, onClose }: { inst: InstanceView | null; onClo
     try {
       await api.setMod(id, file, on);
     } catch (e) {
-      setError(asUiError(e));
+      if (current.current === id) setError(asUiError(e));
     } finally {
       setBusy(null);
       void load();

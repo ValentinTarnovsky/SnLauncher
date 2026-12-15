@@ -370,9 +370,12 @@ impl Service {
 
     /// Closes a client of the official launcher (like its X, or by force), only while `pid`
     /// is still that client.
-    pub fn stop_official(&self, pid: u32, force: bool) -> Result<StopOutcome> {
+    pub fn stop_official(&self, pid: u32, started_at: u64, force: bool) -> Result<StopOutcome> {
         let (_, official) = procs::clients(&self.app_dir);
-        let Some(r) = official.iter().find(|r| r.pid == pid) else {
+        let Some(r) = official
+            .iter()
+            .find(|r| r.pid == pid && procs::filetime_to_unix(r.created) == started_at)
+        else {
             return Ok(StopOutcome::NotRunning);
         };
         if !procs::is_official(&self.app_dir, r.pid, r.created) {
@@ -438,18 +441,28 @@ impl Service {
 
     /// Sets the instance's RAM (MB); applies on its next start.
     pub fn set_ram(&self, id: &str, ram_mb: u32) -> Result<InstanceView> {
-        let inst = instances::get(&self.app_dir, id)?;
-        let draft = InstanceDraft {
-            name: inst.name.clone(),
-            version: inst.version.clone(),
-            ram_mb,
-            isolated: inst.isolated,
-            account: inst.account.clone(),
-            width: inst.width,
-            height: inst.height,
-            server: inst.server.clone(),
-        };
-        self.update(&inst.id, &inst.uid, &draft)
+        let inst = instances::set_ram(&self.app_dir, id, ram_mb, self.total_ram_mb)?;
+        Ok(view(inst, &HashMap::new(), &HashSet::new()))
+    }
+
+    /// A copy of the instance's game output with tokens hidden (`logs/stdout-view.log`, the
+    /// last 4 MB), for opening in an editor.
+    pub fn log_view(&self, id: &str) -> Result<PathBuf> {
+        let file = self.log_file(id)?;
+        let f = std::fs::File::open(&file).map_err(|_| {
+            Error::Invalid(
+                "Todav\u{ed}a no hay log: se crea la primera vez que la abr\u{ed}s.".into(),
+            )
+        })?;
+        let (lines, _) = last_lines(f, usize::MAX, 4 * 1024 * 1024)?;
+        let mut text = String::new();
+        for l in lines {
+            text.push_str(&snl_protocol::redact(&l));
+            text.push_str("\r\n");
+        }
+        let view = file.with_file_name("stdout-view.log");
+        crate::download::write_atomic(&view, text.as_bytes())?;
+        Ok(view)
     }
 
     /// The instance's game output file.
@@ -497,7 +510,14 @@ impl Service {
             self.guard
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .tick_official(&g, &official, &private, std::time::Instant::now(), now_unix),
+                .tick_official(
+                    &g,
+                    &official,
+                    &private,
+                    &|pid, created| procs::state(pid, created) == procs::State::Gone,
+                    std::time::Instant::now(),
+                    now_unix,
+                ),
         );
         out
     }

@@ -1,9 +1,12 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { Square } from "lucide-react";
 import { api, asUiError, type ClientView, type UiError } from "../lib/api";
 import { formatBytes, formatUptime } from "../lib/format";
 import { useStore } from "../store";
 import { Button, Sparkline, StatusDot } from "./ui";
+
+/** Offer a forced close when a close has not worked after this long. */
+const FORCE_AFTER_MS = 20_000;
 
 /** Lunar clients the official launcher opened: SnLauncher shows their RAM and can close them. */
 export function OfficialClients({ clients, now }: { clients: ClientView[]; now: number }) {
@@ -29,6 +32,8 @@ function OfficialCard({ client, now }: { client: ClientView; now: number }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<UiError | null>(null);
   const [needsForce, setNeedsForce] = useState(false);
+  /** When a close request was accepted: a client still open long after needs a forced close. */
+  const asked = useRef<number | null>(null);
   const tone = client.level === "critical" ? "critical" : client.level === "warn" ? "warn" : "running";
   const ram = client.level === "critical" ? "RAM crítica" : client.level === "warn" ? "RAM alta" : null;
 
@@ -36,8 +41,9 @@ function OfficialCard({ client, now }: { client: ClientView; now: number }) {
     setBusy(true);
     setError(null);
     try {
-      const outcome = await api.stopOfficial(client.pid, force);
+      const outcome = await api.stopOfficial(client.pid, client.started_at, force);
       setNeedsForce(outcome === "no_window" || outcome === "refused");
+      if (outcome === "closing") asked.current = Date.now();
     } catch (e) {
       setError(asUiError(e));
     } finally {
@@ -77,7 +83,7 @@ function OfficialCard({ client, now }: { client: ClientView; now: number }) {
           <Square size={16} />
           Cerrar
         </Button>
-        {needsForce && (
+        {(needsForce || (asked.current !== null && now - asked.current > FORCE_AFTER_MS)) && (
           <Button variant="danger" disabled={busy} onClick={() => void close(true)}>
             Forzar cierre
           </Button>

@@ -415,11 +415,14 @@ impl State {
         g: &GuardSettings,
         official: &[Running],
         private: &dyn Fn(u32) -> u64,
+        gone: &dyn Fn(u32, u64) -> bool,
         now: Instant,
         now_unix: u64,
     ) -> Vec<Action> {
+        // A client missing from one list (it is best effort) is kept until surely gone, so
+        // its notifications are never repeated.
         self.official
-            .retain(|k, _| official.iter().any(|r| (r.pid, r.created) == *k));
+            .retain(|k, _| official.iter().any(|r| (r.pid, r.created) == *k) || !gone(k.0, k.1));
         let mut out = Vec::new();
         for r in official {
             let t = self
@@ -883,20 +886,26 @@ mod tests {
         let mut st = State::default();
         let off = [running(9, 4096)];
         let small = |_: u32| MB;
-        assert!(st.tick_official(&g, &off, &small, t0, 0).is_empty());
+        assert!(
+            st.tick_official(&g, &off, &small, &|_, _| true, t0, 0)
+                .is_empty()
+        );
         // Straight past critical: one notification, never a popup.
         let huge = |_: u32| 16 * 1024 * MB;
-        let a = st.tick_official(&g, &off, &huge, t0, 0);
+        let a = st.tick_official(&g, &off, &huge, &|_, _| true, t0, 0);
         assert_eq!(a.len(), 1);
         assert!(
             matches!(&a[0], Action::Notify { title, .. } if title.contains("Lunar Client 1.21.11"))
         );
         assert!(
-            st.tick_official(&g, &off, &huge, t0, 0).is_empty(),
+            st.tick_official(&g, &off, &huge, &|_, _| true, t0, 0)
+                .is_empty(),
             "told once"
         );
         assert!(st.alert.is_none());
-        st.tick_official(&g, &[], &huge, t0, 0);
+        st.tick_official(&g, &[], &huge, &|_, _| false, t0, 0);
+        assert_eq!(st.official.len(), 1, "not surely gone: kept");
+        st.tick_official(&g, &[], &huge, &|_, _| true, t0, 0);
         assert!(st.official.is_empty());
     }
 

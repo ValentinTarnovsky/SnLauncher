@@ -102,13 +102,25 @@ fn inspect(path: &Path) -> JarInfo {
     JarInfo { meta, nested_ids }
 }
 
+/// `x.jar` -> `x`, `x.JAR.disabled` -> `x` (any case), with whether it was switched off.
+fn split_name(file: &str) -> Option<(&str, bool)> {
+    let lower = file.to_ascii_lowercase();
+    if lower.ends_with(".jar.disabled") {
+        Some((&file[..file.len() - ".jar.disabled".len()], true))
+    } else if lower.ends_with(".jar") {
+        Some((&file[..file.len() - ".jar".len()], false))
+    } else {
+        None
+    }
+}
+
 /// A file name this module handles: a plain name ending in `.jar` or `.jar.disabled`.
 fn check_file(file: &str) -> Result<()> {
     let plain = !file.is_empty()
         && !file.contains(['/', '\\', ':'])
         && file != "."
         && file != ".."
-        && (file.ends_with(".jar") || file.ends_with(".jar.disabled"));
+        && split_name(file).is_some_and(|(stem, _)| !stem.is_empty());
     if plain {
         Ok(())
     } else {
@@ -130,7 +142,7 @@ pub fn list(dir: &Path, mc_version: &str) -> Vec<ModView> {
             let info = inspect(&e.path());
             let m = info.meta.as_ref();
             let view = ModView {
-                enabled: !file.ends_with(DISABLED),
+                enabled: !split_name(&file).is_some_and(|(_, off)| off),
                 id: m.and_then(|m| m.id.clone()),
                 name: m.and_then(|m| m.name.clone()),
                 version: m.and_then(|m| m.version.clone()),
@@ -205,11 +217,18 @@ pub fn list(dir: &Path, mc_version: &str) -> Vec<ModView> {
     out
 }
 
-/// Dependencies the game or Lunar provide (Fabric API is downloaded by Lunar on start).
+/// Dependencies the game, the loader or Fabric API provide (Lunar downloads Fabric API on
+/// start). Fabric API's own modules are `fabric-<name>-v<n>` plus a few fixed ids; anything
+/// else named `fabric-...` (Fabric Language Kotlin, say) is a mod of its own.
 fn builtin(id: &str) -> bool {
-    matches!(id, "minecraft" | "java" | "fabricloader" | "fabric")
-        || id.starts_with("fabric-")
-        || id.starts_with("fabric_")
+    let api_module = id.starts_with("fabric-")
+        && id
+            .rsplit_once("-v")
+            .is_some_and(|(_, n)| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
+    matches!(
+        id,
+        "minecraft" | "java" | "fabricloader" | "fabric" | "fabric-api" | "fabric-api-base"
+    ) || api_module
 }
 
 /// Switches a mod on (`x.jar`) or off (`x.jar.disabled`). Returns its new file name.
@@ -219,11 +238,11 @@ pub fn set_enabled(dir: &Path, file: &str, on: bool) -> Result<String> {
     if !from.is_file() {
         return Err(Error::Invalid(format!("No existe el mod {file}.")));
     }
-    let base = file.strip_suffix(DISABLED).unwrap_or(file);
+    let (stem, _) = split_name(file).expect("checked above");
     let to_name = if on {
-        base.to_string()
+        format!("{stem}.jar")
     } else {
-        format!("{base}{DISABLED}")
+        format!("{stem}.jar{DISABLED}")
     };
     if to_name == file {
         return Ok(to_name);
@@ -245,40 +264,54 @@ pub fn set_enabled(dir: &Path, file: &str, on: bool) -> Result<String> {
     Ok(to_name)
 }
 
-/// Copies jars into `dir`. A jar with the same name is replaced (an update); anything that is
-/// not a `.jar` file is refused. Returns the names copied.
+/// Copies jars into `dir` (the extension written as `.jar`). A jar with the same name is
+/// replaced (an update), and a switched-off copy of it goes only once the new one is in;
+/// anything that is not a `.jar` file is refused. Returns the names copied.
 pub fn add(dir: &Path, sources: &[PathBuf]) -> Result<Vec<String>> {
     let mut checked = Vec::new();
     for src in sources {
         let name = src
             .file_name()
             .and_then(|n| n.to_str())
-            .filter(|n| n.to_lowercase().ends_with(".jar"))
+            .and_then(|n| match split_name(n) {
+                Some((stem, false)) if !stem.is_empty() => Some(format!("{stem}.jar")),
+                _ => None,
+            })
             .ok_or_else(|| Error::Invalid(format!("{} no es un mod (.jar).", src.display())))?;
         if !src.is_file() {
-            return Err(Error::Invalid(format!("No encontré {}.", src.display())));
+            return Err(Error::Invalid(format!(
+                "No encontr\u{e9} {}.",
+                src.display()
+            )));
         }
-        checked.push((src, name.to_string()));
+        checked.push((src, name));
     }
     std::fs::create_dir_all(dir)?;
+    let in_use = |name: &str, e: std::io::Error| {
+        if e.raw_os_error() == Some(5) || e.raw_os_error() == Some(32) {
+            Error::Invalid(format!(
+                "{name} est\u{e1} en uso: cerr\u{e1} el cliente para reemplazarlo."
+            ))
+        } else {
+            e.into()
+        }
+    };
     let mut out = Vec::new();
     for (src, name) in checked {
-        // Copy beside it first: a jar that fails halfway never replaces a good one.
-        let part = dir.join(format!("{name}.part"));
-        std::fs::copy(src, &part)?;
-        let dest = dir.join(&name);
-        let _ = std::fs::remove_file(dir.join(format!("{name}{DISABLED}")));
-        if let Err(e) = std::fs::rename(&part, &dest) {
+        // Copied beside it under a name of its own first: a copy that fails halfway never
+        // replaces a good jar, and two imports never share a staging file.
+        let part = dir.join(format!(".{name}.{}.part", uuid::Uuid::new_v4().simple()));
+        if let Err(e) = std::fs::copy(src, &part) {
             let _ = std::fs::remove_file(&part);
-            return Err(
-                if e.raw_os_error() == Some(5) || e.raw_os_error() == Some(32) {
-                    Error::Invalid(format!(
-                        "{name} está en uso: cerrá el cliente para reemplazarlo."
-                    ))
-                } else {
-                    e.into()
-                },
-            );
+            return Err(e.into());
+        }
+        if let Err(e) = std::fs::rename(&part, dir.join(&name)) {
+            let _ = std::fs::remove_file(&part);
+            return Err(in_use(&name, e));
+        }
+        let twin = dir.join(format!("{name}{DISABLED}"));
+        if twin.exists() {
+            std::fs::remove_file(&twin).map_err(|e| in_use(&name, e))?;
         }
         out.push(name);
     }
@@ -325,6 +358,10 @@ fn term(t: &str, v: &[u64]) -> Option<bool> {
         .iter()
         .map(|p| p.parse().ok())
         .collect::<Option<_>>()?;
+    // Only wildcards (`*`, `~x`, `>=x`): any version.
+    if nums.is_empty() {
+        return Some(true);
+    }
     let prefix_eq = |n: &[u64]| v.len() >= n.len() && v[..n.len()] == *n;
     Some(match (op, wild) {
         ("" | "=", Some(_)) => prefix_eq(&nums),
@@ -407,6 +444,10 @@ mod tests {
             ("^1.20.0", true),
             (">1.21.11", false),
             ("1.20.1 || 1.21.11", true),
+            ("~*", true),
+            ("~x", true),
+            ("^X", true),
+            (">=*", true),
         ] {
             assert_eq!(predicate(p, &v), ok, "{p}");
         }
@@ -461,6 +502,8 @@ mod tests {
             get("needs.jar").warnings,
             ["Le falta: bundled, cloth-config."]
         );
+        assert!(builtin("fabric-lifecycle-events-v1") && builtin("fabric-api"));
+        assert!(!builtin("fabric-language-kotlin"));
         assert_eq!(
             get("plain.jar").warnings,
             ["No es un mod de Fabric: no se va a cargar."]
@@ -507,5 +550,31 @@ mod tests {
         let old = now.iter().find(|m| m.id.as_deref() == Some("old")).unwrap();
         assert!(old.enabled && old.warnings.is_empty());
         assert!(!dir.join("old.jar.disabled").exists());
+
+        // An upper-case extension is written as .jar and can be switched like any other.
+        jar(
+            src.path(),
+            "Loud.JAR",
+            Some(r#"{"id":"loud","name":"Loud"}"#),
+        );
+        assert_eq!(
+            add(&dir, &[src.path().join("Loud.JAR")]).unwrap(),
+            ["Loud.jar"]
+        );
+        assert_eq!(
+            set_enabled(&dir, "Loud.jar", false).unwrap(),
+            "Loud.jar.disabled"
+        );
+        assert!(
+            super::list(&dir, "1.21.11")
+                .iter()
+                .any(|m| m.file == "Loud.jar.disabled")
+        );
+        assert!(
+            std::fs::read_dir(&dir)
+                .unwrap()
+                .flatten()
+                .all(|e| !e.file_name().to_string_lossy().ends_with(".part"))
+        );
     }
 }

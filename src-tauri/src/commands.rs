@@ -219,17 +219,26 @@ pub async fn open_log(svc: Svc<'_>, id: String) -> Res<()> {
             message: "Todavía no hay log: se crea la primera vez que la abrís.".into(),
         });
     }
-    tauri_plugin_opener::open_path(file, None::<&str>).map_err(|e| UiError {
+    // A copy with tokens hidden (the same filter as `snl logs`), never the raw output.
+    let s = svc.inner().clone();
+    let view = blocking(move || Ok(s.log_view(&id)?)).await?;
+    tauri_plugin_opener::open_path(view, None::<&str>).map_err(|e| UiError {
         code: "error",
         message: format!("No pude abrir el log: {e}"),
     })
 }
 
-/// Closes a client of the official Lunar launcher (`pid` as the window saw it).
+/// Closes a client of the official Lunar launcher (`pid` and `started_at` as the window saw
+/// it: another process is never touched).
 #[tauri::command]
-pub async fn stop_official(svc: Svc<'_>, pid: u32, force: bool) -> Res<StopOutcome> {
+pub async fn stop_official(
+    svc: Svc<'_>,
+    pid: u32,
+    started_at: u64,
+    force: bool,
+) -> Res<StopOutcome> {
     let s = svc.inner().clone();
-    blocking(move || Ok(s.stop_official(pid, force)?)).await
+    blocking(move || Ok(s.stop_official(pid, started_at, force)?)).await
 }
 
 #[tauri::command]

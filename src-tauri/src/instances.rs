@@ -420,6 +420,28 @@ pub fn upsert_managed(
     Ok(inst)
 }
 
+/// Changes only the instance's RAM, under the same lock as any edit (so a concurrent editor
+/// never loses its fields); refused for a preset's client.
+pub fn set_ram(app_dir: &Path, id: &str, ram_mb: u32, total_ram_mb: u64) -> Result<Instance> {
+    let _w = write_lock(app_dir)?;
+    let mut inst = get(app_dir, id)?;
+    refuse_managed(&inst)?;
+    let draft = InstanceDraft {
+        name: inst.name.clone(),
+        version: inst.version.clone(),
+        ram_mb,
+        isolated: inst.isolated,
+        account: inst.account.clone(),
+        width: inst.width,
+        height: inst.height,
+        server: inst.server.clone(),
+    };
+    validate(&draft, total_ram_mb)?;
+    inst.ram_mb = ram_mb;
+    save(app_dir, &inst)?;
+    Ok(inst)
+}
+
 /// Writes `inst` back as it was (undoing a preset change that failed halfway).
 pub fn restore(app_dir: &Path, inst: &Instance) -> Result<()> {
     let _w = write_lock(app_dir)?;
