@@ -35,11 +35,9 @@ export function GuardPopup() {
 
   if (!alert) {
     return (
-      <main
-        data-tauri-drag-region
-        className="flex h-full items-center justify-center border border-border text-sm text-text-secondary"
-      >
-        Sin avisos.
+      <main className="flex h-full flex-col border border-border bg-card">
+        <GuardBar />
+        <p className="flex flex-1 items-center justify-center text-sm text-text-secondary">Sin avisos.</p>
       </main>
     );
   }
@@ -67,10 +65,7 @@ export function GuardPopup() {
   return (
     // Frameless: the bar on top drags the popup; its X closes it without an answer, as before.
     <main className="flex h-full flex-col border border-border bg-card">
-      <div data-tauri-drag-region className="flex h-9 shrink-0 select-none items-center gap-2 pl-4">
-        <span className="pointer-events-none flex-1 text-xs font-medium text-text-secondary">SnLauncher - Memoria</span>
-        <WindowControls maximize={false} />
-      </div>
+      <GuardBar />
       <div className="flex min-h-0 flex-1 flex-col gap-4 px-5 pb-5 pt-1">
         <div className="flex items-start gap-3">
           <img src={logo} alt="" width={36} height={36} draggable={false} className="pointer-events-none" />
@@ -122,5 +117,16 @@ export function GuardPopup() {
         </div>
       </div>
     </main>
+  );
+}
+
+/** The popup's own bar: it drags the popup, and its X closes it without an answer. No
+ * minimize: a minimized alert would stay pending and hold back every other popup. */
+function GuardBar() {
+  return (
+    <div data-tauri-drag-region className="flex h-9 shrink-0 select-none items-center gap-2 pl-4">
+      <span className="pointer-events-none flex-1 text-xs font-medium text-text-secondary">SnLauncher - Memoria</span>
+      <WindowControls minimize={false} maximize={false} />
+    </div>
   );
 }

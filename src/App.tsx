@@ -61,7 +61,12 @@ export default function App() {
 
   return (
     <div className="flex h-full flex-col">
-      <TopBar view={view} onNew={() => setDialog({ open: true, inst: null })} onSettings={() => setSettingsOpen(true)} />
+      <TopBar
+        view={view}
+        onNew={() => setDialog({ open: true, inst: null })}
+        onSettings={() => setSettingsOpen(true)}
+        locked={dialog.open || settingsOpen || modsFor !== null || presetDialog.open}
+      />
       <UpdateBanner />
       <main className="min-h-0 flex-1 overflow-y-auto px-6 py-5">
         {loadError && (

@@ -44,7 +44,7 @@ export function IconButton({
         type="button"
         aria-label={label}
         className={cn(
-          "inline-flex h-8 w-8 items-center justify-center rounded-btn text-text-secondary transition-colors hover:bg-bg-secondary hover:text-text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-violet",
+          "inline-flex h-8 w-8 items-center justify-center rounded-btn text-text-secondary transition-colors hover:bg-bg-secondary hover:text-text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-violet disabled:pointer-events-none disabled:opacity-40",
           className,
         )}
         {...rest}
@@ -86,7 +86,8 @@ export function Modal({
   }, [open, onClose]);
   if (!open) return null;
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-6">
+    // Below the window's title bar (top-12): its drag and window buttons keep working.
+    <div className="fixed inset-x-0 bottom-0 top-12 z-50 flex items-center justify-center p-6">
       <div className="absolute inset-0 bg-black/60" onClick={onClose} />
       <div
         role="dialog"

@@ -53,10 +53,13 @@ body {
   user-select: none;
 }
 
-/* Thin, floating scrollbars, the same as SnAgentsOS. */
-* {
-  scrollbar-width: thin;
-  scrollbar-color: color-mix(in srgb, var(--color-text-secondary) 24%, transparent) transparent;
+/* Thin, floating scrollbars, the same as SnAgentsOS. The standard properties are only a
+   fallback: where they apply, Chromium (WebView2) ignores the ::-webkit-scrollbar styles. */
+@supports not selector(::-webkit-scrollbar) {
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: color-mix(in srgb, var(--color-text-secondary) 24%, transparent) transparent;
+  }
 }
 
 *::-webkit-scrollbar {

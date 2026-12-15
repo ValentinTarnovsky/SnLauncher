@@ -8,10 +8,13 @@ export function TopBar({
   view,
   onNew,
   onSettings,
+  locked = false,
 }: {
   view: AppView | null;
   onNew: () => void;
   onSettings: () => void;
+  /** A dialog is open: the bar still moves and controls the window, its app buttons wait. */
+  locked?: boolean;
 }) {
   const lunar = view?.lunar;
   const mem = view?.memory;
@@ -47,11 +50,11 @@ export function TopBar({
             : "Lunar Client no encontrado"}
         </p>
       )}
-      <Button variant="ghost" size="sm" onClick={onNew} disabled={!view}>
+      <Button variant="ghost" size="sm" onClick={onNew} disabled={!view || locked}>
         <Plus size={16} />
         Nueva instancia
       </Button>
-      <IconButton label="Ajustes" onClick={onSettings}>
+      <IconButton label="Ajustes" onClick={onSettings} disabled={locked}>
         <Settings size={15} />
       </IconButton>
       <span className="mx-1 h-5 w-px bg-border" aria-hidden />
