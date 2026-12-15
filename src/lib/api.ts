@@ -19,6 +19,8 @@ export interface ClientView {
   /** The RAM guardian's level for this client. */
   level: Level;
   xmx_mb: number | null;
+  /** Commit in MB every 5 s, oldest first, up to 5 minutes. */
+  ram_history: number[];
 }
 
 export type Level = "ok" | "warn" | "critical";
@@ -130,6 +132,16 @@ export interface AppView {
   total_ram_mb: number;
   memory: MemoryView;
   presets: PresetView[];
+  /** Lunar clients the official launcher started (`instance_id` empty): shown and closable. */
+  official: ClientView[];
+}
+
+export type SkillTarget = "claude" | "codex";
+
+export interface SkillStatus {
+  target: SkillTarget;
+  state: "missing" | "installed" | "outdated" | "foreign";
+  agent_found: boolean;
 }
 
 export interface InstanceDraft {
@@ -209,6 +221,10 @@ export const api = {
       { id, force },
     ),
   arrangePreset: (id: string) => invoke<number>("arrange_preset", { id }),
+  openLog: (id: string) => invoke<void>("open_log", { id }),
+  stopOfficial: (pid: number, force: boolean) => invoke<StopOutcome>("stop_official", { pid, force }),
+  skillStatus: () => invoke<SkillStatus[]>("skill_status"),
+  setSkill: (target: SkillTarget, on: boolean) => invoke<SkillStatus["state"]>("set_skill", { target, on }),
   getSettings: () => invoke<Settings>("get_settings"),
   saveSettings: (settings: Settings) => invoke<Settings>("save_settings", { settings }),
   guardAlert: () => invoke<GuardAlert | null>("guard_alert"),

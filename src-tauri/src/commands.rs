@@ -209,6 +209,41 @@ pub async fn open_instance_folder(svc: Svc<'_>, id: String) -> Res<()> {
     })
 }
 
+/// Opens the instance's game output in the default text editor.
+#[tauri::command]
+pub async fn open_log(svc: Svc<'_>, id: String) -> Res<()> {
+    let file = svc.log_file(&id)?;
+    if !file.is_file() {
+        return Err(UiError {
+            code: "error",
+            message: "Todavía no hay log: se crea la primera vez que la abrís.".into(),
+        });
+    }
+    tauri_plugin_opener::open_path(file, None::<&str>).map_err(|e| UiError {
+        code: "error",
+        message: format!("No pude abrir el log: {e}"),
+    })
+}
+
+/// Closes a client of the official Lunar launcher (`pid` as the window saw it).
+#[tauri::command]
+pub async fn stop_official(svc: Svc<'_>, pid: u32, force: bool) -> Res<StopOutcome> {
+    let s = svc.inner().clone();
+    blocking(move || Ok(s.stop_official(pid, force)?)).await
+}
+
+#[tauri::command]
+pub async fn skill_status() -> Res<Vec<crate::skill::Status>> {
+    Ok(crate::skill::status(env!("CARGO_PKG_VERSION")))
+}
+
+/// Installs (`on`) or removes the agent skill stub for `target` (`claude` or `codex`).
+#[tauri::command]
+pub async fn set_skill(target: String, on: bool) -> Res<crate::skill::State> {
+    let t = crate::skill::Target::parse(&target)?;
+    blocking(move || Ok(crate::skill::set(t, on, env!("CARGO_PKG_VERSION"))?)).await
+}
+
 #[tauri::command]
 pub async fn get_settings(svc: Svc<'_>) -> Res<Settings> {
     Ok(svc.settings())

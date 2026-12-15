@@ -191,7 +191,12 @@ struct Snapshot {
     found: HashMap<String, Running>,
     /// Some Java process (or one carrying a marker) could not be read: a client may hide there.
     unsure: bool,
+    /// Lunar clients with no SnLauncher marker at all: started by the official launcher.
+    official: Vec<Running>,
 }
+
+/// The class every Lunar client starts with.
+const LUNAR_MAIN: &str = "com.moonsworth.lunar.genesis.Genesis";
 
 /// The marker a client of instance `id` carries: `<id>@<scope>`, the scope being a short hash
 /// of the app folder. Two SnLauncher folders (the app and a development copy, or a test) can
@@ -225,6 +230,7 @@ fn snapshot(app_dir: &std::path::Path) -> Option<Snapshot> {
     }
     let mut found = HashMap::new();
     let mut unsure = false;
+    let mut official = Vec::new();
     for p in sys.processes().values() {
         let name = p.name().to_string_lossy().to_lowercase();
         let java = name == "javaw.exe" || name == "java.exe";
@@ -232,13 +238,6 @@ fn snapshot(app_dir: &std::path::Path) -> Option<Snapshot> {
             unsure |= java;
             continue;
         }
-        let Some(id) = p.cmd().iter().find_map(|a| {
-            a.to_str()?
-                .strip_prefix(prefix.as_str())?
-                .strip_suffix(ours.as_str())
-        }) else {
-            continue;
-        };
         let pid = p.pid().as_u32();
         let version = p
             .cmd()
@@ -247,6 +246,29 @@ fn snapshot(app_dir: &std::path::Path) -> Option<Snapshot> {
             .and_then(|w| w[1].to_str())
             .map(str::to_string);
         let xmx_mb = p.cmd().iter().find_map(|a| parse_xmx(a.to_str()?));
+        let Some(id) = p.cmd().iter().find_map(|a| {
+            a.to_str()?
+                .strip_prefix(prefix.as_str())?
+                .strip_suffix(ours.as_str())
+        }) else {
+            let marked = p
+                .cmd()
+                .iter()
+                .any(|a| a.to_str().is_some_and(|s| s.starts_with(prefix.as_str())));
+            let lunar = java && p.cmd().iter().any(|a| a.to_str() == Some(LUNAR_MAIN));
+            if lunar
+                && !marked
+                && let Some(info) = query(pid)
+            {
+                official.push(Running {
+                    pid,
+                    created: info.created,
+                    version,
+                    xmx_mb,
+                });
+            }
+            continue;
+        };
         match query(pid) {
             Some(info) => {
                 found.insert(
@@ -262,7 +284,29 @@ fn snapshot(app_dir: &std::path::Path) -> Option<Snapshot> {
             None => unsure = true,
         }
     }
-    Some(Snapshot { found, unsure })
+    official.sort_by_key(|r| r.created);
+    Some(Snapshot {
+        found,
+        unsure,
+        official,
+    })
+}
+
+/// SnLauncher's running clients by instance id, and the Lunar clients the official launcher
+/// started, in one pass (best effort, for display and the guardian).
+pub fn clients(app_dir: &std::path::Path) -> (HashMap<String, Running>, Vec<Running>) {
+    snapshot(app_dir)
+        .map(|s| (s.found, s.official))
+        .unwrap_or_default()
+}
+
+/// Whether `pid` (started at `created`) is a Lunar client of the official launcher right now.
+pub fn is_official(app_dir: &std::path::Path, pid: u32, created: u64) -> bool {
+    snapshot(app_dir).is_some_and(|s| {
+        s.official
+            .iter()
+            .any(|r| r.pid == pid && r.created == created)
+    })
 }
 
 /// The running client started for instance `id`: a process whose command line carries

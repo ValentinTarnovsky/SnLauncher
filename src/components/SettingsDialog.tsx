@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { api, asUiError, type Settings, type UiError } from "../lib/api";
+import { api, asUiError, type Settings, type SkillStatus, type SkillTarget, type UiError } from "../lib/api";
 import { Button, Field, inputClass, Modal, Toggle } from "./ui";
 
 /** GB with one decimal, as typed in the fields. */
@@ -137,6 +137,7 @@ export function SettingsDialog({ open, onClose }: { open: boolean; onClose: () =
             label="Al cerrar, quedar en la bandeja"
             description="Sigue vigilando la memoria sin ventana abierta. Para salir del todo: clic derecho en el ícono, Salir."
           />
+          <AgentSkills open={open} />
         </div>
       ) : (
         !error && <p className="text-sm text-text-secondary">Cargando...</p>
@@ -147,5 +148,62 @@ export function SettingsDialog({ open, onClose }: { open: boolean; onClose: () =
         </p>
       )}
     </Modal>
+  );
+}
+
+const AGENTS: Record<SkillTarget, string> = { claude: "Claude Code", codex: "Codex" };
+
+/** The `snlauncher` skill for each agent: installed or removed right away (no Guardar). */
+function AgentSkills({ open }: { open: boolean }) {
+  const [list, setList] = useState<SkillStatus[]>([]);
+  const [error, setError] = useState<UiError | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const load = () => void api.skillStatus().then(setList).catch((e) => setError(asUiError(e)));
+  useEffect(() => {
+    if (open) load();
+  }, [open]);
+
+  const toggle = async (target: SkillTarget, on: boolean) => {
+    setBusy(true);
+    setError(null);
+    try {
+      await api.setSkill(target, on);
+    } catch (e) {
+      setError(asUiError(e));
+    } finally {
+      setBusy(false);
+      load();
+    }
+  };
+
+  return (
+    <>
+      <h3 className="mt-2 text-xs font-semibold uppercase tracking-wide text-text-secondary">Agentes</h3>
+      {list.map((st) => (
+        <Toggle
+          key={st.target}
+          checked={st.state === "installed" || st.state === "outdated"}
+          onChange={(on) => {
+            if (!busy && st.state !== "foreign") void toggle(st.target, on);
+          }}
+          label={`Skill para ${AGENTS[st.target]}`}
+          description={
+            st.state === "foreign"
+              ? "Ya hay una skill snlauncher que no es de SnLauncher: no se toca."
+              : st.state === "outdated"
+                ? "Instalada por otra versión: se actualiza sola la próxima vez que abras SnLauncher."
+                : !st.agent_found
+                  ? `No encontré ${AGENTS[st.target]} en esta PC; igual se puede instalar.`
+                  : `Le enseña a ${AGENTS[st.target]} a manejar SnLauncher con snl (abrir, cerrar, presets, RAM, logs).`
+          }
+        />
+      ))}
+      {error && (
+        <p role="alert" className="text-xs text-state-critical">
+          {error.message}
+        </p>
+      )}
+    </>
   );
 }

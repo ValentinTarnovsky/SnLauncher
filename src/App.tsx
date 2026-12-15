@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { Plus } from "lucide-react";
 import { InstanceCard } from "./components/InstanceCard";
 import { InstanceDialog } from "./components/InstanceDialog";
+import { OfficialClients } from "./components/OfficialClients";
 import { PresetCard } from "./components/PresetCard";
 import { PresetDialog } from "./components/PresetDialog";
 import { SettingsDialog } from "./components/SettingsDialog";
@@ -124,6 +125,7 @@ export default function App() {
             )}
           </section>
         )}
+        {view && <OfficialClients clients={view.official} now={now} />}
       </main>
       <SettingsDialog
         open={settingsOpen}

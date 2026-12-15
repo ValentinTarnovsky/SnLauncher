@@ -120,6 +120,33 @@ pub fn status(v: &Value) {
     }
     println!();
     instances(v);
+    let empty = Vec::new();
+    let official = v["official"].as_array().unwrap_or(&empty);
+    if !official.is_empty() {
+        println!();
+        println!(
+            "Abiertos desde el launcher oficial de Lunar (solo se pueden cerrar desde la ventana):"
+        );
+        for c in official {
+            let up = now().saturating_sub(n(&c["started_at"]));
+            let level = s(&c["level"]);
+            let ram = match level {
+                "warn" | "critical" => format!(
+                    "{} (RAM {})",
+                    gb_from_bytes(n(&c["private_bytes"])),
+                    level_label(level)
+                ),
+                _ => gb_from_bytes(n(&c["private_bytes"])),
+            };
+            println!(
+                "  {} · {} · {} · pid {}",
+                s(&c["version"]),
+                ram,
+                uptime(up),
+                n(&c["pid"])
+            );
+        }
+    }
 }
 
 pub fn instances(v: &Value) {

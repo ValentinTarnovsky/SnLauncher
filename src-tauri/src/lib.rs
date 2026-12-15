@@ -21,6 +21,7 @@ pub mod runner;
 pub mod service;
 pub mod settings;
 pub mod signature;
+pub mod skill;
 pub mod store;
 pub mod window;
 
@@ -54,7 +55,10 @@ pub fn run() {
             // the PATH. Here, after the single-instance check, so a second launcher that is
             // about to exit never swaps it. Never from `tauri dev` or a plain cargo build.
             if !tauri::is_dev() {
-                std::thread::spawn(move || cli_install::ensure(&cli_dir));
+                std::thread::spawn(move || {
+                    cli_install::ensure(&cli_dir);
+                    skill::refresh(env!("CARGO_PKG_VERSION"));
+                });
             }
             // Without the pipe the app still works; only `snl` cannot reach it.
             match ctl::start(app.handle().clone(), ctl_service) {
@@ -70,8 +74,7 @@ pub fn run() {
             std::thread::spawn(move || {
                 loop {
                     std::thread::sleep(guard::TICK);
-                    guard_service.retitle();
-                    for action in guard_service.guard_tick() {
+                    for action in guard_service.tick() {
                         match action {
                             guard::Action::Notify { title, body } => {
                                 appwin::notify(&handle, &title, &body)
@@ -104,6 +107,10 @@ pub fn run() {
             commands::run_preset,
             commands::stop_preset,
             commands::arrange_preset,
+            commands::open_log,
+            commands::stop_official,
+            commands::skill_status,
+            commands::set_skill,
         ])
         .build(tauri::generate_context!())
         .expect("error while building SnLauncher");
