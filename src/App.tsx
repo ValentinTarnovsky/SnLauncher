@@ -12,6 +12,7 @@ import { UpdateBanner } from "./components/UpdateBanner";
 import { Button } from "./components/ui";
 import { api, type InstanceView, type PresetView } from "./lib/api";
 import { useStore } from "./store";
+import night from "./assets/mc/fondo-noche.webp";
 
 /** How often the process list (RAM, open or closed) is read while the window is visible. */
 const POLL_MS = 3000;
@@ -48,7 +49,9 @@ export default function App() {
 
   // The dialog edits a fresh copy of the instance it opened with (same uid, never a newer
   // instance that reused its id); `gone` when it no longer exists.
-  const fresh = dialog.inst ? view?.instances.find((i) => i.uid === dialog.inst?.uid && i.id === dialog.inst?.id) : undefined;
+  const fresh = dialog.inst
+    ? view?.instances.find((i) => i.uid === dialog.inst?.uid && i.id === dialog.inst?.id)
+    : undefined;
   const editing = dialog.inst ? (fresh ?? dialog.inst) : null;
   const gone = Boolean(dialog.inst && view && !fresh);
   const freshPreset = presetDialog.preset
@@ -60,7 +63,16 @@ export default function App() {
   const own = view?.instances.filter((i) => !i.preset) ?? [];
 
   return (
-    <div className="flex h-full flex-col">
+    <div className="relative isolate flex h-full flex-col">
+      {/* The Minecraft touch: a calm night landscape behind everything, dimmed for reading. */}
+      <img
+        src={night}
+        alt=""
+        aria-hidden
+        draggable={false}
+        className="pointer-events-none absolute inset-0 -z-10 h-full w-full select-none object-cover opacity-90"
+      />
+      <div className="pointer-events-none absolute inset-0 -z-10 bg-gradient-to-b from-bg-primary/25 via-bg-primary/45 to-bg-primary/85" />
       <TopBar
         view={view}
         onNew={() => setDialog({ open: true, inst: null })}
@@ -91,7 +103,7 @@ export default function App() {
           </div>
         )}
         {view && own.length > 0 && (
-          <div className="grid grid-cols-[repeat(auto-fill,minmax(280px,1fr))] gap-4">
+          <div className="grid grid-cols-[repeat(auto-fill,minmax(320px,1fr))] gap-4">
             {own.map((inst) => (
               <InstanceCard
                 key={inst.id}
@@ -109,7 +121,7 @@ export default function App() {
           <section className="mt-8 flex flex-col gap-3" aria-label="Multi-apertura">
             <div className="flex items-center justify-between gap-3">
               <div>
-                <h2 className="text-sm font-semibold">Multi-apertura</h2>
+                <h2 className="font-pixel text-lg font-bold tracking-wide">Multi-apertura</h2>
                 <p className="text-xs text-text-secondary">
                   Varios clientes de una, cada uno con su versión y su cuenta, acomodados en grilla.
                 </p>
@@ -135,7 +147,7 @@ export default function App() {
             )}
           </section>
         )}
-        {view && <OfficialClients clients={view.official} now={now} />}
+        {view && <OfficialClients clients={view.official} versions={view.versions} now={now} />}
       </main>
       <SettingsDialog
         open={settingsOpen}

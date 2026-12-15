@@ -3,6 +3,8 @@ import type { InstanceView, PresetView } from "../lib/api";
 import { formatBytes, formatRamMb, progressLabel, slotsSummary } from "../lib/format";
 import { useStore, type CardState, type PresetState } from "../store";
 import { Button, IconButton, StatusDot } from "./ui";
+import { presetBlock } from "../lib/blocks";
+import { BlockIcon } from "./BlockIcon";
 
 /** A client this long without a window is not just starting any more. */
 const NO_WINDOW_AFTER_S = 90;
@@ -44,9 +46,10 @@ export function PresetCard({
   const busy = state.busy !== undefined;
 
   return (
-    <article className="flex flex-col gap-3 rounded-card border border-border bg-card p-4">
-      <header className="flex items-start justify-between gap-2">
-        <div className="min-w-0">
+    <article className="flex flex-col gap-3 rounded-card border border-border bg-card/70 p-4 backdrop-blur-md">
+      <header className="flex items-start justify-between gap-3">
+        <BlockIcon src={presetBlock} />
+        <div className="min-w-0 flex-1">
           <h3 className="truncate text-sm font-semibold">{preset.name}</h3>
           <p className="mt-0.5 text-xs text-text-secondary">
             <span className="font-mono">{slotsSummary(preset.slots.map((s) => s.version))}</span>
@@ -84,7 +87,10 @@ export function PresetCard({
       </ul>
 
       {state.error && (
-        <div role="alert" className="flex items-start gap-2 rounded-btn border border-state-critical/40 bg-state-critical/5 p-2.5">
+        <div
+          role="alert"
+          className="flex items-start gap-2 rounded-btn border border-state-critical/40 bg-state-critical/5 p-2.5"
+        >
           <p className="flex-1 text-xs leading-relaxed text-state-critical">{state.error.message}</p>
           <button
             type="button"
@@ -105,7 +111,11 @@ export function PresetCard({
             onClick={() => void runPreset(preset.id)}
           >
             {state.busy === "running" || starting ? <Loader2 size={16} className="animate-spin" /> : <Play size={16} />}
-            {state.busy === "running" || starting ? "Abriendo..." : slotsOpen > 0 ? "Abrir los que faltan" : "Abrir todo"}
+            {state.busy === "running" || starting
+              ? "Abriendo..."
+              : slotsOpen > 0
+                ? "Abrir los que faltan"
+                : "Abrir todo"}
           </Button>
         )}
         {open > 0 && (
@@ -152,7 +162,14 @@ function SlotRow({
   } else if (client) {
     const stuck = !client.window && uptime > NO_WINDOW_AFTER_S;
     tone = client.level === "critical" ? "critical" : client.level === "warn" || stuck ? "warn" : "running";
-    status = row.card.phase === "stopping" ? "Cerrando" : !client.window ? (stuck ? "Sin ventana" : "Arrancando") : formatBytes(client.private_bytes);
+    status =
+      row.card.phase === "stopping"
+        ? "Cerrando"
+        : !client.window
+          ? stuck
+            ? "Sin ventana"
+            : "Arrancando"
+          : formatBytes(client.private_bytes);
   } else {
     status = "Cerrado";
   }
@@ -178,7 +195,11 @@ function SlotRow({
         ) : (
           client &&
           row.card.phase !== "stopping" && (
-            <IconButton label="Cerrar este cliente" className="h-6 w-6" onClick={() => void stop(row.id, false, client.pid)}>
+            <IconButton
+              label="Cerrar este cliente"
+              className="h-6 w-6"
+              onClick={() => void stop(row.id, false, client.pid)}
+            >
               <Square size={12} />
             </IconButton>
           )
