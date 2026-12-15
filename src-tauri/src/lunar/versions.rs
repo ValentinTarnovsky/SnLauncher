@@ -129,7 +129,12 @@ pub fn parse_metadata(text: &str) -> Option<Vec<Entry>> {
             let Some(module) = module else {
                 continue;
             };
-            if !crate::paths::valid_id(&sub.id.replace('.', "-")) {
+            // Version ids and majors name folders and files: only plain ones.
+            if !valid_version(&sub.id) || !valid_version(&major.id) {
+                continue;
+            }
+            // Without an asset index SnLauncher could not start it.
+            if sub.assets.is_none() && crate::lunar::install::known_asset_index(&sub.id).is_none() {
                 continue;
             }
             out.push(Entry {
@@ -163,8 +168,31 @@ pub fn entries() -> Vec<Entry> {
         .unwrap_or_else(builtin)
 }
 
+/// `1.21.11`, `26.4.1-rc-2`: starts with a digit, then letters, digits, `.`, `-` or `_`,
+/// never `..`; safe as a folder or file name.
+pub fn valid_version(v: &str) -> bool {
+    v.len() <= 32
+        && v.starts_with(|c: char| c.is_ascii_digit())
+        && !v.contains("..")
+        && !v.ends_with('.')
+        && v.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+}
+
 fn entry(version: &str) -> Option<Entry> {
     entry_in(&entries(), version)
+}
+
+/// One version as the list says now: a launch reads it once and uses only that, so a refresh
+/// in the middle never mixes two answers.
+pub fn lookup(version: &str) -> Option<Entry> {
+    entry(version)
+}
+
+impl Entry {
+    pub fn loader(&self) -> Loader {
+        loader_of(self)
+    }
 }
 
 fn entry_in(list: &[Entry], version: &str) -> Option<Entry> {
@@ -224,7 +252,7 @@ fn views_of(mut list: Vec<Entry>) -> Vec<VersionView> {
 pub fn profile_major(version: &str) -> String {
     entry(version)
         .map(|e| e.major)
-        .filter(|m| crate::paths::valid_id(&m.replace('.', "-")))
+        .filter(|m| valid_version(m))
         .unwrap_or_else(|| computed_major(version))
 }
 
@@ -311,9 +339,12 @@ mod tests {
         let list = parse_metadata(SAMPLE).unwrap();
         assert_eq!(
             list.len(),
-            4,
-            "a version with no module SnLauncher runs is left out"
+            3,
+            "left out: no module SnLauncher runs, and no asset index (26.4.1-rc-2)"
         );
+        assert!(valid_version("26.4.1-rc-2") && valid_version("1.21.11"));
+        assert!(!valid_version("..") && !valid_version("1/2") && !valid_version(".1"));
+        assert!(!valid_version("1..2") && !valid_version("26."));
         let e = |id: &str| list.iter().find(|x| x.id == id).unwrap().clone();
         assert_eq!(
             (e("26.3").major.as_str(), e("26.3").module.as_str()),
@@ -344,7 +375,7 @@ mod tests {
             "only what Lunar lists"
         );
         let ids: Vec<String> = views_of(list).into_iter().map(|v| v.id).collect();
-        assert_eq!(ids, ["26.4.1-rc-2", "26.3", "1.20.6", "1.8.9"]);
+        assert_eq!(ids, ["26.3", "1.20.6", "1.8.9"]);
         // The built-in list until Lunar's was read.
         assert_eq!(
             entry_in(&builtin(), "1.21.11").map(|e| e.module).as_deref(),

@@ -294,7 +294,7 @@ fn update_error(e: impl std::fmt::Display) -> UiError {
 #[tauri::command]
 pub async fn check_update(app: AppHandle) -> Res<Option<UpdateInfo>> {
     use tauri_plugin_updater::UpdaterExt;
-    if tauri::is_dev() {
+    if !installed_build() {
         return Ok(None);
     }
     let found = app
@@ -315,11 +315,26 @@ struct UpdateProgress {
     total: Option<u64>,
 }
 
+/// Only a copy the installer put on disk updates itself: the update IS that installer, so a
+/// portable copy (or a development build) would get a second, installed SnLauncher instead.
+/// The installer leaves its `uninstall.exe` next to the exe; the portable zip has none.
+fn installed_build() -> bool {
+    !tauri::is_dev()
+        && std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(|d| d.join("uninstall.exe").is_file()))
+            .unwrap_or(false)
+}
+
 /// Downloads the update, checks its signature, runs the installer and restarts SnLauncher.
-/// Open Minecraft clients keep running (they are separate processes).
+/// Open Minecraft clients keep running (they are separate processes). `false` when there is
+/// nothing to install (the release was withdrawn since the check, or this is no installed copy).
 #[tauri::command]
-pub async fn install_update(app: AppHandle) -> Res<()> {
+pub async fn install_update(app: AppHandle) -> Res<bool> {
     use tauri_plugin_updater::UpdaterExt;
+    if !installed_build() {
+        return Ok(false);
+    }
     let Some(update) = app
         .updater()
         .map_err(update_error)?
@@ -327,7 +342,7 @@ pub async fn install_update(app: AppHandle) -> Res<()> {
         .await
         .map_err(update_error)?
     else {
-        return Ok(());
+        return Ok(false);
     };
     let ui = app.clone();
     let mut done = 0u64;

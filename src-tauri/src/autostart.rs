@@ -4,8 +4,8 @@
 use std::io;
 use windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND;
 use windows_sys::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ, RegCloseKey, RegDeleteValueW,
-    RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+    HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
+    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
 };
 
 const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -19,7 +19,7 @@ struct Key(HKEY);
 
 impl Drop for Key {
     fn drop(&mut self) {
-        // SAFETY: opened by RegOpenKeyExW, closed once.
+        // SAFETY: opened by RegOpenKeyExW or RegCreateKeyExW, closed once.
         unsafe { RegCloseKey(self.0) };
     }
 }
@@ -28,6 +28,30 @@ fn open(access: u32) -> io::Result<Key> {
     let mut h: HKEY = std::ptr::null_mut();
     // SAFETY: valid key name and out pointer.
     let rc = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, wide(RUN).as_ptr(), 0, access, &mut h) };
+    if rc == 0 {
+        Ok(Key(h))
+    } else {
+        Err(io::Error::from_raw_os_error(rc as i32))
+    }
+}
+
+/// The `Run` key for writing, created if this profile has none yet.
+fn create() -> io::Result<Key> {
+    let mut h: HKEY = std::ptr::null_mut();
+    // SAFETY: valid key name and out pointer; no class, default security, no disposition.
+    let rc = unsafe {
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            wide(RUN).as_ptr(),
+            0,
+            std::ptr::null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE,
+            std::ptr::null(),
+            &mut h,
+            std::ptr::null_mut(),
+        )
+    };
     if rc == 0 {
         Ok(Key(h))
     } else {
@@ -81,9 +105,9 @@ pub fn read() -> Option<String> {
 
 /// Writes (`on`) or removes the value for `exe`. Removing a value that is not there is fine.
 pub fn set(on: bool, exe: &std::path::Path) -> io::Result<()> {
-    let key = open(KEY_SET_VALUE)?;
     let name = wide(VALUE);
     if on {
+        let key = create()?;
         let data = wide(&command(exe));
         // SAFETY: REG_SZ data including its terminating NUL, length in bytes.
         let rc = unsafe {
@@ -100,6 +124,12 @@ pub fn set(on: bool, exe: &std::path::Path) -> io::Result<()> {
             return Err(io::Error::from_raw_os_error(rc as i32));
         }
     } else {
+        let key = match open(KEY_SET_VALUE) {
+            Ok(key) => key,
+            // No Run key at all: no value to remove either.
+            Err(e) if e.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32) => return Ok(()),
+            Err(e) => return Err(e),
+        };
         // SAFETY: valid key and value name.
         let rc = unsafe { RegDeleteValueW(key.0, name.as_ptr()) };
         if rc != 0 && rc != ERROR_FILE_NOT_FOUND {

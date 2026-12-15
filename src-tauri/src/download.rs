@@ -625,19 +625,25 @@ pub async fn ensure_assets(
     http: &reqwest::Client,
     li: &LunarInstall,
     index: &crate::lunar::versions::AssetsRef,
+    version: &str,
     app_dir: &Path,
     on: &OnProgress,
 ) -> Result<String> {
-    crate::paths::check_id(&index.id.replace('.', "-"))?;
+    if !crate::lunar::versions::valid_version(&index.id) {
+        return Err(Error::Invalid(format!(
+            "Lunar nombró un índice de assets inválido: {:?}",
+            index.id
+        )));
+    }
     let want = index.sha1.to_lowercase();
     let file = li
         .assets_dir()
         .join("indexes")
         .join(format!("{}.json", index.id));
     let on_disk = std::fs::read(&file).ok();
-    let text = match on_disk.filter(|b| sha1_bytes(b) == want) {
-        Some(b) => String::from_utf8_lossy(&b).into_owned(),
-        None => {
+    let text = match on_disk {
+        Some(b) if sha1_bytes(&b) == want => String::from_utf8_lossy(&b).into_owned(),
+        on_disk => {
             if !assets_host_ok(&index.url) {
                 return Err(Error::Invalid(format!(
                     "El índice de assets {} viene de un lugar inesperado.",
@@ -649,20 +655,28 @@ pub async fn ensure_assets(
                 done: 0,
                 total: 0,
             });
-            let bytes = get_bytes(http, &index.url)
-                .await
-                .map_err(|_| Error::MissingFiles {
-                    version: index.id.clone(),
-                    missing: format!("índice de assets {}", index.id),
-                })?;
-            if sha1_bytes(&bytes) != want {
-                return Err(Error::Invalid(format!(
-                    "El índice de assets {} llegó dañado (sha1 distinto).",
-                    index.id
-                )));
+            match get_bytes(http, &index.url).await {
+                Ok(bytes) if sha1_bytes(&bytes) == want => {
+                    write_atomic(&file, &bytes)?;
+                    String::from_utf8_lossy(&bytes).into_owned()
+                }
+                Ok(_) => {
+                    return Err(Error::Invalid(format!(
+                        "El índice de assets {} llegó dañado (sha1 distinto).",
+                        index.id
+                    )));
+                }
+                // Offline with an older copy of the same index: good enough to play.
+                Err(_) => match on_disk {
+                    Some(b) => String::from_utf8_lossy(&b).into_owned(),
+                    None => {
+                        return Err(Error::MissingFiles {
+                            version: version.to_string(),
+                            missing: format!("índice de assets {}", index.id),
+                        });
+                    }
+                },
             }
-            write_atomic(&file, &bytes)?;
-            String::from_utf8_lossy(&bytes).into_owned()
         }
     };
     let wanted = missing_objects(&li.assets_dir().join("objects"), &text)?;
@@ -679,7 +693,11 @@ pub async fn ensure_assets(
         )
         .await;
         cache.save(&cache_file)?;
-        r?;
+        // Missing sounds or languages never keep the game from starting (offline, say): it
+        // plays without them and the next online start fills them in.
+        if let Err(e) = r {
+            eprintln!("assets for {version} incomplete: {e}");
+        }
     }
     Ok(index.id.clone())
 }

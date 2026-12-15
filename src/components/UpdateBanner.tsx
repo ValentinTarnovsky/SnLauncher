@@ -35,7 +35,11 @@ export function UpdateBanner() {
     setState("installing");
     setError(null);
     try {
-      await api.installUpdate();
+      // On success SnLauncher restarts; `false` means the release is gone, so is the banner.
+      if (!(await api.installUpdate())) {
+        setVersion(null);
+        setState("idle");
+      }
     } catch (e) {
       setError(asUiError(e).message);
       setState("idle");

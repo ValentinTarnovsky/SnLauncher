@@ -123,15 +123,24 @@ impl Service {
     }
 
     pub fn save_settings(&self, s: Settings) -> Result<Settings> {
+        // Bad values touch nothing: checked before the registry, and a failed write puts the
+        // registry back, so the setting and the Run value never disagree.
+        settings::validate(&s)?;
         let before = self.settings().start_with_windows;
-        if s.start_with_windows != before {
+        let toggled = s.start_with_windows != before;
+        if toggled {
             crate::autostart::apply(s.start_with_windows).map_err(|e| {
                 Error::Invalid(format!(
                     "Windows no dejó cambiar el arranque automático ({e})."
                 ))
             })?;
         }
-        settings::save(&self.app_dir, &s)?;
+        if let Err(e) = settings::save(&self.app_dir, &s) {
+            if toggled {
+                let _ = crate::autostart::apply(before);
+            }
+            return Err(e);
+        }
         *self.settings.lock().unwrap_or_else(|e| e.into_inner()) = s.clone();
         Ok(s)
     }

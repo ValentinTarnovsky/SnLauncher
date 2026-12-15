@@ -253,7 +253,8 @@ export const api = {
   /** A newer signed version on GitHub, or null (always null in a development build). */
   checkUpdate: () => invoke<{ version: string; notes: string | null } | null>("check_update"),
   /** Downloads, installs and restarts SnLauncher. */
-  installUpdate: () => invoke<void>("install_update"),
+  /** `false`: nothing to install any more (the release was withdrawn since the check). */
+  installUpdate: () => invoke<boolean>("install_update"),
   onUpdateProgress: (cb: (p: { done: number; total: number | null }) => void): Promise<UnlistenFn> =>
     listen<{ done: number; total: number | null }>("update-progress", (e) => cb(e.payload)),
   getSettings: () => invoke<Settings>("get_settings"),
