@@ -225,9 +225,80 @@ pub struct AccountView {
     pub expired: bool,
 }
 
+/// Hides session tokens in a line of game output, the same way wherever it is shown: any JWT,
+/// and the value of an access token field or argument (`--accessToken X`, `accessToken=X`,
+/// `"accessToken": "X"`, `access_token`).
+pub fn redact(line: &str) -> String {
+    let word =
+        |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+' | '/' | '~');
+    let mut out = String::with_capacity(line.len());
+    let mut hide_next = false;
+    let mut rest = line;
+    while !rest.is_empty() {
+        let is_word = rest.starts_with(word);
+        let end = rest
+            .find(|c: char| word(c) != is_word)
+            .unwrap_or(rest.len());
+        let (run, tail) = rest.split_at(end);
+        rest = tail;
+        if !is_word {
+            out.push_str(run);
+            continue;
+        }
+        let jwt = run.len() > 40 && run.starts_with("eyJ") && run.matches('.').count() >= 2;
+        if hide_next || jwt {
+            out.push_str("<redacted>");
+            hide_next = false;
+            continue;
+        }
+        out.push_str(run);
+        let key = run.trim_start_matches('-').to_ascii_lowercase();
+        hide_next = key == "accesstoken" || key == "access_token";
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tokens_are_hidden_in_every_shape() {
+        let jwt = format!("eyJhbGciOiJIUzI1NiJ9.{}.sig_-x", "a".repeat(60));
+        for (input, want) in [
+            (
+                format!("[12:00] --accessToken {jwt} --uuid 123"),
+                "[12:00] --accessToken <redacted> --uuid 123".to_string(),
+            ),
+            (
+                format!("{{\"token\":\"{jwt}\"}}"),
+                "{\"token\":\"<redacted>\"}".to_string(),
+            ),
+            (format!("a\t{jwt}\tb"), "a\t<redacted>\tb".to_string()),
+            (
+                "--accessToken opaque-value-1 --x".into(),
+                "--accessToken <redacted> --x".into(),
+            ),
+            (
+                "accessToken=abc123&y=1".into(),
+                "accessToken=<redacted>&y=1".into(),
+            ),
+            (
+                "{\"accessToken\": \"abc.def\", \"n\": 1}".into(),
+                "{\"accessToken\": \"<redacted>\", \"n\": 1}".into(),
+            ),
+            (
+                "access_token: zzz".into(),
+                "access_token: <redacted>".into(),
+            ),
+            (
+                "plain line, nothing here".into(),
+                "plain line, nothing here".into(),
+            ),
+        ] {
+            assert_eq!(redact(&input), want);
+        }
+    }
 
     #[test]
     fn response_round_trip_omits_empty_fields() {

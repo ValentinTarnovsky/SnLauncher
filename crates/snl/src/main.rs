@@ -131,7 +131,8 @@ fn main() -> ExitCode {
         let Some(path) = result["path"].as_str() else {
             return ExitCode::FAILURE;
         };
-        return output::follow(std::path::Path::new(path), json_out);
+        let from = result["end"].as_u64().unwrap_or(0);
+        return output::follow(std::path::Path::new(path), from, json_out);
     }
     let needs_force = result["outcome"] == "no_window"
         || result["outcome"] == "refused"

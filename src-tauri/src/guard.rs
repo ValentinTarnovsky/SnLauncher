@@ -85,6 +85,10 @@ pub struct Alert {
     pub system_pct: u8,
     /// Raised by the PC's memory rather than this client's own size.
     pub because_system: bool,
+    /// The client it is about: a restart never touches another one started since.
+    pub pid: u32,
+    #[serde(skip)]
+    pub created: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -147,6 +151,8 @@ pub fn step_client(
             xmx_mb: t.xmx_mb,
             system_pct,
             because_system: false,
+            pid: t.pid,
+            created: t.created,
         }));
     }
     if g.reminder_hours > 0 {
@@ -218,6 +224,8 @@ pub fn step_system(
             xmx_mb: t.xmx_mb,
             system_pct: pct,
             because_system: true,
+            pid: t.pid,
+            created: t.created,
         }));
     }
     out
@@ -237,6 +245,8 @@ pub fn ended(t: &Tracked, report: &str) -> Option<Action> {
             xmx_mb: t.xmx_mb,
             system_pct: 0,
             because_system: false,
+            pid: t.pid,
+            created: t.created,
         })
     })
 }
@@ -246,6 +256,8 @@ pub struct State {
     pub clients: HashMap<(u32, u64), Tracked>,
     pub system: SystemState,
     pub alert: Option<Alert>,
+    /// Cap closures waiting for the popup: each is told once, so none is dropped.
+    queue: std::collections::VecDeque<Alert>,
     next_id: u64,
 }
 
@@ -259,6 +271,7 @@ impl Default for State {
                 popped: false,
             },
             alert: None,
+            queue: std::collections::VecDeque::new(),
             next_id: 1,
         }
     }
@@ -266,8 +279,10 @@ impl Default for State {
 
 impl State {
     /// One tick over the clients running now (`running`: instance id -> client; `names`:
-    /// instance id -> name). Returns the actions to carry out; a popup is only returned when
-    /// no other alert is waiting, and then becomes the current alert.
+    /// instance id -> name). `report` is asked about a tracked client missing from `running`:
+    /// `None` while it is not certainly gone (the list is best effort), else what it left
+    /// behind. Returns the actions to carry out; a popup is only returned when no other alert
+    /// is waiting, and then becomes the current alert.
     #[allow(clippy::too_many_arguments)]
     pub fn tick(
         &mut self,
@@ -275,7 +290,7 @@ impl State {
         running: &HashMap<String, Running>,
         names: &HashMap<String, String>,
         private: &dyn Fn(u32) -> u64,
-        report: &dyn Fn(&Tracked) -> String,
+        report: &dyn Fn(&Tracked) -> Option<String>,
         commit: Option<(u64, u64)>,
         now: Instant,
         now_unix: u64,
@@ -290,8 +305,11 @@ impl State {
             .copied()
             .collect();
         for k in gone {
+            let Some(left) = self.clients.get(&k).and_then(report) else {
+                continue;
+            };
             if let Some(t) = self.clients.remove(&k)
-                && let Some(a) = ended(&t, &report(&t))
+                && let Some(a) = ended(&t, &left)
             {
                 actions.push(Action::Notify {
                     title: format!("{} se cerró por el tope de memoria", t.name),
@@ -319,6 +337,10 @@ impl State {
                     last_reminder: None,
                     job: Job::open(r.pid, r.created),
                 });
+            // The cap is set right after the start: a first look may come before it.
+            if t.job.is_none() {
+                t.job = Job::open(r.pid, r.created);
+            }
             t.private_bytes = private(r.pid);
             let level = client_level(g, t.private_bytes, t.xmx_mb);
             actions.extend(step_client(g, t, level, now, now_unix, pct));
@@ -328,24 +350,57 @@ impl State {
             let level = system_level(g, pct);
             actions.extend(step_system(&mut self.system, level, pct, now, biggest));
         }
-        // Only one popup at a time; the others come back on later ticks.
+        self.deliver(actions)
+    }
+
+    /// Only one popup at a time. A critical one comes back on a later tick; a cap closure
+    /// waits in the queue, and replaces a critical alert about the very client it ended.
+    fn deliver(&mut self, actions: Vec<Action>) -> Vec<Action> {
         let mut out = Vec::new();
         for a in actions {
             match a {
-                Action::Popup(mut alert) => {
-                    if self.alert.is_some() {
-                        continue;
+                Action::Popup(alert) if alert.kind == "capped" => {
+                    let stale = self.alert.as_ref().is_some_and(|cur| {
+                        cur.kind == "critical"
+                            && (cur.pid, cur.created) == (alert.pid, alert.created)
+                    });
+                    if stale {
+                        self.alert = None;
                     }
-                    alert.id = self.next_id;
-                    self.next_id += 1;
-                    self.mark_popped(&alert);
-                    self.alert = Some(alert.clone());
-                    out.push(Action::Popup(alert));
+                    self.queue.push_back(alert);
+                }
+                Action::Popup(alert) => {
+                    if self.alert.is_none() {
+                        out.push(Action::Popup(self.show(alert)));
+                    }
                 }
                 n => out.push(n),
             }
         }
+        if self.alert.is_none()
+            && let Some(next) = self.queue.pop_front()
+        {
+            out.push(Action::Popup(self.show(next)));
+        }
         out
+    }
+
+    fn show(&mut self, mut alert: Alert) -> Alert {
+        alert.id = self.next_id;
+        self.next_id += 1;
+        self.mark_popped(&alert);
+        self.alert = Some(alert.clone());
+        alert
+    }
+
+    /// The popup window closed without an answer (its X, or it could not open): a critical
+    /// alert comes back after the snooze, the others are done.
+    pub fn closed(&mut self, now: Instant) {
+        if let Some(a) = self.alert.take()
+            && a.kind == "critical"
+        {
+            self.quiet(&a, SNOOZE, now);
+        }
     }
 
     fn mark_popped(&mut self, alert: &Alert) {
@@ -401,8 +456,8 @@ mod tests {
         GuardSettings::default()
     }
 
-    fn no_report(_: &Tracked) -> String {
-        String::new()
+    fn no_report(_: &Tracked) -> Option<String> {
+        Some(String::new())
     }
 
     fn running(pid: u32, xmx: u32) -> Running {
@@ -641,9 +696,110 @@ mod tests {
             xmx_mb: None,
             system_pct: 0,
             because_system: false,
+            pid: 1,
+            created: 2,
         });
         assert!(st.answer(a.id + 1).is_none());
         assert_eq!(st.answer(a.id).map(|x| x.kind), Some("needs_force"));
         assert!(st.alert.is_none());
+    }
+
+    fn alert(kind: &'static str, pid: u32) -> Alert {
+        Alert {
+            id: 0,
+            kind,
+            instance_id: format!("i{pid}"),
+            instance_name: format!("I{pid}"),
+            private_bytes: 0,
+            xmx_mb: None,
+            system_pct: 0,
+            because_system: false,
+            pid,
+            created: u64::from(pid) * 10,
+        }
+    }
+
+    fn kinds(a: &[Action]) -> Vec<(&'static str, u32)> {
+        a.iter()
+            .filter_map(|a| match a {
+                Action::Popup(x) => Some((x.kind, x.pid)),
+                Action::Notify { .. } => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn cap_closures_wait_their_turn_and_replace_their_own_warning() {
+        let mut st = State::default();
+        let first = st.deliver(vec![Action::Popup(alert("critical", 1))]);
+        assert_eq!(kinds(&first), [("critical", 1)]);
+        // Two clients hit their caps in one tick while another client's popup shows.
+        let out = st.deliver(vec![
+            Action::Popup(alert("capped", 2)),
+            Action::Popup(alert("capped", 3)),
+            Action::Popup(alert("critical", 4)),
+        ]);
+        assert!(kinds(&out).is_empty(), "the current popup stays");
+        let id = st.alert.as_ref().unwrap().id;
+        st.answer(id);
+        assert_eq!(kinds(&st.deliver(Vec::new())), [("capped", 2)]);
+        let id = st.alert.as_ref().unwrap().id;
+        st.answer(id);
+        assert_eq!(kinds(&st.deliver(Vec::new())), [("capped", 3)]);
+
+        // The client a critical popup is about ends at its cap: the cap news replaces it.
+        let mut st = State::default();
+        st.deliver(vec![Action::Popup(alert("critical", 5))]);
+        let out = st.deliver(vec![Action::Popup(alert("capped", 5))]);
+        assert_eq!(kinds(&out), [("capped", 5)]);
+    }
+
+    #[test]
+    fn closing_the_popup_snoozes_a_critical_alert_and_ends_the_rest() {
+        let g = g();
+        let names = HashMap::from([("i".to_string(), "I".to_string())]);
+        let run = HashMap::from([("i".to_string(), running(7, 2048))]);
+        let big = |_: u32| 12 * 1024 * MB;
+        let t0 = Instant::now();
+        let mut st = State::default();
+        let a = st.tick(&g, &run, &names, &big, &no_report, None, t0, 0);
+        assert_eq!(kinds(&a), [("critical", 7)]);
+        st.closed(t0);
+        assert!(st.alert.is_none());
+        let a = st.tick(
+            &g,
+            &run,
+            &names,
+            &big,
+            &no_report,
+            None,
+            t0 + Duration::from_secs(60),
+            0,
+        );
+        assert!(kinds(&a).is_empty(), "snoozed");
+        let a = st.tick(&g, &run, &names, &big, &no_report, None, t0 + SNOOZE, 0);
+        assert_eq!(kinds(&a), [("critical", 7)]);
+
+        st.alert = None;
+        st.raise(alert("needs_force", 7));
+        st.closed(t0);
+        assert!(st.alert.is_none());
+    }
+
+    #[test]
+    fn a_client_missing_from_one_list_is_kept_until_it_is_surely_gone() {
+        let g = g();
+        let names = HashMap::new();
+        let run = HashMap::from([("i".to_string(), running(7, 2048))]);
+        let small = |_: u32| MB;
+        let t0 = Instant::now();
+        let mut st = State::default();
+        st.tick(&g, &run, &names, &small, &no_report, None, t0, 0);
+        assert_eq!(st.clients.len(), 1);
+        let unsure = |_: &Tracked| None;
+        st.tick(&g, &HashMap::new(), &names, &small, &unsure, None, t0, 0);
+        assert_eq!(st.clients.len(), 1, "the list failed, the client lives on");
+        st.tick(&g, &HashMap::new(), &names, &small, &no_report, None, t0, 0);
+        assert!(st.clients.is_empty());
     }
 }

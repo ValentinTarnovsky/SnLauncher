@@ -236,11 +236,11 @@ pub fn log_lines(v: &Value) {
     }
 }
 
-/// Prints what is appended to `path` until interrupted (Ctrl+C), like `tail -f`. Tokens are
-/// hidden the same way the app hides them.
-pub fn follow(path: &std::path::Path, json: bool) -> std::process::ExitCode {
+/// Prints what is appended to `path` from byte `from` on until interrupted (Ctrl+C), like
+/// `tail -f`. Tokens are hidden the same way the app hides them.
+pub fn follow(path: &std::path::Path, from: u64, json: bool) -> std::process::ExitCode {
     use std::io::{Read, Seek, SeekFrom};
-    let mut pos = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let mut pos = from;
     let mut pending = String::new();
     loop {
         std::thread::sleep(std::time::Duration::from_millis(500));
@@ -262,7 +262,7 @@ pub fn follow(path: &std::path::Path, json: bool) -> std::process::ExitCode {
         pending.push_str(&String::from_utf8_lossy(&buf));
         while let Some(i) = pending.find('\n') {
             let line: String = pending.drain(..=i).collect();
-            let line = redact(line.trim_end_matches(['\r', '\n']));
+            let line = snl_protocol::redact(line.trim_end_matches(['\r', '\n']));
             if json {
                 println!("{}", serde_json::json!({ "line": line }));
             } else {
@@ -270,21 +270,6 @@ pub fn follow(path: &std::path::Path, json: bool) -> std::process::ExitCode {
             }
         }
     }
-}
-
-/// Hides anything that looks like a session token (a JWT).
-fn redact(line: &str) -> String {
-    line.split(' ')
-        .map(|w| {
-            let core = w.trim_matches('"');
-            if core.len() > 60 && core.starts_with("ey") && core.matches('.').count() >= 2 {
-                "<redacted>"
-            } else {
-                w
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
 }
 
 /// `v.instance` is the resolved id, safe to paste into the suggested command.

@@ -33,7 +33,10 @@ pub fn validate(s: &Settings) -> Result<()> {
     {
         return bad("Los márgenes de memoria tienen que estar entre 0,5 y 64 GB.");
     }
-    if g.warn_over_mb >= g.critical_over_mb || g.critical_over_mb >= g.cap_over_mb {
+    // The cap only counts when it is on.
+    if g.warn_over_mb >= g.critical_over_mb
+        || (g.cap_enabled && g.critical_over_mb >= g.cap_over_mb)
+    {
         return bad("El aviso tiene que ser menor que el nivel crítico, y ese menor que el tope.");
     }
     if !(50..=99).contains(&g.system_warn_pct)
@@ -67,6 +70,12 @@ mod tests {
         let mut bad = Settings::default();
         bad.guard.system_warn_pct = 95;
         assert!(save(d.path(), &bad).is_err());
+        // Past the cap only counts while the cap is on.
+        let mut off = Settings::default();
+        off.guard.critical_over_mb = off.guard.cap_over_mb + 1024;
+        assert!(save(d.path(), &off).is_err());
+        off.guard.cap_enabled = false;
+        save(d.path(), &off).unwrap();
 
         // A file with an older shape keeps its values and fills the rest.
         std::fs::write(d.path().join(FILE), r#"{"close_to_tray": false}"#).unwrap();

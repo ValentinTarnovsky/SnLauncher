@@ -141,6 +141,17 @@ pub(crate) async fn launch_with_events(
             .map_err(UiError::from)
     })
     .await;
+    if let Ok(Started {
+        cap_failed: Some(why),
+        ..
+    }) = &result
+    {
+        appwin::notify(
+            app,
+            "Este cliente no tiene tope de memoria",
+            &format!("Windows no dejó ponerle el tope ({why}). Los avisos del guardián siguen."),
+        );
+    }
     let _ = app.emit(
         "launch-finished",
         FinishedEvent {
@@ -209,7 +220,8 @@ pub async fn save_settings(svc: Svc<'_>, settings: Settings) -> Res<Settings> {
 /// What a restart came to.
 #[derive(Debug, Serialize)]
 pub struct Restarted {
-    /// `restarted`, or `needs_force` when the client did not close on its own.
+    /// `restarted`; `needs_force` when the client did not close on its own; `replaced` when
+    /// the client meant is gone and another one of the instance runs (left alone).
     pub outcome: &'static str,
     pub pid: Option<u32>,
     pub account: Option<String>,
@@ -222,14 +234,20 @@ pub(crate) async fn restart_with_events(
     svc: Arc<Service>,
     id: String,
     force: bool,
+    expected: Option<(u32, Option<u64>)>,
     sink: Option<Box<dyn Fn(Progress) + Send + Sync>>,
 ) -> Res<Restarted> {
     let s = svc.clone();
     let close_id = id.clone();
-    let wait = blocking(move || Ok(s.close_and_wait(&close_id, force)?)).await?;
-    if wait == CloseWait::NeedsForce {
+    let wait = blocking(move || Ok(s.close_and_wait(&close_id, force, expected)?)).await?;
+    let outcome = match wait {
+        CloseWait::Closed => None,
+        CloseWait::NeedsForce => Some("needs_force"),
+        CloseWait::Replaced => Some("replaced"),
+    };
+    if let Some(outcome) = outcome {
         return Ok(Restarted {
-            outcome: "needs_force",
+            outcome,
             pid: None,
             account: None,
         });
@@ -242,14 +260,17 @@ pub(crate) async fn restart_with_events(
     })
 }
 
+/// `pid`: the client the window meant; another one started since is never touched.
 #[tauri::command]
 pub async fn restart_instance(
     app: AppHandle,
     svc: Svc<'_>,
     id: String,
     force: bool,
+    pid: Option<u32>,
 ) -> Res<Restarted> {
-    restart_with_events(&app, svc.inner().clone(), id, force, None).await
+    let expected = pid.map(|p| (p, None));
+    restart_with_events(&app, svc.inner().clone(), id, force, expected, None).await
 }
 
 #[tauri::command]
@@ -263,10 +284,11 @@ pub async fn guard_alert(svc: Svc<'_>) -> Res<Option<guard::Alert>> {
 pub async fn guard_action(app: AppHandle, svc: Svc<'_>, id: u64, action: String) -> Res<()> {
     let s = svc.inner().clone();
     let alert = s.guard.lock().unwrap_or_else(|e| e.into_inner()).answer(id);
-    appwin::close_guard(&app);
+    // An answer to an older alert leaves the popup alone: it shows a newer one.
     let Some(alert) = alert else {
         return Ok(());
     };
+    appwin::close_guard(&app);
     let now = std::time::Instant::now();
     match action.as_str() {
         "snooze" => {
@@ -291,7 +313,8 @@ pub async fn guard_action(app: AppHandle, svc: Svc<'_>, id: u64, action: String)
                         .await
                         .map(|_| None)
                 } else {
-                    restart_with_events(&app, s.clone(), id, force, None)
+                    let expected = Some((alert.pid, Some(alert.created)));
+                    restart_with_events(&app, s.clone(), id, force, expected, None)
                         .await
                         .map(|r| (r.outcome == "needs_force").then_some(()))
                 };

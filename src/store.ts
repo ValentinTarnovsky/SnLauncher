@@ -35,7 +35,7 @@ interface Store {
   refresh: () => Promise<void>;
   launch: (id: string) => Promise<void>;
   stop: (id: string, force: boolean, pid: number) => Promise<void>;
-  restart: (id: string, force: boolean) => Promise<void>;
+  restart: (id: string, force: boolean, pid?: number) => Promise<void>;
   /** Creates (no target) or edits an instance; throws the UiError for the dialog to show. */
   save: (draft: InstanceDraft, target?: { id: string; uid: string }) => Promise<void>;
   remove: (id: string, uid: string) => Promise<void>;
@@ -119,11 +119,16 @@ export const useStore = create<Store>((set, get) => {
       await get().refresh();
     },
 
-    restart: async (id, force) => {
+    restart: async (id, force, pid) => {
       patch(id, { phase: "restarting", error: undefined, restartNeedsForce: false, noWindow: false });
       try {
-        const r = await api.restartInstance(id, force);
-        patch(id, { phase: "idle", progress: undefined, restartNeedsForce: r.outcome === "needs_force" });
+        const r = await api.restartInstance(id, force, pid);
+        patch(id, {
+          phase: "idle",
+          progress: undefined,
+          restartNeedsForce: r.outcome === "needs_force",
+          stopPid: r.outcome === "needs_force" ? pid : undefined,
+        });
       } catch (e) {
         patch(id, { phase: "idle", progress: undefined, error: asUiError(e) });
       }

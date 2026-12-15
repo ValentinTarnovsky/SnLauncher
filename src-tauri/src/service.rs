@@ -36,6 +36,9 @@ pub enum CloseWait {
     /// It did not close on its own (no window, refused, or still open after the wait): only a
     /// forced close ends it.
     NeedsForce,
+    /// The client the caller meant is gone and another one of the instance runs now: left
+    /// alone.
+    Replaced,
 }
 
 /// How long a restart waits for Minecraft to save and close before asking to force it.
@@ -219,12 +222,23 @@ impl Service {
 
     /// Closes the instance's client for a restart and waits until it is gone: asks it to close
     /// and gives Minecraft up to 30 s to save; with `force`, ends whatever is still running.
-    /// Blocking.
-    pub fn close_and_wait(&self, id: &str, force: bool) -> Result<CloseWait> {
+    /// `expected`: the client the caller meant (pid, and its start time when known); when
+    /// another one runs now it is left alone. Blocking.
+    pub fn close_and_wait(
+        &self,
+        id: &str,
+        force: bool,
+        expected: Option<(u32, Option<u64>)>,
+    ) -> Result<CloseWait> {
         crate::paths::check_id(id)?;
         let Some((pid, created)) = runner::running_client(&self.app_dir, id) else {
             return Ok(CloseWait::Closed);
         };
+        if let Some((want_pid, want_created)) = expected
+            && (want_pid != pid || want_created.is_some_and(|c| c != created))
+        {
+            return Ok(CloseWait::Replaced);
+        }
         let gone = |limit: std::time::Duration| {
             let end = std::time::Instant::now() + limit;
             while std::time::Instant::now() < end {
@@ -251,8 +265,10 @@ impl Service {
         }
     }
 
-    /// The last `tail` lines of the instance's game output, and the file they come from.
-    pub fn logs(&self, id: &str, tail: usize) -> Result<(PathBuf, Vec<String>)> {
+    /// The last `tail` lines of the instance's game output (tokens hidden), the file they come
+    /// from and the byte offset they end at, where following it goes on. Reads at most the
+    /// last 2 MB, however big the file is.
+    pub fn logs(&self, id: &str, tail: usize) -> Result<Logs> {
         let inst = instances::get(&self.app_dir, id)?;
         let file = self
             .app_dir
@@ -260,14 +276,16 @@ impl Service {
             .join(&inst.id)
             .join("logs")
             .join("stdout.log");
-        let text = match std::fs::read(&file) {
-            Ok(b) => String::from_utf8_lossy(&b).into_owned(),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        let (lines, end) = match std::fs::File::open(&file) {
+            Ok(f) => last_lines(f, tail, 2 * 1024 * 1024)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Vec::new(), 0),
             Err(e) => return Err(e.into()),
         };
-        let lines: Vec<&str> = text.lines().collect();
-        let from = lines.len().saturating_sub(tail);
-        Ok((file, lines[from..].iter().map(|l| redact(l)).collect()))
+        Ok(Logs {
+            path: file,
+            lines: lines.iter().map(|l| snl_protocol::redact(l)).collect(),
+            end,
+        })
     }
 
     /// One guardian tick: measures and returns what to tell the user.
@@ -284,13 +302,32 @@ impl Service {
         let private = |pid: u32| procs::query(pid).map(|p| p.private_bytes).unwrap_or(0);
         let logs = self.app_dir.join("instances");
         let report = |t: &guard::Tracked| {
-            let dir = logs.join(&t.instance_id).join("logs");
-            let head = |p: PathBuf, n: usize| {
-                std::fs::read(p)
-                    .map(|b| String::from_utf8_lossy(&b[..b.len().min(n)]).into_owned())
-                    .unwrap_or_default()
-            };
-            head(dir.join(format!("hs_err_pid{}.log", t.pid)), 4096)
+            if procs::state(t.pid, t.created) != procs::State::Gone {
+                return None;
+            }
+            // Its crash report, if it wrote one: a report older than the client is from an
+            // earlier process that had the same PID.
+            let file = logs
+                .join(&t.instance_id)
+                .join("logs")
+                .join(format!("hs_err_pid{}.log", t.pid));
+            let fresh = std::fs::metadata(&file)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
+                .is_some_and(|m| m.as_secs() + 2 >= t.started_unix);
+            if !fresh {
+                return Some(String::new());
+            }
+            let head = std::fs::File::open(&file).and_then(|f| {
+                use std::io::Read;
+                let mut b = Vec::new();
+                f.take(4096).read_to_end(&mut b).map(|_| b)
+            });
+            Some(
+                head.map(|b| String::from_utf8_lossy(&b).into_owned())
+                    .unwrap_or_default(),
+            )
         };
         let now_unix = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -375,20 +412,57 @@ fn memory_view(g: &snl_protocol::GuardSettings) -> MemoryView {
 }
 
 /// A log line with anything that looks like a session token hidden.
-fn redact(line: &str) -> String {
-    let mut out = String::with_capacity(line.len());
-    for word in line.split_inclusive(|c: char| c.is_whitespace() || c == '"') {
-        let core = word.trim_end_matches(|c: char| c.is_whitespace() || c == '"');
-        let looks_like_jwt =
-            core.len() > 60 && core.starts_with("ey") && core.matches('.').count() >= 2;
-        if looks_like_jwt {
-            out.push_str("<redacted>");
-            out.push_str(&word[core.len()..]);
-        } else {
-            out.push_str(word);
-        }
-    }
-    out
+/// What `Service::logs` read.
+#[derive(Debug, Serialize)]
+pub struct Logs {
+    pub path: PathBuf,
+    pub lines: Vec<String>,
+    /// Byte offset the lines end at: the last complete line, so a half-written one is read
+    /// again by whoever follows the file from here.
+    pub end: u64,
+}
+
+/// The last `n` complete lines of `f`, reading at most its last `max` bytes, and the offset
+/// right after the last of them.
+fn last_lines(mut f: std::fs::File, n: usize, max: u64) -> Result<(Vec<String>, u64)> {
+    use std::io::{Read, Seek, SeekFrom};
+    let len = f.metadata()?.len();
+    let from = len.saturating_sub(max);
+    f.seek(SeekFrom::Start(from))?;
+    let mut buf = Vec::with_capacity((len - from) as usize);
+    f.take(len - from).read_to_end(&mut buf)?;
+    // Only complete lines: up to the last newline, and from the first one when the read
+    // started in the middle of the file.
+    let Some(last_nl) = buf.iter().rposition(|&b| b == b'\n') else {
+        return Ok((Vec::new(), from));
+    };
+    let start = if from == 0 {
+        0
+    } else {
+        buf.iter()
+            .position(|&b| b == b'\n')
+            .map_or(last_nl + 1, |i| i + 1)
+    };
+    let end = from + last_nl as u64 + 1;
+    let body = if start <= last_nl {
+        &buf[start..last_nl]
+    } else {
+        &[][..]
+    };
+    let text = String::from_utf8_lossy(body);
+    let all: Vec<&str> = if start <= last_nl {
+        text.split('\n').collect()
+    } else {
+        Vec::new()
+    };
+    let skip = all.len().saturating_sub(n);
+    Ok((
+        all[skip..]
+            .iter()
+            .map(|l| l.trim_end_matches('\r').to_string())
+            .collect(),
+        end,
+    ))
 }
 
 fn total_ram_mb() -> u64 {
@@ -438,18 +512,21 @@ mod tests {
     }
 
     #[test]
-    fn tokens_never_leave_through_logs() {
-        let jwt = format!(
-            "eyJhbGciOi{}.eyJzdWIiOi{}.sig{}",
-            "a".repeat(30),
-            "b".repeat(30),
-            "c".repeat(10)
-        );
-        let line = format!("[12:00] --accessToken {jwt} --uuid 123");
-        let out = redact(&line);
-        assert!(!out.contains(&jwt));
-        assert_eq!(out, "[12:00] --accessToken <redacted> --uuid 123");
-        assert_eq!(redact("plain line"), "plain line");
+    fn log_tails_are_bounded_and_end_at_a_whole_line() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("stdout.log");
+        std::fs::write(&f, "one\r\ntwo\nthree\nhalf").unwrap();
+        let open = || std::fs::File::open(&f).unwrap();
+        let (lines, end) = last_lines(open(), 2, 1 << 20).unwrap();
+        assert_eq!(lines, ["two", "three"]);
+        assert_eq!(end, 15, "right after three's newline");
+        assert_eq!(last_lines(open(), 0, 1 << 20).unwrap().0.len(), 0);
+        // A read that starts mid-file drops the line it cut.
+        assert_eq!(last_lines(open(), 10, 16).unwrap().0, ["two", "three"]);
+        assert_eq!(last_lines(open(), 10, 12).unwrap().0, ["three"]);
+        assert_eq!(last_lines(open(), 10, 7).unwrap().0, Vec::<String>::new());
+        std::fs::write(&f, "").unwrap();
+        assert_eq!(last_lines(open(), 5, 100).unwrap(), (Vec::new(), 0));
     }
 
     #[test]

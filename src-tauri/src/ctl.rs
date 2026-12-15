@@ -138,10 +138,7 @@ async fn handle(
                 Ok(id) => {
                     let s = svc.clone();
                     match tauri::async_runtime::spawn_blocking(move || s.logs(&id, tail)).await {
-                        Ok(Ok((path, lines))) => Response::ok(serde_json::json!({
-                            "path": path,
-                            "lines": lines,
-                        })),
+                        Ok(Ok(logs)) => Response::ok(serde_json::json!(logs)),
                         Ok(Err(e)) => Response::err(e.to_string()),
                         Err(e) => Response::err(e.to_string()),
                     }
@@ -199,7 +196,7 @@ async fn launch<W: AsyncWriteExt + Unpin>(
             None => launch_with_events(&app, svc, task_id, Some(sink))
                 .await
                 .map(|s| (Some(s.pid), Some(s.account), "started")),
-            Some(force) => restart_with_events(&app, svc, task_id, force, Some(sink))
+            Some(force) => restart_with_events(&app, svc, task_id, force, None, Some(sink))
                 .await
                 .map(|r| (r.pid, r.account, r.outcome)),
         }

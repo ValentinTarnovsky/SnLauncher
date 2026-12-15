@@ -154,10 +154,11 @@ export const api = {
     invoke<StopOutcome>("stop_instance", { id, force, pid }),
   openOfficialLauncher: () => invoke<void>("open_official_launcher"),
   openInstanceFolder: (id: string) => invoke<void>("open_instance_folder", { id }),
-  restartInstance: (id: string, force: boolean) =>
-    invoke<{ outcome: "restarted" | "needs_force"; pid: number | null; account: string | null }>(
+  /** `pid`: the client meant; another one started since is left alone ("replaced"). */
+  restartInstance: (id: string, force: boolean, pid?: number) =>
+    invoke<{ outcome: "restarted" | "needs_force" | "replaced"; pid: number | null; account: string | null }>(
       "restart_instance",
-      { id, force },
+      { id, force, pid: pid ?? null },
     ),
   getSettings: () => invoke<Settings>("get_settings"),
   saveSettings: (settings: Settings) => invoke<Settings>("save_settings", { settings }),

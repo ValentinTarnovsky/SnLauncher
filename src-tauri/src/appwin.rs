@@ -40,7 +40,7 @@ pub fn open_guard(app: &AppHandle) {
         let _ = w.set_focus();
         return;
     }
-    let _ = WebviewWindowBuilder::new(app, GUARD, WebviewUrl::App("index.html#guard".into()))
+    let built = WebviewWindowBuilder::new(app, GUARD, WebviewUrl::App("index.html#guard".into()))
         .title("SnLauncher - Memoria")
         .inner_size(460.0, 280.0)
         .resizable(false)
@@ -51,11 +51,37 @@ pub fn open_guard(app: &AppHandle) {
         .center()
         .focused(true)
         .build();
+    match built {
+        // Its X (or Alt+F4) closes it without an answer: the alert must not stay pending, or
+        // no other popup could ever show.
+        Ok(w) => {
+            let handle = app.clone();
+            w.on_window_event(move |e| {
+                if let tauri::WindowEvent::CloseRequested { .. } = e {
+                    guard_closed(&handle);
+                }
+            });
+        }
+        Err(e) => {
+            eprintln!("guard popup not created: {e}");
+            guard_closed(app);
+        }
+    }
 }
 
+fn guard_closed(app: &AppHandle) {
+    if let Some(svc) = app.try_state::<std::sync::Arc<crate::service::Service>>() {
+        svc.guard
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .closed(std::time::Instant::now());
+    }
+}
+
+/// Closes the popup after an answer (not a close request, so the answer stands).
 pub fn close_guard(app: &AppHandle) {
     if let Some(w) = app.get_webview_window(GUARD) {
-        let _ = w.close();
+        let _ = w.destroy();
     }
 }
 

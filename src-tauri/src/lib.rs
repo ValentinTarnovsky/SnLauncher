@@ -97,7 +97,18 @@ pub fn run() {
         ])
         .build(tauri::generate_context!())
         .expect("error while building SnLauncher");
+    // The window that closed last: closing the guardian's popup never quits SnLauncher (it
+    // may be the only window of one started hidden, with a restart still on its way).
+    let mut last_closed = String::new();
     app.run(move |app, event| match event {
+        tauri::RunEvent::WindowEvent {
+            label,
+            event: tauri::WindowEvent::Destroyed,
+            ..
+        } => last_closed = label,
+        tauri::RunEvent::ExitRequested {
+            code: None, api, ..
+        } if last_closed == appwin::GUARD => api.prevent_exit(),
         // The last window closed (not "Salir" from the tray): keep watching from the tray.
         tauri::RunEvent::ExitRequested {
             code: None, api, ..

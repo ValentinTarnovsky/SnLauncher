@@ -102,7 +102,8 @@ impl Job {
         let n = name(pid, created);
         // SAFETY: NUL-terminated name.
         let h = unsafe { OpenJobObjectW(JOB_QUERY, 0, n.as_ptr()) };
-        (!h.is_null()).then_some(Self(h))
+        // Built only for a real handle: dropping a wrapper closes what it holds.
+        if h.is_null() { None } else { Some(Self(h)) }
     }
 
     /// (highest commit any process of the job reached, its per-process limit).
