@@ -57,6 +57,12 @@ pub struct Instance {
     /// Unix seconds; keeps the home screen in creation order.
     #[serde(default)]
     pub created_at: u64,
+    /// Server to join right away.
+    #[serde(default)]
+    pub server: Option<String>,
+    /// The preset that manages this instance, when it is one of a preset's clients.
+    #[serde(default)]
+    pub preset: Option<String>,
 }
 
 fn default_width() -> u32 {
@@ -129,6 +135,13 @@ pub fn validate(d: &InstanceDraft, total_ram_mb: u64) -> Result<()> {
         return Err(Error::Invalid(
             "El tamaño de ventana tiene que estar entre 640x360 y 7680x4320.".into(),
         ));
+    }
+    if let Some(server) = d.server.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        && !valid_server(server)
+    {
+        return Err(Error::Invalid(format!(
+            "{server} no es un server válido: usá host o host:puerto."
+        )));
     }
     if let Some(acc) = &d.account {
         if !d.isolated {
@@ -230,6 +243,27 @@ fn apply(inst: &mut Instance, d: &InstanceDraft) {
     inst.account = if d.isolated { d.account.clone() } else { None };
     inst.width = d.width;
     inst.height = d.height;
+    inst.server = d
+        .server
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+}
+
+/// `host` or `host:port` with a sensible host and a port from 1 to 65535.
+pub fn valid_server(s: &str) -> bool {
+    let (host, port) = match s.rsplit_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (s, None),
+    };
+    let host_ok = !host.is_empty()
+        && host.len() <= 253
+        && host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_');
+    let port_ok = port.is_none_or(|p| p.parse::<u16>().is_ok_and(|n| n > 0));
+    host_ok && port_ok
 }
 
 pub fn create(app_dir: &Path, d: &InstanceDraft, total_ram_mb: u64) -> Result<Instance> {
@@ -247,6 +281,8 @@ pub fn create(app_dir: &Path, d: &InstanceDraft, total_ram_mb: u64) -> Result<In
         width: DEFAULT_WIDTH,
         height: DEFAULT_HEIGHT,
         created_at: now(),
+        server: None,
+        preset: None,
     };
     apply(&mut inst, d);
     if let Err(e) = save(app_dir, &inst) {
@@ -284,6 +320,7 @@ pub fn update(
     validate(d, total_ram_mb)?;
     let _w = write_lock(app_dir)?;
     let mut inst = get_same(app_dir, id, uid)?;
+    refuse_managed(&inst)?;
     if inst.uid.is_empty() {
         inst.uid = new_uid();
     }
@@ -301,8 +338,74 @@ pub fn delete(
     remove: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
     let _w = write_lock(app_dir)?;
-    get_same(app_dir, id, uid)?;
+    refuse_managed(&get_same(app_dir, id, uid)?)?;
     remove()
+}
+
+/// A preset's client is changed and deleted through its preset only.
+fn refuse_managed(inst: &Instance) -> Result<()> {
+    match &inst.preset {
+        Some(p) => Err(Error::Invalid(format!(
+            "{} es un cliente del preset {p}: cambialo desde el preset.",
+            inst.name
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// Deletes one of a preset's clients (when its preset drops it or is deleted).
+pub fn delete_managed(
+    app_dir: &Path,
+    inst: &Instance,
+    remove: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let _w = write_lock(app_dir)?;
+    let now = get_same(app_dir, &inst.id, &inst.uid)?;
+    if now.preset.is_none() {
+        return Err(Error::Invalid(format!("{} no es de un preset.", inst.name)));
+    }
+    remove()
+}
+
+/// Creates or updates instance `id` as one of preset `preset`'s clients (a fixed id, so the
+/// same slot keeps its folder, logs and in-game options from one run to the next).
+pub fn upsert_managed(
+    app_dir: &Path,
+    id: &str,
+    preset: &str,
+    d: &InstanceDraft,
+    total_ram_mb: u64,
+) -> Result<Instance> {
+    validate(d, total_ram_mb)?;
+    let _w = write_lock(app_dir)?;
+    let mut inst = match get(app_dir, id) {
+        Ok(inst) if inst.preset.as_deref() == Some(preset) => inst,
+        Ok(_) => {
+            return Err(Error::Invalid(format!(
+                "Ya existe una instancia {id} que no es de este preset."
+            )));
+        }
+        Err(_) => Instance {
+            uid: new_uid(),
+            id: check_id(id)?.to_string(),
+            name: String::new(),
+            version: String::new(),
+            ram_mb: 0,
+            isolated: true,
+            account: None,
+            width: DEFAULT_WIDTH,
+            height: DEFAULT_HEIGHT,
+            created_at: now(),
+            server: None,
+            preset: Some(preset.to_string()),
+        },
+    };
+    if inst.uid.is_empty() {
+        inst.uid = new_uid();
+    }
+    apply(&mut inst, d);
+    save(app_dir, &inst)?;
+    Ok(inst)
 }
 
 /// The default RAM within what the PC allows.
@@ -336,6 +439,8 @@ pub fn ensure_default(app_dir: &Path, total_ram_mb: u64) -> Result<()> {
             width: DEFAULT_WIDTH,
             height: DEFAULT_HEIGHT,
             created_at: now(),
+            server: None,
+            preset: None,
         },
     )
 }
@@ -353,6 +458,7 @@ mod tests {
             account: None,
             width: 1280,
             height: 720,
+            server: None,
         }
     }
 

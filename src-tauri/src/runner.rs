@@ -69,6 +69,8 @@ pub struct Request<'a> {
     pub config: Option<&'a Path>,
     /// Hard cap on the client's commit, in MB (see `job`); `None` leaves it uncapped.
     pub memory_cap_mb: Option<u64>,
+    /// Server to join on start.
+    pub server: Option<&'a str>,
 }
 
 #[derive(Debug, Clone)]
@@ -339,6 +341,7 @@ pub async fn launch(ctx: &Ctx, req: &Request<'_>) -> Result<Started> {
         width: req.width,
         height: req.height,
         ipc_port,
+        server: req.server,
     });
 
     let stdout_log = inst_dir.join("logs").join("stdout.log");

@@ -8,11 +8,16 @@ use crate::instances::{self, Instance};
 use crate::lunar::accounts::{self, Accounts};
 use crate::lunar::install::{self, LunarInstall};
 use crate::lunar::versions;
+use crate::presets::{self, Preset};
 use crate::procs;
 use crate::runner::{self, Ctx, Request, Started};
 use crate::settings::{self, Settings};
+use crate::window;
 use serde::Serialize;
-use snl_protocol::{AppView, ClientView, InstanceDraft, InstanceView, LunarView, MemoryView};
+use snl_protocol::{
+    AppView, ClientView, InstanceDraft, InstanceView, LunarView, MemoryView, PresetDraft,
+    PresetView,
+};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -132,6 +137,10 @@ impl Service {
             instances,
             total_ram_mb: self.total_ram_mb,
             memory: memory_view(&g),
+            presets: presets::list(&self.app_dir)
+                .iter()
+                .map(Preset::view)
+                .collect(),
         }
     }
 
@@ -170,6 +179,105 @@ impl Service {
         })
     }
 
+    pub fn create_preset(&self, d: &PresetDraft) -> Result<PresetView> {
+        Ok(presets::create(&self.app_dir, d, self.total_ram_mb)?.view())
+    }
+
+    pub fn update_preset(&self, id: &str, uid: &str, d: &PresetDraft) -> Result<PresetView> {
+        Ok(presets::update(&self.app_dir, id, uid, d, self.total_ram_mb)?.view())
+    }
+
+    /// Deletes the preset and its clients' folders; refused while one of them is open.
+    pub fn delete_preset(&self, id: &str, uid: &str) -> Result<()> {
+        presets::delete(&self.app_dir, id, uid, |inst| self.remove_managed(inst))
+    }
+
+    fn remove_managed(&self, inst: &Instance) -> Result<()> {
+        instances::delete_managed(&self.app_dir, inst, || {
+            runner::remove_instance(&self.app_dir, &inst.id)
+        })
+    }
+
+    /// The preset `wanted` (id or name) with its clients' instances made and up to date, and
+    /// the ids to start, in slot order.
+    pub fn prepare_preset(&self, wanted: &str) -> Result<(Preset, Vec<String>)> {
+        let p = presets::find(&self.app_dir, wanted)?;
+        let ids = presets::materialize(&self.app_dir, &p, self.total_ram_mb, |inst| {
+            self.remove_managed(inst)
+        })?;
+        Ok((p, ids))
+    }
+
+    pub fn find_preset(&self, wanted: &str) -> Result<Preset> {
+        presets::find(&self.app_dir, wanted)
+    }
+
+    /// Asks every open client of the preset to close (or ends them, with `force`).
+    pub fn stop_preset(&self, wanted: &str, force: bool) -> Result<Vec<(String, StopOutcome)>> {
+        let p = presets::find(&self.app_dir, wanted)?;
+        presets::managed(&self.app_dir, &p.id)
+            .into_iter()
+            .map(|i| Ok((i.id.clone(), self.stop(&i.id, force, None)?)))
+            .collect()
+    }
+
+    /// Puts the preset's client windows in a grid on the main screen, slot by slot, as they
+    /// show up, for up to `wait`: a window Minecraft moves again right after showing it is
+    /// placed again. `starting`: whether a slot's launch is still on its way, worth waiting
+    /// for. Returns how many windows ended in place. Blocking.
+    pub fn arrange(
+        &self,
+        p: &Preset,
+        wait: std::time::Duration,
+        starting: &dyn Fn(&str) -> bool,
+    ) -> usize {
+        let cells = window::grid(p.slots.len(), window::work_area());
+        let ids: Vec<String> = (1..=p.slots.len()).map(|n| p.instance_id(n)).collect();
+        let end = std::time::Instant::now() + wait;
+        // Polls in a row that each window was already where it belongs.
+        let mut settled = vec![0u8; ids.len()];
+        loop {
+            let running = procs::running_instances(&self.app_dir);
+            let mut all = true;
+            for (k, id) in ids.iter().enumerate() {
+                let Some(r) = running.get(id) else {
+                    continue;
+                };
+                if window::is_at(r.pid, cells[k]) {
+                    settled[k] = settled[k].saturating_add(1);
+                } else {
+                    settled[k] = 0;
+                    window::place(r.pid, cells[k]);
+                }
+                all &= settled[k] >= 3;
+            }
+            let pending = ids
+                .iter()
+                .any(|id| !running.contains_key(id) && starting(id));
+            if (all && !pending) || std::time::Instant::now() >= end {
+                return settled.iter().filter(|&&s| s > 0).count();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+        }
+    }
+
+    /// Gives each open client's window its `SN · name · version` title back.
+    pub fn retitle(&self) {
+        let running = procs::running_instances(&self.app_dir);
+        if running.is_empty() {
+            return;
+        }
+        let names: HashMap<String, String> = instances::list(&self.app_dir)
+            .into_iter()
+            .map(|i| (i.id, i.name))
+            .collect();
+        for (id, r) in &running {
+            if let (Some(name), Some(version)) = (names.get(id), &r.version) {
+                window::retitle(r.pid, &window::title(name, version));
+            }
+        }
+    }
+
     pub async fn launch(&self, id: &str, on_progress: OnProgress) -> Result<Started> {
         let inst = instances::get(&self.app_dir, id)?;
         let ctx = self.ctx()?;
@@ -189,6 +297,7 @@ impl Service {
                 on_progress,
                 config: Some(&instances::config_file(&self.app_dir, &inst.id)?),
                 memory_cap_mb,
+                server: inst.server.as_deref(),
             },
         )
         .await
@@ -394,6 +503,8 @@ fn view(
         account: inst.account,
         width: inst.width,
         height: inst.height,
+        server: inst.server,
+        preset: inst.preset,
         clients,
     }
 }
@@ -548,6 +659,7 @@ mod tests {
             account: None,
             width: 854,
             height: 480,
+            server: None,
         };
         let created = s.create(&draft).unwrap();
         assert_eq!(created.id, "test");

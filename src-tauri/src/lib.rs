@@ -15,12 +15,14 @@ pub mod lock;
 pub mod lunar;
 pub mod natives;
 pub mod paths;
+pub mod presets;
 pub mod procs;
 pub mod runner;
 pub mod service;
 pub mod settings;
 pub mod signature;
 pub mod store;
+pub mod window;
 
 /// Started by `snl` or at Windows startup: tray only, no window.
 pub const HIDDEN_ARG: &str = "--hidden";
@@ -68,6 +70,7 @@ pub fn run() {
             std::thread::spawn(move || {
                 loop {
                     std::thread::sleep(guard::TICK);
+                    guard_service.retitle();
                     for action in guard_service.guard_tick() {
                         match action {
                             guard::Action::Notify { title, body } => {

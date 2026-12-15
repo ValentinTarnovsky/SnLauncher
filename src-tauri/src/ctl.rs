@@ -400,6 +400,8 @@ mod tests {
             width: 1280,
             height: 720,
             created_at: 0,
+            server: None,
+            preset: None,
         };
         let list = [
             inst("test-gens", "Test Gens"),
