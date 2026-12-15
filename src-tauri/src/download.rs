@@ -609,6 +609,135 @@ async fn fetch_one(
     Ok((w.path.clone(), w.sha1.clone(), st))
 }
 
+/// Hosts the asset index and objects may come from (Mojang's).
+fn assets_host_ok(url: &str) -> bool {
+    url.starts_with("https://piston-meta.mojang.com/")
+        || url.starts_with("https://launchermeta.mojang.com/")
+}
+
+const ASSET_OBJECTS: &str = "https://resources.download.minecraft.net";
+
+/// Makes sure a version's asset index and its objects (sounds, languages) are in Lunar's shared
+/// assets folder, downloading what is missing with SHA-1 checks; Lunar's official launcher uses
+/// the same files. Returns the index id for `--assetIndex`. Offline, an index already on disk
+/// is enough.
+pub async fn ensure_assets(
+    http: &reqwest::Client,
+    li: &LunarInstall,
+    index: &crate::lunar::versions::AssetsRef,
+    version: &str,
+    app_dir: &Path,
+    on: &OnProgress,
+) -> Result<String> {
+    if !crate::lunar::versions::valid_version(&index.id) {
+        return Err(Error::Invalid(format!(
+            "Lunar nombró un índice de assets inválido: {:?}",
+            index.id
+        )));
+    }
+    let want = index.sha1.to_lowercase();
+    let file = li
+        .assets_dir()
+        .join("indexes")
+        .join(format!("{}.json", index.id));
+    let on_disk = std::fs::read(&file).ok();
+    let text = match on_disk {
+        Some(b) if sha1_bytes(&b) == want => String::from_utf8_lossy(&b).into_owned(),
+        on_disk => {
+            if !assets_host_ok(&index.url) {
+                return Err(Error::Invalid(format!(
+                    "El índice de assets {} viene de un lugar inesperado.",
+                    index.id
+                )));
+            }
+            on(Progress {
+                stage: "Bajando el índice de assets",
+                done: 0,
+                total: 0,
+            });
+            match get_bytes(http, &index.url).await {
+                Ok(bytes) if sha1_bytes(&bytes) == want => {
+                    write_atomic(&file, &bytes)?;
+                    String::from_utf8_lossy(&bytes).into_owned()
+                }
+                Ok(_) => {
+                    return Err(Error::Invalid(format!(
+                        "El índice de assets {} llegó dañado (sha1 distinto).",
+                        index.id
+                    )));
+                }
+                // Offline with an older copy of the same index: good enough to play.
+                Err(_) => match on_disk {
+                    Some(b) => String::from_utf8_lossy(&b).into_owned(),
+                    None => {
+                        return Err(Error::MissingFiles {
+                            version: version.to_string(),
+                            missing: format!("índice de assets {}", index.id),
+                        });
+                    }
+                },
+            }
+        }
+    };
+    let wanted = missing_objects(&li.assets_dir().join("objects"), &text)?;
+    if !wanted.is_empty() {
+        let cache_file = app_dir.join("cache").join("sha1-cache.json");
+        let mut cache = HashCache::load(&cache_file);
+        let r = fetch_all(
+            http,
+            &mut cache,
+            wanted,
+            "Bajando sonidos e idiomas",
+            on,
+            None,
+        )
+        .await;
+        cache.save(&cache_file)?;
+        // Missing sounds or languages never keep the game from starting (offline, say): it
+        // plays without them and the next online start fills them in.
+        if let Err(e) = r {
+            eprintln!("assets for {version} incomplete: {e}");
+        }
+    }
+    Ok(index.id.clone())
+}
+
+/// The objects an asset index lists that are not on disk with their size (a present object is
+/// named by its hash, so its size is enough to trust it).
+fn missing_objects(objects_dir: &Path, index_json: &str) -> Result<Vec<Wanted>> {
+    let doc: serde_json::Value = serde_json::from_str(index_json)?;
+    let Some(objects) = doc.get("objects").and_then(|o| o.as_object()) else {
+        return Ok(Vec::new());
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for o in objects.values() {
+        let (Some(hash), size) = (
+            o.get("hash").and_then(|h| h.as_str()),
+            o.get("size").and_then(|s| s.as_u64()),
+        ) else {
+            continue;
+        };
+        let hash = hash.to_lowercase();
+        if hash.len() != 40
+            || !hash.chars().all(|c| c.is_ascii_hexdigit())
+            || !seen.insert(hash.clone())
+        {
+            continue;
+        }
+        let path = objects_dir.join(&hash[..2]).join(&hash);
+        let ok = std::fs::metadata(&path).is_ok_and(|m| size.is_none_or(|s| m.len() == s));
+        if !ok {
+            out.push(Wanted {
+                url: format!("{ASSET_OBJECTS}/{}/{hash}", &hash[..2]),
+                sha1: hash,
+                path,
+            });
+        }
+    }
+    Ok(out)
+}
+
 fn file_label(p: &Path) -> String {
     p.file_name()
         .map(|n| n.to_string_lossy().to_string())
@@ -860,6 +989,38 @@ mod tests {
             HashCache::load(&saved).sha1_of(&f).unwrap(),
             "2aae6c35c94fcfb415dbe95f408b9ce91ee846ed"
         );
+    }
+
+    #[test]
+    fn only_missing_asset_objects_are_wanted() {
+        let d = tempfile::tempdir().unwrap();
+        let objects = d.path().join("objects");
+        let have = "aa".repeat(20);
+        let short = "bb".repeat(20);
+        let gone = "cc".repeat(20);
+        std::fs::create_dir_all(objects.join("aa")).unwrap();
+        std::fs::write(objects.join("aa").join(&have), b"12345").unwrap();
+        std::fs::create_dir_all(objects.join("bb")).unwrap();
+        std::fs::write(objects.join("bb").join(&short), b"1").unwrap();
+        let index = format!(
+            r#"{{"objects":{{"a.ogg":{{"hash":"{have}","size":5}},"b.ogg":{{"hash":"{short}","size":9}},
+            "c.json":{{"hash":"{gone}","size":3}},"dup.json":{{"hash":"{gone}","size":3}},
+            "bad":{{"hash":"../../x","size":1}}}}}}"#
+        );
+        let w = missing_objects(&objects, &index).unwrap();
+        let mut hashes: Vec<&str> = w.iter().map(|x| x.sha1.as_str()).collect();
+        hashes.sort_unstable();
+        assert_eq!(hashes, [short.as_str(), gone.as_str()]);
+        let c = w.iter().find(|x| x.sha1 == gone).unwrap();
+        assert_eq!(
+            c.url,
+            format!("https://resources.download.minecraft.net/cc/{gone}")
+        );
+        assert_eq!(c.path, objects.join("cc").join(&gone));
+        assert!(assets_host_ok(
+            "https://piston-meta.mojang.com/v1/packages/x/29.json"
+        ));
+        assert!(!assets_host_ok("https://evil.example/29.json"));
     }
 
     #[test]

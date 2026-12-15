@@ -1,6 +1,9 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "bundle": {
-    "externalBin": ["binaries/snl"]
+    "externalBin": [
+      "binaries/snl"
+    ],
+    "createUpdaterArtifacts": true
   }
 }

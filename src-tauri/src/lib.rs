@@ -1,6 +1,7 @@
 //! SnLauncher core: launches Lunar Client's Minecraft without the official launcher.
 
 mod appwin;
+mod autostart;
 mod cli_install;
 mod commands;
 mod ctl;
@@ -35,6 +36,7 @@ pub fn run() {
     let app_dir = snl_protocol::app_data_dir()
         .unwrap_or_else(|| std::path::PathBuf::from(snl_protocol::APP_DIR_NAME));
     let cli_dir = app_dir.clone();
+    let versions_dir = app_dir.clone();
     let service = std::sync::Arc::new(service::Service::new(app_dir));
     let ctl_service = service.clone();
     let guard_service = service.clone();
@@ -50,6 +52,7 @@ pub fn run() {
         }))
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(service)
         .setup(move |app| {
             // Packaged builds (installer, portable zip) ship snl.exe next to the app: put it on
@@ -65,6 +68,22 @@ pub fn run() {
             match ctl::start(app.handle().clone(), ctl_service) {
                 Ok(path) => *runtime_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(path),
                 Err(e) => eprintln!("snl control pipe unavailable: {e}"),
+            }
+            // Lunar's version list: now, then every 6 hours (a failure keeps the saved one).
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    let id = lunar::install::LunarInstall::detect()
+                        .map(|li| li.installation_id())
+                        .unwrap_or_else(|| uuid::Uuid::nil().to_string());
+                    if let Err(e) = lunar::versions::refresh(&versions_dir, &id).await {
+                        eprintln!("version list not refreshed: {e}");
+                    }
+                    tokio::time::sleep(std::time::Duration::from_secs(6 * 3600)).await;
+                }
+            });
+            // Arrancar con Windows follows the setting, and the exe's current folder.
+            if let Err(e) = autostart::apply(guard_service.settings().start_with_windows) {
+                eprintln!("start with Windows not applied: {e}");
             }
             appwin::tray(app.handle())?;
             if !hidden {
@@ -116,6 +135,8 @@ pub fn run() {
             commands::set_mod,
             commands::add_mods,
             commands::open_mods_folder,
+            commands::check_update,
+            commands::install_update,
         ])
         .build(tauri::generate_context!())
         .expect("error while building SnLauncher");
@@ -173,10 +194,28 @@ pub fn run() {
     });
 }
 
+/// A copy the installer put on disk (it leaves its `uninstall.exe` next to the exe; the portable
+/// zip has none). Only such a copy updates itself or owns "Arrancar con Windows": a portable or
+/// development copy shares the settings, and would otherwise take them over.
+pub fn installed_build() -> bool {
+    !tauri::is_dev()
+        && std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(|d| d.join("uninstall.exe").is_file()))
+            .unwrap_or(false)
+}
+
 /// Run by the uninstaller (`snlauncher.exe --uninstall-cli`): takes `snl` off the PATH when
 /// this installation put it there.
 pub fn uninstall_cli() {
     if let Some(dir) = snl_protocol::app_data_dir() {
         cli_install::remove(&dir);
+    }
+    // Arrancar con Windows: only the value this installation wrote (the app puts it back on
+    // its next start if it is only being updated).
+    if let Ok(exe) = std::env::current_exe()
+        && autostart::read() == Some(autostart::command(&exe))
+    {
+        let _ = autostart::set(false, &exe);
     }
 }

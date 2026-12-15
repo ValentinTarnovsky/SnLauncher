@@ -137,6 +137,12 @@ export function SettingsDialog({ open, onClose }: { open: boolean; onClose: () =
             label="Al cerrar, quedar en la bandeja"
             description="Sigue vigilando la memoria sin ventana abierta. Para salir del todo: clic derecho en el ícono, Salir."
           />
+          <Toggle
+            checked={s.start_with_windows}
+            onChange={(start_with_windows) => setS({ ...s, start_with_windows })}
+            label="Arrancar con Windows"
+            description="Abre SnLauncher en la bandeja al iniciar sesión, así el guardián vigila desde el principio."
+          />
           <AgentSkills open={open} />
         </div>
       ) : (

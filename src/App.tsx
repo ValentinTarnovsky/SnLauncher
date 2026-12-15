@@ -8,6 +8,7 @@ import { PresetCard } from "./components/PresetCard";
 import { PresetDialog } from "./components/PresetDialog";
 import { SettingsDialog } from "./components/SettingsDialog";
 import { TopBar } from "./components/TopBar";
+import { UpdateBanner } from "./components/UpdateBanner";
 import { Button } from "./components/ui";
 import { api, type InstanceView, type PresetView } from "./lib/api";
 import { useStore } from "./store";
@@ -61,6 +62,7 @@ export default function App() {
   return (
     <div className="flex h-full flex-col">
       <TopBar view={view} onNew={() => setDialog({ open: true, inst: null })} onSettings={() => setSettingsOpen(true)} />
+      <UpdateBanner />
       <main className="min-h-0 flex-1 overflow-y-auto px-6 py-5">
         {loadError && (
           <p role="alert" className="mb-4 text-sm text-state-critical">

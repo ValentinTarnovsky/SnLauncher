@@ -191,9 +191,10 @@ export function PresetDialog({
           {draft.slots.map((s, k) => (
             <div key={s.key || `new-${k}`} className="flex items-center gap-2">
               <span className="w-4 shrink-0 text-right font-mono text-xs text-text-secondary">{k + 1}</span>
+              <div className="min-w-0 flex-[1.2]">
               <select
                 aria-label={`Versión del cliente ${k + 1}`}
-                className={`${inputClass} min-w-0 flex-[1.2]`}
+                className={inputClass}
                 value={s.version}
                 onChange={(e) => setSlot(k, { version: e.target.value })}
               >
@@ -203,9 +204,11 @@ export function PresetDialog({
                   </option>
                 ))}
               </select>
+              </div>
+              <div className="min-w-0 flex-1">
               <select
                 aria-label={`Cuenta del cliente ${k + 1}`}
-                className={`${inputClass} min-w-0 flex-1`}
+                className={inputClass}
                 value={s.account ?? ""}
                 onChange={(e) => setSlot(k, { account: e.target.value || null })}
               >
@@ -220,9 +223,11 @@ export function PresetDialog({
                   <option value={s.account}>{s.account} (no está en Lunar)</option>
                 )}
               </select>
+              </div>
+              <div className="w-24 shrink-0">
               <select
                 aria-label={`RAM del cliente ${k + 1}`}
-                className={`${inputClass} w-24 shrink-0`}
+                className={inputClass}
                 value={s.ram_mb}
                 onChange={(e) => setSlot(k, { ram_mb: Number(e.target.value) })}
               >
@@ -235,6 +240,7 @@ export function PresetDialog({
                     </option>
                   ))}
               </select>
+              </div>
               <button
                 type="button"
                 aria-label={`Quitar el cliente ${k + 1}`}

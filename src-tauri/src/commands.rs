@@ -276,6 +276,109 @@ pub async fn open_mods_folder(svc: Svc<'_>, id: String) -> Res<()> {
     })
 }
 
+/// A newer SnLauncher on GitHub, signed with the release key.
+#[derive(Debug, Serialize)]
+pub struct UpdateInfo {
+    pub version: String,
+    pub notes: Option<String>,
+}
+
+fn update_error(e: impl std::fmt::Display) -> UiError {
+    UiError {
+        code: "error",
+        message: format!("No pude buscar actualizaciones: {e}"),
+    }
+}
+
+/// `None` when this is the newest version (and always in a development build).
+#[tauri::command]
+pub async fn check_update(app: AppHandle) -> Res<Option<UpdateInfo>> {
+    if !installed_build() {
+        return Ok(None);
+    }
+    let found = find_update(&app).await?;
+    Ok(found.map(|u| UpdateInfo {
+        version: u.version.clone(),
+        notes: u.body.clone(),
+    }))
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct UpdateProgress {
+    done: u64,
+    total: Option<u64>,
+}
+
+/// Only a copy the installer put on disk updates itself: the update IS that installer, so a
+/// portable copy (or a development build) would get a second, installed SnLauncher instead.
+use crate::installed_build;
+
+/// One update at a time, across windows (closing to the tray drops the window, not the work).
+static UPDATING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// GitHub's answer to "is there a new version?" and the whole installer download, bounded:
+/// a stalled connection ends in an error the banner shows, never in a button stuck forever.
+const CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const DOWNLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+
+async fn find_update(app: &AppHandle) -> Res<Option<tauri_plugin_updater::Update>> {
+    use tauri_plugin_updater::UpdaterExt;
+    let updater = app
+        .updater_builder()
+        .timeout(DOWNLOAD_TIMEOUT)
+        .build()
+        .map_err(update_error)?;
+    tokio::time::timeout(CHECK_TIMEOUT, updater.check())
+        .await
+        .map_err(|_| update_error("GitHub no respondió a tiempo"))?
+        .map_err(update_error)
+}
+
+/// Downloads the update, checks its signature, runs the installer and restarts SnLauncher.
+/// Open Minecraft clients keep running (they are separate processes). `false` when there is
+/// nothing to install (the release was withdrawn since the check, or this is no installed copy).
+#[tauri::command]
+pub async fn install_update(app: AppHandle) -> Res<bool> {
+    use std::sync::atomic::Ordering;
+    if !installed_build() {
+        return Ok(false);
+    }
+    if UPDATING.swap(true, Ordering::SeqCst) {
+        return Err(UiError {
+            code: "error",
+            message:
+                "La actualización ya se está bajando: SnLauncher se reinicia solo al terminar."
+                    .into(),
+        });
+    }
+    struct Done;
+    impl Drop for Done {
+        fn drop(&mut self) {
+            UPDATING.store(false, Ordering::SeqCst);
+        }
+    }
+    let _done = Done;
+    let Some(update) = find_update(&app).await? else {
+        return Ok(false);
+    };
+    let ui = app.clone();
+    let mut done = 0u64;
+    update
+        .download_and_install(
+            move |chunk, total| {
+                done += chunk as u64;
+                let _ = ui.emit("update-progress", UpdateProgress { done, total });
+            },
+            || {},
+        )
+        .await
+        .map_err(|e| UiError {
+            code: "error",
+            message: format!("No pude instalar la actualización: {e}"),
+        })?;
+    app.restart();
+}
+
 #[tauri::command]
 pub async fn skill_status() -> Res<Vec<crate::skill::Status>> {
     Ok(crate::skill::status(env!("CARGO_PKG_VERSION")))

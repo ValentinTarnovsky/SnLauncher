@@ -212,8 +212,18 @@ pub fn sweep_trash(app_dir: &Path) {
 pub async fn launch(ctx: &Ctx, req: &Request<'_>) -> Result<Started> {
     let li = &ctx.install;
     let instance_id = req.instance_id;
-    let loader =
-        versions::loader(req.version).ok_or_else(|| Error::UnknownVersion(req.version.into()))?;
+    // First start, list not here yet: wait for it a little (the built-in fallback lacks the
+    // asset index of versions Lunar never ran on this PC).
+    if !versions::has_live() {
+        let id = li.installation_id();
+        let wait = std::time::Duration::from_secs(15);
+        let _ = tokio::time::timeout(wait, versions::refresh(&ctx.app_dir, &id)).await;
+    }
+    // The version as Lunar's list says now, read once: a refresh during this launch never
+    // mixes two answers (loader, module, folder and assets all come from here).
+    let entry =
+        versions::lookup(req.version).ok_or_else(|| Error::UnknownVersion(req.version.into()))?;
+    let loader = entry.loader();
     if req.account.is_some() && !req.isolated {
         return Err(Error::Invalid(
             "Para elegir una cuenta la instancia tiene que tener carpeta propia; en las carpetas de Lunar el juego usa la cuenta activa de Lunar.".into(),
@@ -246,7 +256,11 @@ pub async fn launch(ctx: &Ctx, req: &Request<'_>) -> Result<Started> {
     };
 
     let cache_dir = ctx.app_dir.join("cache");
-    let major = versions::profile_major(req.version);
+    let major = if versions::valid_version(&entry.major) {
+        entry.major.clone()
+    } else {
+        versions::profile_major(req.version)
+    };
     let installation_id = li.installation_id();
 
     let (meta, natives_dir, data_dir, build_dir, fabric_loader, asset_index) = {
@@ -254,7 +268,7 @@ pub async fn launch(ctx: &Ctx, req: &Request<'_>) -> Result<Started> {
         let fetched = api::fetch(
             &ctx.http,
             req.version,
-            loader.module(),
+            &entry.module,
             &installation_id,
             &cache_dir,
         )
@@ -281,7 +295,36 @@ pub async fn launch(ctx: &Ctx, req: &Request<'_>) -> Result<Started> {
             Loader::Fabric => Some(fabric_loader(ctx, &fetched.meta, req.version, &major).await?),
             Loader::OptiFine => None,
         };
-        let asset_index = li.asset_index(req.version)?;
+        // Lunar's list names the index (and where to get it); the built-in list only knows
+        // the ones measured, which must already be on disk.
+        // Online, the index the list names; offline (an older answer from the cache), the one
+        // that worked with that answer, so a list refreshed meanwhile never breaks it.
+        let remembered = cache_dir.join(format!("assets-{}-{}.json", req.version, entry.module));
+        let index = if fetched.live {
+            entry.assets.clone()
+        } else {
+            std::fs::read_to_string(&remembered)
+                .ok()
+                .and_then(|t| serde_json::from_str(&t).ok())
+                .or_else(|| entry.assets.clone())
+        };
+        let asset_index = match &index {
+            Some(index) => {
+                download::ensure_assets(
+                    &ctx.http,
+                    li,
+                    index,
+                    req.version,
+                    &ctx.app_dir,
+                    &req.on_progress,
+                )
+                .await?
+            }
+            None => li.asset_index(req.version)?,
+        };
+        if let Some(index) = &index {
+            let _ = download::write_atomic(&remembered, serde_json::to_string(index)?.as_bytes());
+        }
         // Only now, with every file, the loader and the assets in place, does this answer
         // become the offline fallback.
         fetched.remember(req.version, &cache_dir)?;

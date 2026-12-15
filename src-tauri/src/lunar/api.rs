@@ -106,13 +106,20 @@ pub async fn fetch(
     let (text, live) = match fetch_live(client, version, module, installation_id).await {
         Ok(raw) => (raw, true),
         Err(live_err) => {
-            let cached =
-                std::fs::read_to_string(cache_path(cache_dir, version)).map_err(
-                    |_| match live_err {
-                        Error::Http(_) => Error::MetaUnavailable(version.to_string()),
-                        other => other,
-                    },
-                )?;
+            // Only an answer for this very module: another module's files would not match.
+            let legacy = crate::lunar::versions::CATALOG
+                .iter()
+                .any(|(v, l)| *v == version && l.module() == module)
+                .then(|| cache_dir.join(format!("launch-{version}.json")));
+            let cached = std::fs::read_to_string(cache_path(cache_dir, version, module))
+                .or_else(|e| match &legacy {
+                    Some(old) => std::fs::read_to_string(old),
+                    None => Err(e),
+                })
+                .map_err(|_| match live_err {
+                    Error::Http(_) => Error::MetaUnavailable(version.to_string()),
+                    other => other,
+                })?;
             (cached, false)
         }
     };
@@ -122,11 +129,12 @@ pub async fn fetch(
         raw: serde_json::from_str(&text)?,
         text,
         live,
+        module: module.to_string(),
     })
 }
 
-fn cache_path(cache_dir: &Path, version: &str) -> std::path::PathBuf {
-    cache_dir.join(format!("launch-{version}.json"))
+fn cache_path(cache_dir: &Path, version: &str, module: &str) -> std::path::PathBuf {
+    cache_dir.join(format!("launch-{version}-{module}.json"))
 }
 
 /// The parsed answer plus the raw JSON, which still holds the download URLs.
@@ -136,6 +144,7 @@ pub struct Fetched {
     text: String,
     /// `false` when it came from the cache (no network).
     pub live: bool,
+    module: String,
 }
 
 impl Fetched {
@@ -143,7 +152,10 @@ impl Fetched {
     /// install succeeded, so an offline launch never picks a build that is half downloaded.
     pub fn remember(&self, version: &str, cache_dir: &Path) -> Result<()> {
         if self.live {
-            crate::download::write_atomic(&cache_path(cache_dir, version), self.text.as_bytes())?;
+            crate::download::write_atomic(
+                &cache_path(cache_dir, version, &self.module),
+                self.text.as_bytes(),
+            )?;
         }
         Ok(())
     }

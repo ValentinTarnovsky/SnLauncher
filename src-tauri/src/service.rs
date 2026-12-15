@@ -95,6 +95,8 @@ pub enum StopOutcome {
 impl Service {
     pub fn new(app_dir: PathBuf) -> Self {
         let total_ram_mb = total_ram_mb();
+        // Lunar's version list as saved last time; `lib.rs` refreshes it from the network.
+        versions::load_cached(&app_dir);
         // A failure here only means no "Principal" instance; the app still opens.
         let _ = instances::ensure_default(&app_dir, total_ram_mb);
         runner::sweep_trash(&app_dir);
@@ -121,7 +123,24 @@ impl Service {
     }
 
     pub fn save_settings(&self, s: Settings) -> Result<Settings> {
-        settings::save(&self.app_dir, &s)?;
+        // Bad values touch nothing: checked before the registry, and a failed write puts the
+        // registry back, so the setting and the Run value never disagree.
+        settings::validate(&s)?;
+        let before = self.settings().start_with_windows;
+        let toggled = s.start_with_windows != before;
+        if toggled {
+            crate::autostart::apply(s.start_with_windows).map_err(|e| {
+                Error::Invalid(format!(
+                    "Windows no dejó cambiar el arranque automático ({e})."
+                ))
+            })?;
+        }
+        if let Err(e) = settings::save(&self.app_dir, &s) {
+            if toggled {
+                let _ = crate::autostart::apply(before);
+            }
+            return Err(e);
+        }
         *self.settings.lock().unwrap_or_else(|e| e.into_inner()) = s.clone();
         Ok(s)
     }
