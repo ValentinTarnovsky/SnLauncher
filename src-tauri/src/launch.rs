@@ -161,7 +161,7 @@ pub fn build(i: &Inputs) -> Plan {
         args.push(port.to_string());
     }
     if let Some(server) = i.server {
-        args.extend(server_args(i.version, server));
+        args.extend(server_args(server));
     }
     Plan {
         program: i.java.to_path_buf(),
@@ -170,29 +170,15 @@ pub fn build(i: &Inputs) -> Plan {
     }
 }
 
-/// Joining a server on start: Quick Play (`--quickPlayMultiplayer host:port`) from 1.20 on,
-/// the old `--server host --port port` before.
-pub fn server_args(version: &str, server: &str) -> Vec<String> {
-    let (host, port) = match server.rsplit_once(':') {
-        Some((h, p)) => (h, p),
-        None => (server, "25565"),
+/// Joining a server on start, the way Lunar's own launcher does it for every version: one
+/// `--server <address>` that Lunar's game reads (it ignores vanilla's `--quickPlayMultiplayer`
+/// and `--port`). The default port is left out, as players write the address.
+pub fn server_args(server: &str) -> Vec<String> {
+    let address = match server.rsplit_once(':') {
+        Some((host, "25565")) => host,
+        _ => server,
     };
-    let mut parts = version.split('.').map(|n| n.parse::<u32>().unwrap_or(0));
-    let modern = match (parts.next(), parts.next()) {
-        (Some(1), Some(minor)) => minor >= 20,
-        (Some(major), _) => major > 1,
-        _ => true,
-    };
-    if modern {
-        vec!["--quickPlayMultiplayer".into(), format!("{host}:{port}")]
-    } else {
-        vec![
-            "--server".into(),
-            host.to_string(),
-            "--port".into(),
-            port.to_string(),
-        ]
-    }
+    vec!["--server".into(), address.to_string()]
 }
 
 /// log4j2 config that writes `latest.log` into `logs_dir`. Each instance gets its own file so
@@ -391,26 +377,18 @@ mod tests {
     }
 
     #[test]
-    fn server_join_uses_quick_play_from_1_20() {
+    fn server_join_uses_lunars_server_argument() {
         assert_eq!(
-            server_args("1.21.11", "play.example.net"),
-            ["--quickPlayMultiplayer", "play.example.net:25565"]
+            server_args("play.example.net"),
+            ["--server", "play.example.net"]
         );
         assert_eq!(
-            server_args("26.2", "127.0.0.1:25599"),
-            ["--quickPlayMultiplayer", "127.0.0.1:25599"]
+            server_args("play.example.net:25565"),
+            ["--server", "play.example.net"]
         );
         assert_eq!(
-            server_args("1.20", "a.b:1"),
-            ["--quickPlayMultiplayer", "a.b:1"]
-        );
-        assert_eq!(
-            server_args("1.8.9", "play.example.net:25570"),
-            ["--server", "play.example.net", "--port", "25570"]
-        );
-        assert_eq!(
-            server_args("1.19.4", "x"),
-            ["--server", "x", "--port", "25565"]
+            server_args("127.0.0.1:25599"),
+            ["--server", "127.0.0.1:25599"]
         );
     }
 }
