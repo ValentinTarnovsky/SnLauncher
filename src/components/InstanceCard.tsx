@@ -1,4 +1,4 @@
-import { FileText, FolderOpen, Loader2, Play, RotateCcw, Settings2, Square, X } from "lucide-react";
+import { FileText, FolderOpen, Loader2, Play, Puzzle, RotateCcw, Settings2, Square, X } from "lucide-react";
 import { api, asUiError, type ClientView, type InstanceView, type VersionView } from "../lib/api";
 import { formatBytes, formatRamMb, formatUptime, loaderLabel, progressLabel } from "../lib/format";
 import { useStore, type CardState } from "../store";
@@ -15,12 +15,14 @@ export function InstanceCard({
   lunarFound,
   now,
   onEdit,
+  onMods,
 }: {
   inst: InstanceView;
   versions: VersionView[];
   lunarFound: boolean;
   now: number;
   onEdit: () => void;
+  onMods: () => void;
 }) {
   const state: CardState = useStore((s) => s.cards[inst.id]) ?? { phase: "idle" };
   const { launch, stop, restart, clearError, setError } = useStore.getState();
@@ -52,6 +54,11 @@ export function InstanceCard({
           </p>
         </div>
         <div className="flex shrink-0">
+          {versions.find((v) => v.id === inst.version)?.loader === "fabric" && (
+            <IconButton label="Mods" onClick={onMods}>
+              <Puzzle size={15} />
+            </IconButton>
+          )}
           <IconButton
             label="Ver log"
             onClick={() => void api.openLog(inst.id).catch((e) => setError(inst.id, asUiError(e)))}

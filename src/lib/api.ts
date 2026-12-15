@@ -136,6 +136,25 @@ export interface AppView {
   official: ClientView[];
 }
 
+export interface ModView {
+  file: string;
+  enabled: boolean;
+  id: string | null;
+  name: string | null;
+  version: string | null;
+  description: string | null;
+  size: number;
+  warnings: string[];
+}
+
+export interface ModsView {
+  dir: string;
+  version: string;
+  /** Lunar's own folder, shared with the official launcher. */
+  shared: boolean;
+  mods: ModView[];
+}
+
 export type SkillTarget = "claude" | "codex";
 
 export interface SkillStatus {
@@ -222,6 +241,10 @@ export const api = {
     ),
   arrangePreset: (id: string) => invoke<number>("arrange_preset", { id }),
   openLog: (id: string) => invoke<void>("open_log", { id }),
+  listMods: (id: string) => invoke<ModsView>("list_mods", { id }),
+  setMod: (id: string, file: string, on: boolean) => invoke<string>("set_mod", { id, file, on }),
+  addMods: (id: string, paths: string[]) => invoke<string[]>("add_mods", { id, paths }),
+  openModsFolder: (id: string) => invoke<void>("open_mods_folder", { id }),
   stopOfficial: (pid: number, force: boolean) => invoke<StopOutcome>("stop_official", { pid, force }),
   skillStatus: () => invoke<SkillStatus[]>("skill_status"),
   setSkill: (target: SkillTarget, on: boolean) => invoke<SkillStatus["state"]>("set_skill", { target, on }),

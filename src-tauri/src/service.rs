@@ -8,6 +8,7 @@ use crate::instances::{self, Instance};
 use crate::lunar::accounts::{self, Accounts};
 use crate::lunar::install::{self, LunarInstall};
 use crate::lunar::versions;
+use crate::mods;
 use crate::presets::{self, Preset};
 use crate::procs;
 use crate::runner::{self, Ctx, Request, Started};
@@ -53,6 +54,16 @@ pub enum CloseWait {
 
 /// How long a restart waits for Minecraft to save and close before asking to force it.
 const CLOSE_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// An instance's mods as the window and `snl` show them.
+#[derive(Debug, Serialize)]
+pub struct ModsView {
+    pub dir: PathBuf,
+    pub version: String,
+    /// The folder is Lunar's own (shared with the official launcher).
+    pub shared: bool,
+    pub mods: Vec<mods::ModView>,
+}
 
 /// What stopping one client of a preset did.
 #[derive(Debug, Clone, Serialize)]
@@ -381,6 +392,64 @@ impl Service {
             procs::Close::NoWindow => StopOutcome::NoWindow,
             procs::Close::Refused => StopOutcome::Refused,
         })
+    }
+
+    /// The folder the instance's Fabric mods load from: its own, or Lunar's for that version
+    /// (shared with the official launcher) when it uses Lunar's folders.
+    pub fn mods_dir(&self, id: &str) -> Result<(Instance, PathBuf)> {
+        let inst = instances::get(&self.app_dir, id)?;
+        if versions::loader(&inst.version) != Some(versions::Loader::Fabric) {
+            return Err(Error::Invalid(format!(
+                "{} no usa mods de Fabric: en esa versión Lunar trae los suyos.",
+                inst.version
+            )));
+        }
+        let root = if inst.isolated {
+            self.app_dir.join("instances").join(&inst.id).join("mods")
+        } else {
+            self.ctx()?
+                .install
+                .profile_dir(&versions::profile_major(&inst.version))
+                .join("mods")
+        };
+        let dir = mods::version_dir(&root, &inst.version);
+        Ok((inst, dir))
+    }
+
+    pub fn mods(&self, id: &str) -> Result<ModsView> {
+        let (inst, dir) = self.mods_dir(id)?;
+        Ok(ModsView {
+            mods: mods::list(&dir, &inst.version),
+            shared: !inst.isolated,
+            version: inst.version,
+            dir,
+        })
+    }
+
+    pub fn set_mod(&self, id: &str, file: &str, on: bool) -> Result<String> {
+        let (_, dir) = self.mods_dir(id)?;
+        mods::set_enabled(&dir, file, on)
+    }
+
+    pub fn add_mods(&self, id: &str, files: &[PathBuf]) -> Result<Vec<String>> {
+        let (_, dir) = self.mods_dir(id)?;
+        mods::add(&dir, files)
+    }
+
+    /// Sets the instance's RAM (MB); applies on its next start.
+    pub fn set_ram(&self, id: &str, ram_mb: u32) -> Result<InstanceView> {
+        let inst = instances::get(&self.app_dir, id)?;
+        let draft = InstanceDraft {
+            name: inst.name.clone(),
+            version: inst.version.clone(),
+            ram_mb,
+            isolated: inst.isolated,
+            account: inst.account.clone(),
+            width: inst.width,
+            height: inst.height,
+            server: inst.server.clone(),
+        };
+        self.update(&inst.id, &inst.uid, &draft)
     }
 
     /// The instance's game output file.

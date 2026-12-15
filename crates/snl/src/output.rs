@@ -313,6 +313,51 @@ pub fn arranged(v: &Value) {
     }
 }
 
+pub fn mods(v: &Value) {
+    let empty = Vec::new();
+    let list = v["mods"].as_array().unwrap_or(&empty);
+    if v["shared"] == true {
+        println!(
+            "Mods de Lunar para {} (compartidos con el launcher oficial):",
+            s(&v["version"])
+        );
+    }
+    if list.is_empty() {
+        println!("No hay mods. Agregá con: snl mods <instancia> add <archivo.jar>");
+        return;
+    }
+    let mut rows = vec![vec![
+        "".to_string(),
+        "MOD".into(),
+        "VERSIÓN".into(),
+        "ARCHIVO".into(),
+    ]];
+    let mut notes = Vec::new();
+    for m in list {
+        let name = m["name"]
+            .as_str()
+            .unwrap_or_else(|| s(&m["file"]))
+            .to_string();
+        rows.push(vec![
+            if m["enabled"] == true { "on" } else { "off" }.into(),
+            name.clone(),
+            m["version"].as_str().unwrap_or("-").into(),
+            s(&m["file"]).into(),
+        ]);
+        for w in m["warnings"].as_array().unwrap_or(&empty) {
+            notes.push(format!("  {name}: {}", s(w)));
+        }
+    }
+    table(&rows);
+    if !notes.is_empty() {
+        println!();
+        println!("Avisos:");
+        for n in notes {
+            println!("{n}");
+        }
+    }
+}
+
 pub fn versions(v: &Value) {
     let empty = Vec::new();
     let rows: Vec<Vec<String>> = v["versions"]

@@ -233,6 +233,41 @@ pub async fn stop_official(svc: Svc<'_>, pid: u32, force: bool) -> Res<StopOutco
 }
 
 #[tauri::command]
+pub async fn list_mods(svc: Svc<'_>, id: String) -> Res<crate::service::ModsView> {
+    let s = svc.inner().clone();
+    blocking(move || Ok(s.mods(&id)?)).await
+}
+
+#[tauri::command]
+pub async fn set_mod(svc: Svc<'_>, id: String, file: String, on: bool) -> Res<String> {
+    let s = svc.inner().clone();
+    blocking(move || Ok(s.set_mod(&id, &file, on)?)).await
+}
+
+/// Copies the dropped `.jar` files into the instance's mods.
+#[tauri::command]
+pub async fn add_mods(svc: Svc<'_>, id: String, paths: Vec<String>) -> Res<Vec<String>> {
+    let s = svc.inner().clone();
+    let files: Vec<std::path::PathBuf> = paths.into_iter().map(Into::into).collect();
+    blocking(move || Ok(s.add_mods(&id, &files)?)).await
+}
+
+#[tauri::command]
+pub async fn open_mods_folder(svc: Svc<'_>, id: String) -> Res<()> {
+    let s = svc.inner().clone();
+    let dir = blocking(move || {
+        let (_, dir) = s.mods_dir(&id)?;
+        std::fs::create_dir_all(&dir).map_err(crate::error::Error::from)?;
+        Ok(dir)
+    })
+    .await?;
+    tauri_plugin_opener::open_path(dir, None::<&str>).map_err(|e| UiError {
+        code: "error",
+        message: format!("No pude abrir la carpeta: {e}"),
+    })
+}
+
+#[tauri::command]
 pub async fn skill_status() -> Res<Vec<crate::skill::Status>> {
     Ok(crate::skill::status(env!("CARGO_PKG_VERSION")))
 }

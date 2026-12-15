@@ -13,6 +13,7 @@ pub mod job;
 pub mod launch;
 pub mod lock;
 pub mod lunar;
+pub mod mods;
 pub mod natives;
 pub mod paths;
 pub mod presets;
@@ -111,6 +112,10 @@ pub fn run() {
             commands::stop_official,
             commands::skill_status,
             commands::set_skill,
+            commands::list_mods,
+            commands::set_mod,
+            commands::add_mods,
+            commands::open_mods_folder,
         ])
         .build(tauri::generate_context!())
         .expect("error while building SnLauncher");
