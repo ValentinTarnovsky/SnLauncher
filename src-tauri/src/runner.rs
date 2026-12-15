@@ -541,13 +541,18 @@ async fn resolve_fabric_loader(
     // Lunar's current base modpack names the loader its game expects now; the copy in Lunar's
     // profile folder is only as new as the last time Lunar itself ran that version (a 1.19.4
     // one from months ago named Fabric 0.15.9, which today's Lunar cannot start).
-    match api_fabric_loader(ctx, meta, version).await {
+    match api_fabric_loader(ctx, meta, version, major).await {
         Ok(v) => Ok(v),
         Err(e) => ctx.install.fabric_loader_version(version, major).or(Err(e)),
     }
 }
 
-async fn api_fabric_loader(ctx: &Ctx, meta: &api::LaunchMeta, version: &str) -> Result<String> {
+async fn api_fabric_loader(
+    ctx: &Ctx,
+    meta: &api::LaunchMeta,
+    version: &str,
+    major: &str,
+) -> Result<String> {
     let missing = || Error::MissingFiles {
         version: version.into(),
         missing: "modpack base de Fabric".into(),
@@ -564,7 +569,10 @@ async fn api_fabric_loader(ctx: &Ctx, meta: &api::LaunchMeta, version: &str) -> 
     let cached_ok = std::fs::read(&file)
         .ok()
         .is_some_and(|b| download::sha256_hex(&b) == hash);
-    if !cached_ok {
+    // Lunar's profile folder may hold this very pack (same SHA-256): no download needed.
+    let from_lunar =
+        !cached_ok && copy_matching_pack(&ctx.install.profile_dir(major), &hash, &file);
+    if !cached_ok && !from_lunar {
         let bytes = ctx
             .http
             .get(url)
@@ -583,6 +591,20 @@ async fn api_fabric_loader(ctx: &Ctx, meta: &api::LaunchMeta, version: &str) -> 
     install::loader_from_mrpack(&file, version)?.ok_or_else(missing)
 }
 
+/// Copies the `.mrpack` in `dir` whose SHA-256 is `hash` to `dest`; `false` when none matches.
+fn copy_matching_pack(dir: &Path, hash: &str, dest: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|e| {
+        let p = e.path();
+        p.extension().is_some_and(|x| x == "mrpack")
+            && std::fs::read(&p).is_ok_and(|b| {
+                download::sha256_hex(&b) == hash && download::write_atomic(dest, &b).is_ok()
+            })
+    })
+}
+
 /// `%APPDATA%\.minecraft`, the game dir the official launcher uses too.
 pub fn minecraft_dir() -> PathBuf {
     std::env::var_os("APPDATA")
@@ -594,6 +616,24 @@ pub fn minecraft_dir() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_lunar_pack_with_the_wanted_hash_is_reused() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("old.mrpack"), b"old pack").unwrap();
+        std::fs::write(d.path().join("base-modpack.mrpack"), b"current pack").unwrap();
+        let dest = d.path().join("cache").join("modpack.mrpack");
+        let want = download::sha256_hex(b"current pack");
+        assert!(copy_matching_pack(d.path(), &want, &dest));
+        assert_eq!(std::fs::read(&dest).unwrap(), b"current pack");
+        let other = download::sha256_hex(b"something else");
+        assert!(!copy_matching_pack(
+            d.path(),
+            &other,
+            &d.path().join("none.mrpack")
+        ));
+        assert!(!copy_matching_pack(&d.path().join("missing"), &want, &dest));
+    }
 
     #[test]
     fn a_claimed_instance_cannot_be_claimed_twice() {
