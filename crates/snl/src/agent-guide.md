@@ -20,6 +20,10 @@ Add `--json` to any command for one JSON value on stdout.
 | `snl preset run <preset>` | Starts every client of the preset that is not open, all at once, and puts their windows in a grid on the main screen as they show up. Returns when every client's process started (or failed: exit 1). |
 | `snl preset stop <preset> [--force]` | Asks every open client of the preset to close (exit 3 when some could not be asked: add `--force`; exit 1 when one failed, the others still ran). |
 | `snl arrange <preset>` | Puts the preset's open windows back in their grid. |
+| `snl mods <instance>` | The instance's Fabric mods (1.21 and later): on or off, name, version, file, and warnings (for another Minecraft version, repeated, missing a dependency, not a Fabric mod). An instance on Lunar's folders shows Lunar's own mods, shared with the official launcher. |
+| `snl mods <instance> on\|off <mod>` | Switches a mod by file name, mod id or name (renames `x.jar` to `x.jar.disabled`). Applies on the next start; fails while the client has the jar open. |
+| `snl mods <instance> add <file.jar>...` | Copies jars into the instance's mods; a jar with the same name is replaced. |
+| `snl ram <instance> <size>` | Sets its RAM (`4096`, `4G`, `4,5G`); applies on the next start. |
 | `snl stop <instance>` | Asks the client to close like its window's X button: Minecraft saves and exits on its own within seconds. |
 | `snl stop <instance> --force` | Ends the process at once. Use it when `stop` reports no window (a client stuck while closing, common in 1.8.9) or when the client did not close after about 20 s. |
 | `snl restart <instance>` | Closes the client like its X button, waits up to 30 s for Minecraft to save and close, then starts it again (progress on stderr). Exit code 3 when it did not close on its own: add `--force`. |
@@ -35,8 +39,8 @@ Add `--json` to any command for one JSON value on stdout.
 
 ## JSON shapes
 
-- `status`: `{lunar:{found, official_launcher_open, accounts:[{local_id, name, active, expires_at, expired}]}, versions:[{id, loader}], instances:[...], total_ram_mb, memory:{commit_bytes, commit_limit_bytes, level}}`. `memory` is the PC's committed memory against its limit (RAM + page file); `level` is `ok`, `warn` or `critical` by the RAM guardian's settings.
-- instance: `{uid, id, name, version, ram_mb, isolated, account, width, height, clients:[{pid, instance_id, instance_name, version, started_at, private_bytes, window, level, xmx_mb}]}`. A client's `level` (`ok`, `warn`, `critical`) is its memory above its own `-Xmx`. `clients` is empty while it is closed; `started_at` is Unix seconds; `private_bytes` is the commit charge, the memory SnLauncher's RAM guardian watches; `window` false means starting or stuck.
+- `status`: `{lunar:{found, official_launcher_open, accounts:[{local_id, name, active, expires_at, expired}]}, versions:[{id, loader}], instances:[...], presets:[...], official:[...], total_ram_mb, memory:{commit_bytes, commit_limit_bytes, level}}`. `memory` is the PC's committed memory against its limit (RAM + page file); `level` is `ok`, `warn` or `critical` by the RAM guardian's settings. `official`: Lunar clients the official launcher started, as clients with an empty `instance_id` (shown for their RAM; `snl` does not stop them).
+- instance: `{uid, id, name, version, ram_mb, isolated, account, width, height, server, preset, clients:[{pid, instance_id, instance_name, version, started_at, private_bytes, window, level, xmx_mb, ram_history}]}`. `server`: joined on start; `preset`: the preset whose client it is. A client's `level` (`ok`, `warn`, `critical`) is its memory above its own `-Xmx`. `clients` is empty while it is closed; `started_at` is Unix seconds; `private_bytes` is the commit charge, the memory SnLauncher's RAM guardian watches; `window` false means starting or stuck; `ram_history` is its commit in MB every 5 s, oldest first, up to 5 minutes.
 - `launch`: `{instance, outcome: "started", pid, account}`; `restart`: the same with `outcome` `restarted`, or `needs_force` (no pid).
 - `logs`: `{path, lines}`; with `--follow --json`, then one `{"line": ...}` per new line.
 - `stop`: `{instance, outcome}` with `closing`, `no_window`, `refused` (Windows refused the close request), `killed` or `not_running`.
@@ -44,6 +48,7 @@ Add `--json` to any command for one JSON value on stdout.
 - `preset run`: `{preset, name, slots:[{instance_id, outcome: started|running|error, pid, account, error:{code, message}}]}`.
 - `preset stop`: `{clients:[{instance, pid, outcome, error}]}` with the `stop` outcomes (`outcome` null and `error` set when that client failed; the others still ran). `arrange`: `{preset, placed}`.
 - `wait`: `{instance, state: "ready", pid}`.
+- `mods`: `{dir, version, shared, mods:[{file, enabled, id, name, version, description, size, warnings}]}`; `mods on|off`: `{instance, file, enabled}`; `mods add`: `{instance, added}`; `ram`: `{instance, ram_mb}`.
 
 ## RAM guardian
 

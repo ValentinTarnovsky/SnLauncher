@@ -1,8 +1,8 @@
-import { FolderOpen, Loader2, Play, RotateCcw, Settings2, Square, X } from "lucide-react";
+import { FileText, FolderOpen, Loader2, Play, Puzzle, RotateCcw, Settings2, Square, X } from "lucide-react";
 import { api, asUiError, type ClientView, type InstanceView, type VersionView } from "../lib/api";
 import { formatBytes, formatRamMb, formatUptime, loaderLabel, progressLabel } from "../lib/format";
 import { useStore, type CardState } from "../store";
-import { Button, IconButton, StatusDot } from "./ui";
+import { Button, IconButton, Sparkline, StatusDot } from "./ui";
 
 /** A client this long without a window is not just starting any more. */
 const NO_WINDOW_AFTER_S = 90;
@@ -15,12 +15,14 @@ export function InstanceCard({
   lunarFound,
   now,
   onEdit,
+  onMods,
 }: {
   inst: InstanceView;
   versions: VersionView[];
   lunarFound: boolean;
   now: number;
   onEdit: () => void;
+  onMods: () => void;
 }) {
   const state: CardState = useStore((s) => s.cards[inst.id]) ?? { phase: "idle" };
   const { launch, stop, restart, clearError, setError } = useStore.getState();
@@ -52,6 +54,17 @@ export function InstanceCard({
           </p>
         </div>
         <div className="flex shrink-0">
+          {versions.find((v) => v.id === inst.version)?.loader === "fabric" && (
+            <IconButton label="Mods" onClick={onMods}>
+              <Puzzle size={15} />
+            </IconButton>
+          )}
+          <IconButton
+            label="Ver log"
+            onClick={() => void api.openLog(inst.id).catch((e) => setError(inst.id, asUiError(e)))}
+          >
+            <FileText size={15} />
+          </IconButton>
           <IconButton
             label="Abrir carpeta"
             onClick={() => void api.openInstanceFolder(inst.id).catch((e) => setError(inst.id, asUiError(e)))}
@@ -197,6 +210,9 @@ function Status({
           {ram && ` (${ram})`}
         </span>
         <span>· {formatUptime(uptime)}</span>
+        <span className="ml-auto" title="RAM de los últimos minutos">
+          <Sparkline values={client.ram_history} tone={tone === "critical" ? "critical" : tone === "warn" ? "warn" : "running"} />
+        </span>
       </p>
     );
   }

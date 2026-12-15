@@ -209,6 +209,85 @@ pub async fn open_instance_folder(svc: Svc<'_>, id: String) -> Res<()> {
     })
 }
 
+/// Opens the instance's game output in the default text editor.
+#[tauri::command]
+pub async fn open_log(svc: Svc<'_>, id: String) -> Res<()> {
+    let file = svc.log_file(&id)?;
+    if !file.is_file() {
+        return Err(UiError {
+            code: "error",
+            message: "Todavía no hay log: se crea la primera vez que la abrís.".into(),
+        });
+    }
+    // A copy with tokens hidden (the same filter as `snl logs`), never the raw output.
+    let s = svc.inner().clone();
+    let view = blocking(move || Ok(s.log_view(&id)?)).await?;
+    tauri_plugin_opener::open_path(view, None::<&str>).map_err(|e| UiError {
+        code: "error",
+        message: format!("No pude abrir el log: {e}"),
+    })
+}
+
+/// Closes a client of the official Lunar launcher (`pid` and `started_at` as the window saw
+/// it: another process is never touched).
+#[tauri::command]
+pub async fn stop_official(
+    svc: Svc<'_>,
+    pid: u32,
+    started_at: u64,
+    force: bool,
+) -> Res<StopOutcome> {
+    let s = svc.inner().clone();
+    blocking(move || Ok(s.stop_official(pid, started_at, force)?)).await
+}
+
+#[tauri::command]
+pub async fn list_mods(svc: Svc<'_>, id: String) -> Res<crate::service::ModsView> {
+    let s = svc.inner().clone();
+    blocking(move || Ok(s.mods(&id)?)).await
+}
+
+#[tauri::command]
+pub async fn set_mod(svc: Svc<'_>, id: String, file: String, on: bool) -> Res<String> {
+    let s = svc.inner().clone();
+    blocking(move || Ok(s.set_mod(&id, &file, on)?)).await
+}
+
+/// Copies the dropped `.jar` files into the instance's mods.
+#[tauri::command]
+pub async fn add_mods(svc: Svc<'_>, id: String, paths: Vec<String>) -> Res<Vec<String>> {
+    let s = svc.inner().clone();
+    let files: Vec<std::path::PathBuf> = paths.into_iter().map(Into::into).collect();
+    blocking(move || Ok(s.add_mods(&id, &files)?)).await
+}
+
+#[tauri::command]
+pub async fn open_mods_folder(svc: Svc<'_>, id: String) -> Res<()> {
+    let s = svc.inner().clone();
+    let dir = blocking(move || {
+        let (_, dir) = s.mods_dir(&id)?;
+        std::fs::create_dir_all(&dir).map_err(crate::error::Error::from)?;
+        Ok(dir)
+    })
+    .await?;
+    tauri_plugin_opener::open_path(dir, None::<&str>).map_err(|e| UiError {
+        code: "error",
+        message: format!("No pude abrir la carpeta: {e}"),
+    })
+}
+
+#[tauri::command]
+pub async fn skill_status() -> Res<Vec<crate::skill::Status>> {
+    Ok(crate::skill::status(env!("CARGO_PKG_VERSION")))
+}
+
+/// Installs (`on`) or removes the agent skill stub for `target` (`claude` or `codex`).
+#[tauri::command]
+pub async fn set_skill(target: String, on: bool) -> Res<crate::skill::State> {
+    let t = crate::skill::Target::parse(&target)?;
+    blocking(move || Ok(crate::skill::set(t, on, env!("CARGO_PKG_VERSION"))?)).await
+}
+
 #[tauri::command]
 pub async fn get_settings(svc: Svc<'_>) -> Res<Settings> {
     Ok(svc.settings())

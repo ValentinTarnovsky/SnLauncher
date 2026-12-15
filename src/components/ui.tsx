@@ -181,3 +181,35 @@ export function StatusDot({ tone }: { tone: "running" | "warn" | "critical" | "i
   }[tone];
   return <span aria-hidden className={cn("inline-block h-2 w-2 shrink-0 rounded-full", color)} />;
 }
+
+/** A small line of a client's RAM over the last minutes (values in MB, oldest first). */
+export function Sparkline({
+  values,
+  tone = "running",
+  width = 72,
+  height = 18,
+}: {
+  values: number[];
+  tone?: "running" | "warn" | "critical";
+  width?: number;
+  height?: number;
+}) {
+  if (values.length < 2) return null;
+  const max = Math.max(...values);
+  const min = Math.min(...values);
+  const span = Math.max(1, max - min);
+  const step = width / (values.length - 1);
+  const points = values
+    .map((v, i) => `${(i * step).toFixed(1)},${(height - 1 - ((v - min) / span) * (height - 2)).toFixed(1)}`)
+    .join(" ");
+  const color = {
+    running: "var(--color-accent-blue)",
+    warn: "var(--color-state-warn)",
+    critical: "var(--color-state-critical)",
+  }[tone];
+  return (
+    <svg width={width} height={height} viewBox={`0 0 ${width} ${height}`} aria-hidden className="shrink-0">
+      <polyline points={points} fill="none" stroke={color} strokeWidth={1.5} strokeLinejoin="round" />
+    </svg>
+  );
+}

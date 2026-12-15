@@ -161,6 +161,10 @@ pub struct AppView {
     pub total_ram_mb: u64,
     /// The PC's committed memory, what the RAM guardian watches system-wide.
     pub memory: MemoryView,
+    /// Lunar clients the official launcher started (`instance_id` empty): shown and closable,
+    /// never restarted.
+    #[serde(default)]
+    pub official: Vec<ClientView>,
 }
 
 /// How full the PC's memory is: committed bytes against the commit limit (RAM + page file),
@@ -246,6 +250,9 @@ pub struct ClientView {
     pub level: String,
     /// Its `-Xmx` in MB, when known.
     pub xmx_mb: Option<u32>,
+    /// Its commit in MB every 5 s, oldest first, up to the last 5 minutes.
+    #[serde(default)]
+    pub ram_history: Vec<u32>,
 }
 
 /// What SnLauncher sees of the Lunar install.

@@ -2,6 +2,8 @@ import { useEffect, useState } from "react";
 import { Plus } from "lucide-react";
 import { InstanceCard } from "./components/InstanceCard";
 import { InstanceDialog } from "./components/InstanceDialog";
+import { ModsDialog } from "./components/ModsDialog";
+import { OfficialClients } from "./components/OfficialClients";
 import { PresetCard } from "./components/PresetCard";
 import { PresetDialog } from "./components/PresetDialog";
 import { SettingsDialog } from "./components/SettingsDialog";
@@ -19,6 +21,7 @@ export default function App() {
   const [now, setNow] = useState(() => Date.now());
   const [dialog, setDialog] = useState<{ open: boolean; inst: InstanceView | null }>({ open: false, inst: null });
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [modsFor, setModsFor] = useState<string | null>(null);
   const [presetDialog, setPresetDialog] = useState<{ open: boolean; preset: PresetView | null }>({
     open: false,
     preset: null,
@@ -90,6 +93,7 @@ export default function App() {
                 lunarFound={view.lunar.found}
                 now={now}
                 onEdit={() => setDialog({ open: true, inst })}
+                onMods={() => setModsFor(inst.id)}
               />
             ))}
           </div>
@@ -124,6 +128,7 @@ export default function App() {
             )}
           </section>
         )}
+        {view && <OfficialClients clients={view.official} now={now} />}
       </main>
       <SettingsDialog
         open={settingsOpen}
@@ -141,6 +146,7 @@ export default function App() {
           onClose={() => setDialog({ open: false, inst: null })}
         />
       )}
+      <ModsDialog inst={view?.instances.find((i) => i.id === modsFor) ?? null} onClose={() => setModsFor(null)} />
       {view && (
         <PresetDialog
           open={presetDialog.open}

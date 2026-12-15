@@ -8,6 +8,7 @@ use crate::instances::{self, Instance};
 use crate::lunar::accounts::{self, Accounts};
 use crate::lunar::install::{self, LunarInstall};
 use crate::lunar::versions;
+use crate::mods;
 use crate::presets::{self, Preset};
 use crate::procs;
 use crate::runner::{self, Ctx, Request, Started};
@@ -18,7 +19,7 @@ use snl_protocol::{
     AppView, ClientView, InstanceDraft, InstanceView, LunarView, MemoryView, PresetDraft,
     PresetView,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -30,7 +31,12 @@ pub struct Service {
     settings: Mutex<Settings>,
     /// The RAM guardian's memory between ticks (see `guard`).
     pub guard: Mutex<guard::State>,
+    /// Each open client's commit in MB, one sample per tick, for the RAM graphs.
+    history: Mutex<HashMap<(u32, u64), VecDeque<u32>>>,
 }
+
+/// Samples kept per client: 5 minutes at one every 5 s.
+const HISTORY_LEN: usize = 60;
 
 /// What closing a client before a restart came to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -48,6 +54,16 @@ pub enum CloseWait {
 
 /// How long a restart waits for Minecraft to save and close before asking to force it.
 const CLOSE_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// An instance's mods as the window and `snl` show them.
+#[derive(Debug, Serialize)]
+pub struct ModsView {
+    pub dir: PathBuf,
+    pub version: String,
+    /// The folder is Lunar's own (shared with the official launcher).
+    pub shared: bool,
+    pub mods: Vec<mods::ModView>,
+}
 
 /// What stopping one client of a preset did.
 #[derive(Debug, Clone, Serialize)]
@@ -89,6 +105,7 @@ impl Service {
             total_ram_mb,
             settings: Mutex::new(settings),
             guard: Mutex::new(guard::State::default()),
+            history: Mutex::new(HashMap::new()),
         }
     }
 
@@ -121,28 +138,49 @@ impl Service {
     }
 
     pub fn snapshot(&self) -> AppView {
-        let running = procs::running_instances(&self.app_dir);
-        let windows = if running.is_empty() {
+        let (running, official) = procs::clients(&self.app_dir);
+        let windows = if running.is_empty() && official.is_empty() {
             HashSet::new()
         } else {
             procs::pids_with_windows()
         };
         let g = self.settings().guard;
+        let history = self
+            .history
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let finish = |c: &mut ClientView, created: u64| {
+            if g.enabled {
+                c.level = guard::client_level(&g, c.private_bytes, c.xmx_mb)
+                    .as_str()
+                    .into();
+            }
+            if let Some(h) = history.get(&(c.pid, created)) {
+                c.ram_history = h.iter().copied().collect();
+            }
+        };
         let instances = instances::list(&self.app_dir)
             .into_iter()
             .map(|i| {
+                let created = running.get(&i.id).map(|r| r.created).unwrap_or(0);
                 let mut v = view(i, &running, &windows);
                 for c in &mut v.clients {
-                    if g.enabled {
-                        c.level = guard::client_level(&g, c.private_bytes, c.xmx_mb)
-                            .as_str()
-                            .into();
-                    }
+                    finish(c, created);
                 }
                 v
             })
             .collect();
+        let official = official
+            .iter()
+            .map(|r| {
+                let mut c = client_view(r, "", "Lunar Client", "", &windows);
+                finish(&mut c, r.created);
+                c
+            })
+            .collect();
         AppView {
+            official,
             lunar: self.lunar_view(),
             versions: versions::views(),
             instances,
@@ -330,21 +368,178 @@ impl Service {
         }
     }
 
-    /// Gives each open client's window its `SN · name · version` title back.
-    pub fn retitle(&self) {
-        let running = procs::running_instances(&self.app_dir);
-        if running.is_empty() {
-            return;
+    /// Closes a client of the official launcher (like its X, or by force), only while `pid`
+    /// is still that client.
+    pub fn stop_official(&self, pid: u32, started_at: u64, force: bool) -> Result<StopOutcome> {
+        let (_, official) = procs::clients(&self.app_dir);
+        let Some(r) = official
+            .iter()
+            .find(|r| r.pid == pid && procs::filetime_to_unix(r.created) == started_at)
+        else {
+            return Ok(StopOutcome::NotRunning);
+        };
+        if !procs::is_official(&self.app_dir, r.pid, r.created) {
+            return Ok(StopOutcome::NotRunning);
         }
-        let names: HashMap<String, String> = instances::list(&self.app_dir)
-            .into_iter()
-            .map(|i| (i.id, i.name))
-            .collect();
+        if force {
+            return match procs::terminate(r.pid, r.created) {
+                Ok(true) => Ok(StopOutcome::Killed),
+                Ok(false) => Ok(StopOutcome::NotRunning),
+                Err(e) => Err(Error::Invalid(format!(
+                    "Windows no dejó cerrar el cliente ({e})."
+                ))),
+            };
+        }
+        Ok(match procs::close_windows(r.pid) {
+            procs::Close::Sent => StopOutcome::Closing,
+            procs::Close::NoWindow => StopOutcome::NoWindow,
+            procs::Close::Refused => StopOutcome::Refused,
+        })
+    }
+
+    /// The folder the instance's Fabric mods load from: its own, or Lunar's for that version
+    /// (shared with the official launcher) when it uses Lunar's folders.
+    pub fn mods_dir(&self, id: &str) -> Result<(Instance, PathBuf)> {
+        let inst = instances::get(&self.app_dir, id)?;
+        if versions::loader(&inst.version) != Some(versions::Loader::Fabric) {
+            return Err(Error::Invalid(format!(
+                "{} no usa mods de Fabric: en esa versión Lunar trae los suyos.",
+                inst.version
+            )));
+        }
+        let root = if inst.isolated {
+            self.app_dir.join("instances").join(&inst.id).join("mods")
+        } else {
+            self.ctx()?
+                .install
+                .profile_dir(&versions::profile_major(&inst.version))
+                .join("mods")
+        };
+        let dir = mods::version_dir(&root, &inst.version);
+        Ok((inst, dir))
+    }
+
+    pub fn mods(&self, id: &str) -> Result<ModsView> {
+        let (inst, dir) = self.mods_dir(id)?;
+        Ok(ModsView {
+            mods: mods::list(&dir, &inst.version)?,
+            shared: !inst.isolated,
+            version: inst.version,
+            dir,
+        })
+    }
+
+    pub fn set_mod(&self, id: &str, file: &str, on: bool) -> Result<String> {
+        let (_, dir) = self.mods_dir(id)?;
+        mods::set_enabled(&dir, file, on)
+    }
+
+    pub fn add_mods(&self, id: &str, files: &[PathBuf]) -> Result<Vec<String>> {
+        let (_, dir) = self.mods_dir(id)?;
+        mods::add(&dir, files)
+    }
+
+    /// Sets the instance's RAM (MB); applies on its next start.
+    pub fn set_ram(&self, id: &str, ram_mb: u32) -> Result<InstanceView> {
+        let inst = instances::set_ram(&self.app_dir, id, ram_mb, self.total_ram_mb)?;
+        Ok(view(inst, &HashMap::new(), &HashSet::new()))
+    }
+
+    /// A copy of the instance's game output with tokens hidden (`logs/stdout-view.log`, the
+    /// last 4 MB), for opening in an editor.
+    pub fn log_view(&self, id: &str) -> Result<PathBuf> {
+        let file = self.log_file(id)?;
+        let f = std::fs::File::open(&file).map_err(|_| {
+            Error::Invalid(
+                "Todav\u{ed}a no hay log: se crea la primera vez que la abr\u{ed}s.".into(),
+            )
+        })?;
+        let (lines, _) = last_lines(f, usize::MAX, 4 * 1024 * 1024)?;
+        let mut text = String::new();
+        for l in lines {
+            text.push_str(&snl_protocol::redact(&l));
+            text.push_str("\r\n");
+        }
+        let view = file.with_file_name("stdout-view.log");
+        crate::download::write_atomic(&view, text.as_bytes())?;
+        Ok(view)
+    }
+
+    /// The instance's game output file.
+    pub fn log_file(&self, id: &str) -> Result<PathBuf> {
+        let inst = instances::get(&self.app_dir, id)?;
+        Ok(self
+            .app_dir
+            .join("instances")
+            .join(&inst.id)
+            .join("logs")
+            .join("stdout.log"))
+    }
+
+    /// Every 5 s: one look at the processes gives the windows their titles back, a sample of
+    /// each client's RAM for its graph, and the guardian's tick. Returns what to tell the user.
+    pub fn tick(&self) -> Vec<guard::Action> {
+        let (running, official) = procs::clients(&self.app_dir);
+        let names: HashMap<String, String> = if running.is_empty() {
+            HashMap::new()
+        } else {
+            instances::list(&self.app_dir)
+                .into_iter()
+                .map(|i| (i.id, i.name))
+                .collect()
+        };
         for (id, r) in &running {
             if let (Some(name), Some(version)) = (names.get(id), &r.version) {
                 window::retitle(r.pid, &window::title(name, version));
             }
         }
+        let bytes: HashMap<u32, u64> = running
+            .values()
+            .chain(official.iter())
+            .filter_map(|r| Some((r.pid, procs::query(r.pid)?.private_bytes)))
+            .collect();
+        self.record(running.values().chain(official.iter()), &bytes);
+        let g = self.settings().guard;
+        if !g.enabled {
+            return Vec::new();
+        }
+        let private = |pid: u32| bytes.get(&pid).copied().unwrap_or(0);
+        let mut out = self.guard_tick(&g, &running, &names, &private);
+        let now_unix = now_unix();
+        out.extend(
+            self.guard
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .tick_official(
+                    &g,
+                    &official,
+                    &private,
+                    &|pid, created| procs::state(pid, created) == procs::State::Gone,
+                    std::time::Instant::now(),
+                    now_unix,
+                ),
+        );
+        out
+    }
+
+    fn record<'a>(
+        &self,
+        clients: impl Iterator<Item = &'a procs::Running>,
+        bytes: &HashMap<u32, u64>,
+    ) {
+        let mut h = self.history.lock().unwrap_or_else(|e| e.into_inner());
+        let mut live = HashSet::new();
+        for r in clients {
+            live.insert((r.pid, r.created));
+            if let Some(b) = bytes.get(&r.pid) {
+                let q = h.entry((r.pid, r.created)).or_default();
+                if q.len() == HISTORY_LEN {
+                    q.pop_front();
+                }
+                q.push_back(u32::try_from(b / (1024 * 1024)).unwrap_or(u32::MAX));
+            }
+        }
+        h.retain(|k, _| live.contains(k));
     }
 
     /// Starts the instance; `server` overrides the server it joins (this time only).
@@ -479,18 +674,14 @@ impl Service {
         })
     }
 
-    /// One guardian tick: measures and returns what to tell the user.
-    pub fn guard_tick(&self) -> Vec<guard::Action> {
-        let g = self.settings().guard;
-        if !g.enabled {
-            return Vec::new();
-        }
-        let running = procs::running_instances(&self.app_dir);
-        let names: HashMap<String, String> = instances::list(&self.app_dir)
-            .into_iter()
-            .map(|i| (i.id, i.name))
-            .collect();
-        let private = |pid: u32| procs::query(pid).map(|p| p.private_bytes).unwrap_or(0);
+    /// The guardian's tick over SnLauncher's own clients.
+    fn guard_tick(
+        &self,
+        g: &snl_protocol::GuardSettings,
+        running: &HashMap<String, procs::Running>,
+        names: &HashMap<String, String>,
+        private: &dyn Fn(u32) -> u64,
+    ) -> Vec<guard::Action> {
         let logs = self.app_dir.join("instances");
         let report = |t: &guard::Tracked| {
             if procs::state(t.pid, t.created) != procs::State::Gone {
@@ -520,19 +711,15 @@ impl Service {
                     .unwrap_or_default(),
             )
         };
-        let now_unix = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
         self.guard.lock().unwrap_or_else(|e| e.into_inner()).tick(
-            &g,
-            &running,
-            &names,
-            &private,
+            g,
+            running,
+            names,
+            private,
             &report,
             procs::system_commit(),
             std::time::Instant::now(),
-            now_unix,
+            now_unix(),
         )
     }
 
@@ -554,6 +741,36 @@ impl Service {
     }
 }
 
+fn now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// A running client as the UI and `snl` see it. `version` is what it runs, which an edit of
+/// its instance made since does not change (`fallback` when its command line has none).
+fn client_view(
+    r: &procs::Running,
+    instance_id: &str,
+    instance_name: &str,
+    fallback: &str,
+    windows: &HashSet<u32>,
+) -> ClientView {
+    ClientView {
+        pid: r.pid,
+        instance_id: instance_id.into(),
+        instance_name: instance_name.into(),
+        version: r.version.clone().unwrap_or_else(|| fallback.into()),
+        started_at: procs::filetime_to_unix(r.created),
+        private_bytes: procs::query(r.pid).map(|p| p.private_bytes).unwrap_or(0),
+        window: windows.contains(&r.pid),
+        level: Level::Ok.as_str().into(),
+        xmx_mb: r.xmx_mb,
+        ram_history: Vec::new(),
+    }
+}
+
 fn view(
     inst: Instance,
     running: &HashMap<String, procs::Running>,
@@ -561,18 +778,7 @@ fn view(
 ) -> InstanceView {
     let clients = running
         .get(&inst.id)
-        .map(|r| ClientView {
-            pid: r.pid,
-            instance_id: inst.id.clone(),
-            instance_name: inst.name.clone(),
-            // What it is running, which an edit made since does not change.
-            version: r.version.clone().unwrap_or_else(|| inst.version.clone()),
-            started_at: procs::filetime_to_unix(r.created),
-            private_bytes: procs::query(r.pid).map(|p| p.private_bytes).unwrap_or(0),
-            window: windows.contains(&r.pid),
-            level: Level::Ok.as_str().into(),
-            xmx_mb: r.xmx_mb,
-        })
+        .map(|r| client_view(r, &inst.id, &inst.name, &inst.version, windows))
         .into_iter()
         .collect();
     InstanceView {

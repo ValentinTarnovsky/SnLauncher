@@ -120,6 +120,33 @@ pub fn status(v: &Value) {
     }
     println!();
     instances(v);
+    let empty = Vec::new();
+    let official = v["official"].as_array().unwrap_or(&empty);
+    if !official.is_empty() {
+        println!();
+        println!(
+            "Abiertos desde el launcher oficial de Lunar (solo se pueden cerrar desde la ventana):"
+        );
+        for c in official {
+            let up = now().saturating_sub(n(&c["started_at"]));
+            let level = s(&c["level"]);
+            let ram = match level {
+                "warn" | "critical" => format!(
+                    "{} (RAM {})",
+                    gb_from_bytes(n(&c["private_bytes"])),
+                    level_label(level)
+                ),
+                _ => gb_from_bytes(n(&c["private_bytes"])),
+            };
+            println!(
+                "  {} · {} · {} · pid {}",
+                s(&c["version"]),
+                ram,
+                uptime(up),
+                n(&c["pid"])
+            );
+        }
+    }
 }
 
 pub fn instances(v: &Value) {
@@ -283,6 +310,51 @@ pub fn arranged(v: &Value) {
             s(&v["preset"])
         ),
         k => println!("Acomodé {k} ventana(s) del preset {}.", s(&v["preset"])),
+    }
+}
+
+pub fn mods(v: &Value) {
+    let empty = Vec::new();
+    let list = v["mods"].as_array().unwrap_or(&empty);
+    if v["shared"] == true {
+        println!(
+            "Mods de Lunar para {} (compartidos con el launcher oficial):",
+            s(&v["version"])
+        );
+    }
+    if list.is_empty() {
+        println!("No hay mods. Agregá con: snl mods <instancia> add <archivo.jar>");
+        return;
+    }
+    let mut rows = vec![vec![
+        "".to_string(),
+        "MOD".into(),
+        "VERSIÓN".into(),
+        "ARCHIVO".into(),
+    ]];
+    let mut notes = Vec::new();
+    for m in list {
+        let name = m["name"]
+            .as_str()
+            .unwrap_or_else(|| s(&m["file"]))
+            .to_string();
+        rows.push(vec![
+            if m["enabled"] == true { "on" } else { "off" }.into(),
+            name.clone(),
+            m["version"].as_str().unwrap_or("-").into(),
+            s(&m["file"]).into(),
+        ]);
+        for w in m["warnings"].as_array().unwrap_or(&empty) {
+            notes.push(format!("  {name}: {}", s(w)));
+        }
+    }
+    table(&rows);
+    if !notes.is_empty() {
+        println!();
+        println!("Avisos:");
+        for n in notes {
+            println!("{n}");
+        }
     }
 }
 

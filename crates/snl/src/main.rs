@@ -7,7 +7,7 @@ mod output;
 use serde_json::{Value, json};
 use std::process::ExitCode;
 
-const USAGE: &str = "Uso: snl <status|instances|versions|presets|launch <instancia> [--server host:puerto]|wait <instancia> [--timeout S]|stop <instancia> [--force]|restart <instancia> [--force]|logs <instancia> [--tail N] [--follow]|preset run <preset>|preset stop <preset> [--force]|arrange <preset>|help [--agent]> [--json]";
+const USAGE: &str = "Uso: snl <status|instances|versions|presets|launch <instancia> [--server host:puerto]|wait <instancia> [--timeout S]|stop <instancia> [--force]|restart <instancia> [--force]|logs <instancia> [--tail N] [--follow]|preset run <preset>|preset stop <preset> [--force]|arrange <preset>|mods <instancia> [on|off <mod>|add <jar>...]|ram <instancia> <tamaño>|help [--agent]> [--json]";
 
 /// How long `snl wait` waits by default for a client's window, in seconds.
 const WAIT_DEFAULT_S: u64 = 180;
@@ -137,6 +137,20 @@ fn wait(wanted: &str, timeout_s: u64, json_out: bool) -> ExitCode {
     }
 }
 
+/// `4096`, `4096M`, `4G`, `4,5G` -> MB.
+fn parse_size(s: &str) -> Option<u64> {
+    let t = s.trim().to_lowercase().replace(',', ".");
+    let (num, mult) = if let Some(n) = t.strip_suffix("gb").or_else(|| t.strip_suffix('g')) {
+        (n, 1024.0)
+    } else if let Some(n) = t.strip_suffix("mb").or_else(|| t.strip_suffix('m')) {
+        (n, 1.0)
+    } else {
+        (t.as_str(), 1.0)
+    };
+    let v: f64 = num.trim().parse().ok()?;
+    (v > 0.0).then(|| (v * mult).round() as u64)
+}
+
 fn fail(json_out: bool, why: &str) -> ExitCode {
     if json_out {
         println!("{}", json!({ "ok": false, "error": why }));
@@ -178,6 +192,25 @@ fn main() -> ExitCode {
         ["preset", "run", p] => ("preset_run", json!({ "preset": p })),
         ["preset", "stop", p] => ("preset_stop", json!({ "preset": p, "force": force })),
         ["arrange", p] => ("arrange", json!({ "preset": p })),
+        ["mods", inst] => ("mods", json!({ "instance": inst })),
+        ["mods", inst, "on" | "off", m] => (
+            "mod_set",
+            json!({ "instance": inst, "mod": m, "on": words[2] == "on" }),
+        ),
+        ["mods", inst, "add", files @ ..] if !files.is_empty() => {
+            let cwd = std::env::current_dir().unwrap_or_default();
+            let abs: Vec<String> = files
+                .iter()
+                .map(|f| cwd.join(f).to_string_lossy().into_owned())
+                .collect();
+            ("mods_add", json!({ "instance": inst, "files": abs }))
+        }
+        ["ram", inst, size] => match parse_size(size) {
+            Some(mb) => ("ram", json!({ "instance": inst, "ram_mb": mb })),
+            None => {
+                return usage_error(json_out, "La RAM va en MB o GB: 4096, 4G o 4,5G.");
+            }
+        },
         ["stop", inst] => ("stop", json!({ "instance": inst, "force": force })),
         ["restart", inst] => ("restart", json!({ "instance": inst, "force": force })),
         ["logs", inst] => (
@@ -227,6 +260,32 @@ fn main() -> ExitCode {
             "preset" if method == "preset_run" => output::preset_run(&result),
             "preset" => output::preset_stopped(&result),
             "arrange" => output::arranged(&result),
+            "mods" if method == "mods" => output::mods(&result),
+            "mods" if method == "mod_set" => println!(
+                "{} {}: se aplica la próxima vez que abras la instancia.",
+                if result["enabled"] == true {
+                    "Prendido"
+                } else {
+                    "Apagado"
+                },
+                result["file"].as_str().unwrap_or(""),
+            ),
+            "mods" => println!(
+                "Agregados: {}. Se cargan la próxima vez que abras la instancia.",
+                result["added"]
+                    .as_array()
+                    .map(|a| a
+                        .iter()
+                        .filter_map(|x| x.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", "))
+                    .unwrap_or_default()
+            ),
+            "ram" => println!(
+                "{} queda con {} (se aplica la próxima vez que la abras).",
+                result["instance"].as_str().unwrap_or(""),
+                output::gb_from_mb(result["ram_mb"].as_u64().unwrap_or(0))
+            ),
             _ => {}
         }
     }

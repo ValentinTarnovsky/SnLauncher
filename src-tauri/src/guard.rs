@@ -259,6 +259,8 @@ pub fn ended(t: &Tracked, report: &str) -> Option<Action> {
 /// The guardian's memory between ticks.
 pub struct State {
     pub clients: HashMap<(u32, u64), Tracked>,
+    /// Clients of the official launcher: watched for notifications only.
+    official: HashMap<(u32, u64), Tracked>,
     pub system: SystemState,
     pub alert: Option<Alert>,
     /// Cap closures waiting for the popup: each is told once, so none is dropped.
@@ -270,6 +272,7 @@ impl Default for State {
     fn default() -> Self {
         Self {
             clients: HashMap::new(),
+            official: HashMap::new(),
             system: SystemState {
                 level: Level::Ok,
                 quiet_until: None,
@@ -401,6 +404,61 @@ impl State {
             && let Some(next) = self.queue.pop_front()
         {
             out.push(Action::Popup(self.show(next)));
+        }
+        out
+    }
+
+    /// The official launcher's clients: SnLauncher cannot cap or restart them, so they only
+    /// get the notifications (high RAM, critical RAM, open for days).
+    pub fn tick_official(
+        &mut self,
+        g: &GuardSettings,
+        official: &[Running],
+        private: &dyn Fn(u32) -> u64,
+        gone: &dyn Fn(u32, u64) -> bool,
+        now: Instant,
+        now_unix: u64,
+    ) -> Vec<Action> {
+        // A client missing from one list (it is best effort) is kept until surely gone, so
+        // its notifications are never repeated.
+        self.official
+            .retain(|k, _| official.iter().any(|r| (r.pid, r.created) == *k) || !gone(k.0, k.1));
+        let mut out = Vec::new();
+        for r in official {
+            let t = self
+                .official
+                .entry((r.pid, r.created))
+                .or_insert_with(|| Tracked {
+                    instance_id: String::new(),
+                    name: match &r.version {
+                        Some(v) => format!("Lunar Client {v}"),
+                        None => "Lunar Client".into(),
+                    },
+                    pid: r.pid,
+                    created: r.created,
+                    started_unix: crate::procs::filetime_to_unix(r.created),
+                    xmx_mb: r.xmx_mb,
+                    private_bytes: 0,
+                    level: Level::Ok,
+                    quiet_until: None,
+                    popped: false,
+                    last_reminder: None,
+                    job: None,
+                });
+            t.private_bytes = private(r.pid);
+            let before = t.level;
+            let level = client_level(g, t.private_bytes, t.xmx_mb);
+            out.extend(
+                step_client(g, t, level, now, now_unix, 0)
+                    .into_iter()
+                    .filter(|a| matches!(a, Action::Notify { .. })),
+            );
+            if level == Level::Critical && before < Level::Critical {
+                out.push(Action::Notify {
+                    title: format!("{} usa {}", t.name, gb(t.private_bytes)),
+                    body: "Está en nivel crítico: cerralo y abrilo de nuevo antes de que la PC se quede sin memoria.".into(),
+                });
+            }
         }
         out
     }
@@ -819,6 +877,36 @@ mod tests {
         let a = st.tick(&g, &HashMap::new(), &names, &big, &no_report, None, t0, 0);
         assert!(st.alert.is_none());
         assert!(a.contains(&Action::ClosePopup));
+    }
+
+    #[test]
+    fn official_clients_only_get_notifications() {
+        let g = g();
+        let t0 = Instant::now();
+        let mut st = State::default();
+        let off = [running(9, 4096)];
+        let small = |_: u32| MB;
+        assert!(
+            st.tick_official(&g, &off, &small, &|_, _| true, t0, 0)
+                .is_empty()
+        );
+        // Straight past critical: one notification, never a popup.
+        let huge = |_: u32| 16 * 1024 * MB;
+        let a = st.tick_official(&g, &off, &huge, &|_, _| true, t0, 0);
+        assert_eq!(a.len(), 1);
+        assert!(
+            matches!(&a[0], Action::Notify { title, .. } if title.contains("Lunar Client 1.21.11"))
+        );
+        assert!(
+            st.tick_official(&g, &off, &huge, &|_, _| true, t0, 0)
+                .is_empty(),
+            "told once"
+        );
+        assert!(st.alert.is_none());
+        st.tick_official(&g, &[], &huge, &|_, _| false, t0, 0);
+        assert_eq!(st.official.len(), 1, "not surely gone: kept");
+        st.tick_official(&g, &[], &huge, &|_, _| true, t0, 0);
+        assert!(st.official.is_empty());
     }
 
     #[test]
