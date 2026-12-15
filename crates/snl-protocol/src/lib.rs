@@ -89,6 +89,10 @@ pub struct InstanceView {
     pub account: Option<String>,
     pub width: u32,
     pub height: u32,
+    /// Server to join right away (`host` or `host:port`).
+    pub server: Option<String>,
+    /// The preset that manages this instance (its clients are shown under the preset).
+    pub preset: Option<String>,
     pub clients: Vec<ClientView>,
 }
 
@@ -106,6 +110,44 @@ pub struct InstanceDraft {
     pub account: Option<String>,
     pub width: u32,
     pub height: u32,
+    /// Server to join right away (`host` or `host:port`); `None` opens the title screen.
+    #[serde(default)]
+    pub server: Option<String>,
+}
+
+/// One client of a preset: a version with its account and RAM.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PresetSlot {
+    /// Stable identity of the slot across edits (its client's folder is `<preset>__<key>`);
+    /// 0 in a draft for a new slot.
+    #[serde(default)]
+    pub key: u32,
+    pub version: String,
+    /// Minecraft name; `None` keeps the account that client used last.
+    #[serde(default)]
+    pub account: Option<String>,
+    pub ram_mb: u32,
+}
+
+/// What the user fills in for a multi-open preset ("Test Gens": 2 x 1.21.11 + 1 x 1.8.9).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PresetDraft {
+    pub name: String,
+    /// Server every client joins right away.
+    #[serde(default)]
+    pub server: Option<String>,
+    pub slots: Vec<PresetSlot>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PresetView {
+    pub uid: String,
+    pub id: String,
+    pub name: String,
+    pub server: Option<String>,
+    pub slots: Vec<PresetSlot>,
+    /// The instances that run its clients, one per slot, in order (created on the first run).
+    pub instance_ids: Vec<String>,
 }
 
 /// Everything the home screen (and `snl status`) shows, read in one go.
@@ -114,6 +156,7 @@ pub struct AppView {
     pub lunar: LunarView,
     pub versions: Vec<VersionView>,
     pub instances: Vec<InstanceView>,
+    pub presets: Vec<PresetView>,
     /// Physical memory of the PC, to bound the RAM slider.
     pub total_ram_mb: u64,
     /// The PC's committed memory, what the RAM guardian watches system-wide.

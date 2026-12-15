@@ -285,7 +285,7 @@ pub fn running_instances(app_dir: &std::path::Path) -> HashMap<String, Running> 
 }
 
 /// Visible top-level windows with the process that owns each.
-fn top_windows() -> Vec<(HWND, u32)> {
+pub(crate) fn top_windows() -> Vec<(HWND, u32)> {
     unsafe extern "system" fn collect(hwnd: HWND, lp: LPARAM) -> i32 {
         // SAFETY: `lp` is the Vec passed to EnumWindows below, alive for the whole call.
         let out = unsafe { &mut *(lp as *mut Vec<(HWND, u32)>) };

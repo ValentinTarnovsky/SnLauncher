@@ -8,11 +8,16 @@ use crate::instances::{self, Instance};
 use crate::lunar::accounts::{self, Accounts};
 use crate::lunar::install::{self, LunarInstall};
 use crate::lunar::versions;
+use crate::presets::{self, Preset};
 use crate::procs;
 use crate::runner::{self, Ctx, Request, Started};
 use crate::settings::{self, Settings};
+use crate::window;
 use serde::Serialize;
-use snl_protocol::{AppView, ClientView, InstanceDraft, InstanceView, LunarView, MemoryView};
+use snl_protocol::{
+    AppView, ClientView, InstanceDraft, InstanceView, LunarView, MemoryView, PresetDraft,
+    PresetView,
+};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -44,6 +49,16 @@ pub enum CloseWait {
 /// How long a restart waits for Minecraft to save and close before asking to force it.
 const CLOSE_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// What stopping one client of a preset did.
+#[derive(Debug, Clone, Serialize)]
+pub struct SlotStop {
+    pub instance: String,
+    /// The client asked, when one was open.
+    pub pid: Option<u32>,
+    pub outcome: Option<StopOutcome>,
+    pub error: Option<String>,
+}
+
 /// What a stop request did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -66,6 +81,7 @@ impl Service {
         let total_ram_mb = total_ram_mb();
         // A failure here only means no "Principal" instance; the app still opens.
         let _ = instances::ensure_default(&app_dir, total_ram_mb);
+        runner::sweep_trash(&app_dir);
         let settings = settings::load(&app_dir);
         Self {
             app_dir,
@@ -132,6 +148,10 @@ impl Service {
             instances,
             total_ram_mb: self.total_ram_mb,
             memory: memory_view(&g),
+            presets: presets::list(&self.app_dir)
+                .iter()
+                .map(Preset::view)
+                .collect(),
         }
     }
 
@@ -170,8 +190,178 @@ impl Service {
         })
     }
 
-    pub async fn launch(&self, id: &str, on_progress: OnProgress) -> Result<Started> {
+    /// Creates the preset and its clients' instances (closed, ready to open).
+    pub fn create_preset(&self, d: &PresetDraft) -> Result<PresetView> {
+        let _l = presets::lock();
+        let p = presets::create(&self.app_dir, d, self.total_ram_mb)?;
+        if let Err(e) = presets::sync_slots(&self.app_dir, &p, self.total_ram_mb) {
+            let _ = presets::discard(&self.app_dir, &p.id);
+            return Err(e);
+        }
+        Ok(p.view())
+    }
+
+    /// Saves the preset and brings its clients' instances in line at once, so a client started
+    /// on its own (`snl launch`, a restart) already uses the new settings.
+    /// A failed save leaves everything as it was.
+    pub fn update_preset(&self, id: &str, uid: &str, d: &PresetDraft) -> Result<PresetView> {
+        let _l = presets::lock();
+        let (old, p) = presets::plan_update(&self.app_dir, id, uid, d, self.total_ram_mb)?;
+        presets::sync_slots(&self.app_dir, &p, self.total_ram_mb)?;
+        if let Err(e) = presets::save(&self.app_dir, &p) {
+            let _ = presets::sync_slots(&self.app_dir, &old, self.total_ram_mb);
+            return Err(e);
+        }
+        presets::remove_extras(&self.app_dir, &p, |inst| self.remove_managed(inst));
+        Ok(p.view())
+    }
+
+    fn materialize(&self, p: &Preset) -> Result<Vec<String>> {
+        presets::materialize(&self.app_dir, p, self.total_ram_mb, |inst| {
+            self.remove_managed(inst)
+        })
+    }
+
+    /// Deletes the preset and all its clients' folders, or nothing while one of them is open.
+    pub fn delete_preset(&self, id: &str, uid: &str) -> Result<()> {
+        let _l = presets::lock();
+        presets::delete(&self.app_dir, id, uid, |list| {
+            let ids: Vec<String> = list.iter().map(|i| i.id.clone()).collect();
+            instances::delete_managed_all(&self.app_dir, list, || {
+                runner::remove_instances(&self.app_dir, &ids)
+            })
+        })
+    }
+
+    fn remove_managed(&self, inst: &Instance) -> Result<()> {
+        instances::delete_managed(&self.app_dir, inst, || {
+            runner::remove_instance(&self.app_dir, &inst.id)
+        })
+    }
+
+    /// The preset `wanted` (id or name) with its clients' instances made and up to date, and
+    /// the ids to start, in slot order.
+    pub fn prepare_preset(&self, wanted: &str) -> Result<(Preset, Vec<String>)> {
+        let _l = presets::lock();
+        let p = presets::find(&self.app_dir, wanted)?;
+        let ids = self.materialize(&p)?;
+        Ok((p, ids))
+    }
+
+    pub fn find_preset(&self, wanted: &str) -> Result<Preset> {
+        presets::find(&self.app_dir, wanted)
+    }
+
+    /// Asks every open client of the preset to close (or ends them, with `force`); one that
+    /// fails never stops the others.
+    pub fn stop_preset(&self, wanted: &str, force: bool) -> Result<Vec<SlotStop>> {
+        let p = presets::find(&self.app_dir, wanted)?;
+        Ok(presets::managed(&self.app_dir, &p.id)
+            .into_iter()
+            .map(|i| {
+                let pid = runner::running_client(&self.app_dir, &i.id).map(|(pid, _)| pid);
+                match self.stop(&i.id, force, pid) {
+                    Ok(outcome) => SlotStop {
+                        instance: i.id,
+                        pid,
+                        outcome: Some(outcome),
+                        error: None,
+                    },
+                    Err(e) => SlotStop {
+                        instance: i.id,
+                        pid,
+                        outcome: None,
+                        error: Some(e.to_string()),
+                    },
+                }
+            })
+            .collect())
+    }
+
+    /// Puts the preset's client windows in a grid on the main screen, slot by slot, as they
+    /// show up, for up to `wait`: a window Minecraft moves again right after showing it is
+    /// placed again. `starting`: whether a slot's launch is still on its way, worth waiting
+    /// for. Returns how many windows ended in place. Blocking.
+    pub fn arrange(
+        &self,
+        p: &Preset,
+        wait: std::time::Duration,
+        starting: &dyn Fn(&str) -> bool,
+    ) -> usize {
+        let cells = window::grid(p.slots.len(), window::work_area());
+        let ids = p.instance_ids();
+        let end = std::time::Instant::now() + wait;
+        // Per slot: the client being placed and the polls in a row its window was already in
+        // place. After 3 it is done: moving or minimizing it later is the user's call.
+        let mut settled: Vec<(u32, u8)> = vec![(0, 0); ids.len()];
+        // A launch counts as pending only until its client shows up once.
+        let mut seen = vec![false; ids.len()];
+        loop {
+            let running = procs::running_instances(&self.app_dir);
+            let mut all = true;
+            for (k, id) in ids.iter().enumerate() {
+                let Some(r) = running.get(id) else {
+                    continue;
+                };
+                seen[k] = true;
+                let s = &mut settled[k];
+                if s.0 != r.pid {
+                    *s = (r.pid, 0);
+                }
+                if s.1 >= 3 {
+                    continue;
+                }
+                if window::is_at(r.pid, cells[k]) {
+                    s.1 += 1;
+                } else {
+                    s.1 = 0;
+                    window::place(r.pid, cells[k]);
+                }
+                all &= s.1 >= 3;
+            }
+            let pending = ids
+                .iter()
+                .enumerate()
+                .any(|(k, id)| !seen[k] && !running.contains_key(id) && starting(id));
+            if (all && !pending) || std::time::Instant::now() >= end {
+                return settled.iter().filter(|s| s.1 > 0).count();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+        }
+    }
+
+    /// Gives each open client's window its `SN · name · version` title back.
+    pub fn retitle(&self) {
+        let running = procs::running_instances(&self.app_dir);
+        if running.is_empty() {
+            return;
+        }
+        let names: HashMap<String, String> = instances::list(&self.app_dir)
+            .into_iter()
+            .map(|i| (i.id, i.name))
+            .collect();
+        for (id, r) in &running {
+            if let (Some(name), Some(version)) = (names.get(id), &r.version) {
+                window::retitle(r.pid, &window::title(name, version));
+            }
+        }
+    }
+
+    /// Starts the instance; `server` overrides the server it joins (this time only).
+    pub async fn launch(
+        &self,
+        id: &str,
+        server: Option<&str>,
+        on_progress: OnProgress,
+    ) -> Result<Started> {
         let inst = instances::get(&self.app_dir, id)?;
+        if let Some(s) = server
+            && !instances::valid_server(s)
+        {
+            return Err(Error::Invalid(format!(
+                "{s} no es un server válido: usá host o host:puerto."
+            )));
+        }
         let ctx = self.ctx()?;
         let g = self.settings().guard;
         let memory_cap_mb =
@@ -189,6 +379,7 @@ impl Service {
                 on_progress,
                 config: Some(&instances::config_file(&self.app_dir, &inst.id)?),
                 memory_cap_mb,
+                server: server.or(inst.server.as_deref()),
             },
         )
         .await
@@ -394,6 +585,8 @@ fn view(
         account: inst.account,
         width: inst.width,
         height: inst.height,
+        server: inst.server,
+        preset: inst.preset,
         clients,
     }
 }
@@ -548,6 +741,7 @@ mod tests {
             account: None,
             width: 854,
             height: 480,
+            server: None,
         };
         let created = s.create(&draft).unwrap();
         assert_eq!(created.id, "test");

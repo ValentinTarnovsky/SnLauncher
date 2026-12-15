@@ -6,7 +6,7 @@
 //! Protocol: the client writes one JSON line (`snl_protocol::Request`); the server answers
 //! with zero or more event lines (`{"event":"progress",...}`) and one final `Response` line.
 
-use crate::commands::{launch_with_events, restart_with_events};
+use crate::commands::{launch_with_events, restart_with_events, run_preset_with_events};
 use crate::download::{Progress, write_atomic};
 use crate::service::Service;
 use snl_protocol::{APP_PATH_FILE, RUNTIME_FILE, Request, Response, RuntimeFile};
@@ -168,6 +168,51 @@ async fn handle(
                 Err(e) => Response::err(e),
             }
         }
+        "preset_run" => match param(&req.params, "preset") {
+            Ok(p) => match run_preset_with_events(&app, svc, p).await {
+                Ok(run) => Response::ok(serde_json::to_value(run)?),
+                Err(e) => Response::err(e.message),
+            },
+            Err(e) => Response::err(e),
+        },
+        "preset_stop" => {
+            let force = req.params.get("force").and_then(|v| v.as_bool()) == Some(true);
+            match param(&req.params, "preset") {
+                Ok(p) => {
+                    let s = svc.clone();
+                    match tauri::async_runtime::spawn_blocking(move || s.stop_preset(&p, force))
+                        .await
+                    {
+                        Ok(Ok(list)) => Response::ok(serde_json::json!({ "clients": list })),
+                        Ok(Err(e)) => Response::err(e.to_string()),
+                        Err(e) => Response::err(e.to_string()),
+                    }
+                }
+                Err(e) => Response::err(e),
+            }
+        }
+        "arrange" => match param(&req.params, "preset") {
+            Ok(p) => {
+                let s = svc.clone();
+                match tauri::async_runtime::spawn_blocking(move || {
+                    s.find_preset(&p).map(|preset| {
+                        let placed =
+                            s.arrange(&preset, std::time::Duration::from_secs(8), &|_| false);
+                        (preset.id, placed)
+                    })
+                })
+                .await
+                {
+                    Ok(Ok((preset, placed))) => Response::ok(serde_json::json!({
+                        "preset": preset,
+                        "placed": placed,
+                    })),
+                    Ok(Err(e)) => Response::err(e.to_string()),
+                    Err(e) => Response::err(e.to_string()),
+                }
+            }
+            Err(e) => Response::err(e),
+        },
         other => Response::err(format!("Método desconocido: {other}.")),
     };
     send(&mut w, &response).await
@@ -186,6 +231,12 @@ async fn launch<W: AsyncWriteExt + Unpin>(
         Ok(id) => id,
         Err(e) => return Ok(Response::err(e)),
     };
+    let server = params
+        .get("server")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Progress>();
     let task_id = id.clone();
     let task = tauri::async_runtime::spawn(async move {
@@ -193,7 +244,7 @@ async fn launch<W: AsyncWriteExt + Unpin>(
             let _ = tx.send(p);
         });
         match restart {
-            None => launch_with_events(&app, svc, task_id, Some(sink))
+            None => launch_with_events(&app, svc, task_id, server, Some(sink))
                 .await
                 .map(|s| (Some(s.pid), Some(s.account), "started")),
             Some(force) => restart_with_events(&app, svc, task_id, force, None, Some(sink))
@@ -226,6 +277,17 @@ async fn launch<W: AsyncWriteExt + Unpin>(
         Ok(Err(e)) => Response::err(e.message),
         Err(e) => Response::err(e.to_string()),
     })
+}
+
+/// A required, non-empty string parameter.
+fn param(params: &serde_json::Value, key: &str) -> Result<String, String> {
+    params
+        .get(key)
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| format!("Falta el parámetro {key}."))
 }
 
 /// The instance named in `params.instance`, by id or by name (case-insensitive).
@@ -400,6 +462,8 @@ mod tests {
             width: 1280,
             height: 720,
             created_at: 0,
+            server: None,
+            preset: None,
         };
         let list = [
             inst("test-gens", "Test Gens"),

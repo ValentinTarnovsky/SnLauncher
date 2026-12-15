@@ -38,6 +38,8 @@ async fn main() {
         return;
     }
     let id = isolated.clone().unwrap_or_else(|| "dev-main".into());
+    // Server to join on start, for trying Quick Play: SNL_SERVER=127.0.0.1:25599.
+    let server = std::env::var("SNL_SERVER").ok();
     let req = Request {
         instance_id: &id,
         version: &version,
@@ -49,6 +51,7 @@ async fn main() {
         on_progress: std::sync::Arc::new(|p| eprintln!("  {} {}/{}", p.stage, p.done, p.total)),
         config: None,
         memory_cap_mb: None,
+        server: server.as_deref(),
     };
     match runner::launch(&ctx, &req).await {
         Ok(s) => {

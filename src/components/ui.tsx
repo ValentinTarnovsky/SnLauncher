@@ -67,12 +67,14 @@ export function Modal({
   title,
   children,
   footer,
+  wide = false,
 }: {
   open: boolean;
   onClose: () => void;
   title: string;
   children: ReactNode;
   footer?: ReactNode;
+  wide?: boolean;
 }) {
   useEffect(() => {
     if (!open) return;
@@ -90,7 +92,10 @@ export function Modal({
         role="dialog"
         aria-modal="true"
         aria-label={title}
-        className="relative z-10 flex max-h-[86vh] w-full max-w-md flex-col overflow-hidden rounded-modal border border-border bg-card shadow-[0_20px_48px_-12px_rgba(0,0,0,0.6)]"
+        className={cn(
+          "relative z-10 flex max-h-[86vh] w-full flex-col overflow-hidden rounded-modal border border-border bg-card shadow-[0_20px_48px_-12px_rgba(0,0,0,0.6)]",
+          wide ? "max-w-xl" : "max-w-md",
+        )}
       >
         <div className="flex shrink-0 items-center justify-between border-b border-border px-5 py-3">
           <h2 className="text-sm font-semibold">{title}</h2>

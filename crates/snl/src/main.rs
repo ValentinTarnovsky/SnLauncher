@@ -7,7 +7,10 @@ mod output;
 use serde_json::{Value, json};
 use std::process::ExitCode;
 
-const USAGE: &str = "Uso: snl <status|instances|versions|launch <instancia>|stop <instancia> [--force]|restart <instancia> [--force]|logs <instancia> [--tail N] [--follow]|help [--agent]> [--json]";
+const USAGE: &str = "Uso: snl <status|instances|versions|presets|launch <instancia> [--server host:puerto]|wait <instancia> [--timeout S]|stop <instancia> [--force]|restart <instancia> [--force]|logs <instancia> [--tail N] [--follow]|preset run <preset>|preset stop <preset> [--force]|arrange <preset>|help [--agent]> [--json]";
+
+/// How long `snl wait` waits by default for a client's window, in seconds.
+const WAIT_DEFAULT_S: u64 = 180;
 
 const AGENT_GUIDE: &str = include_str!("agent-guide.md");
 
@@ -24,13 +27,16 @@ fn usage_error(json_out: bool, why: &str) -> ExitCode {
     ExitCode::from(2)
 }
 
-/// Flags and positional words. `--tail` takes the next argument as its value.
+/// Flags and positional words. `--tail`, `--timeout` and `--server` take the next argument
+/// as their value.
 struct Args {
     json: bool,
     force: bool,
     agent: bool,
     follow: bool,
     tail: Option<u64>,
+    timeout: Option<u64>,
+    server: Option<String>,
     words: Vec<String>,
 }
 
@@ -41,6 +47,8 @@ fn parse(raw: &[String]) -> Result<Args, String> {
         agent: false,
         follow: false,
         tail: None,
+        timeout: None,
+        server: None,
         words: Vec::new(),
     };
     let mut it = raw.iter();
@@ -54,11 +62,88 @@ fn parse(raw: &[String]) -> Result<Args, String> {
                 let n = it.next().and_then(|v| v.parse().ok());
                 a.tail = Some(n.ok_or("--tail necesita un número de líneas.")?);
             }
+            "--timeout" => {
+                let n = it.next().and_then(|v| v.parse().ok());
+                a.timeout = Some(n.ok_or("--timeout necesita un número de segundos.")?);
+            }
+            "--server" => {
+                let v = it.next().filter(|v| !v.starts_with("--"));
+                a.server = Some(v.ok_or("--server necesita host o host:puerto.")?.clone());
+            }
             f if f.starts_with("--") => return Err(format!("Opción desconocida: {f}")),
             w => a.words.push(w.to_string()),
         }
     }
     Ok(a)
+}
+
+/// `snl wait`: polls until the instance's client shows its window (the game is up), or
+/// `timeout_s` passes (exit 1).
+fn wait(wanted: &str, timeout_s: u64, json_out: bool) -> ExitCode {
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(timeout_s);
+    let wanted = wanted.trim().to_lowercase();
+    loop {
+        let view = match client::call("status", Value::Null, |_| {}) {
+            Ok(v) => v,
+            Err(e) => return fail(json_out, &e),
+        };
+        let empty = Vec::new();
+        let list = view["instances"].as_array().unwrap_or(&empty);
+        let by_id = list.iter().find(|i| i["id"] == wanted.as_str());
+        let named: Vec<&Value> = list
+            .iter()
+            .filter(|i| {
+                i["name"]
+                    .as_str()
+                    .is_some_and(|n| n.to_lowercase() == wanted)
+            })
+            .collect();
+        let inst = match (by_id, named.as_slice()) {
+            (Some(i), _) => i,
+            (None, [i]) => *i,
+            (None, []) => return fail(json_out, &format!("No existe la instancia {wanted}.")),
+            (None, _) => {
+                return fail(
+                    json_out,
+                    &format!("Hay varias instancias llamadas {wanted}: usá su id."),
+                );
+            }
+        };
+        let client = inst["clients"].as_array().and_then(|c| c.first());
+        if let Some(c) = client.filter(|c| c["window"] == true) {
+            let id = inst["id"].as_str().unwrap_or("");
+            if json_out {
+                println!(
+                    "{}",
+                    json!({ "instance": id, "state": "ready", "pid": c["pid"] })
+                );
+            } else {
+                println!("{id} está abierta (pid {}).", c["pid"]);
+            }
+            return ExitCode::SUCCESS;
+        }
+        if std::time::Instant::now() >= end {
+            let why = if client.is_some() {
+                "sigue sin ventana"
+            } else {
+                "no está abierta"
+            };
+            return fail(
+                json_out,
+                &format!("Pasaron {timeout_s} s y {wanted} {why}."),
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+}
+
+fn fail(json_out: bool, why: &str) -> ExitCode {
+    if json_out {
+        println!("{}", json!({ "ok": false, "error": why }));
+    } else {
+        eprintln!("{why}");
+    }
+    ExitCode::FAILURE
 }
 
 fn main() -> ExitCode {
@@ -70,6 +155,10 @@ fn main() -> ExitCode {
     };
     let (json_out, force, agent) = (args.json, args.force, args.agent);
     let words: Vec<&str> = args.words.iter().map(String::as_str).collect();
+    // Only launch takes a server: anywhere else it would be silently ignored.
+    if args.server.is_some() && words.first() != Some(&"launch") {
+        return usage_error(json_out, "--server solo va con launch.");
+    }
 
     let (method, params) = match words.as_slice() {
         ["help"] | [] => {
@@ -81,8 +170,14 @@ fn main() -> ExitCode {
             }
             return ExitCode::SUCCESS;
         }
-        ["status"] | ["instances"] | ["versions"] => ("status", Value::Null),
-        ["launch", inst] => ("launch", json!({ "instance": inst })),
+        ["status"] | ["instances"] | ["versions"] | ["presets"] => ("status", Value::Null),
+        ["launch", inst] => ("launch", json!({ "instance": inst, "server": args.server })),
+        ["wait", inst] => {
+            return wait(inst, args.timeout.unwrap_or(WAIT_DEFAULT_S), json_out);
+        }
+        ["preset", "run", p] => ("preset_run", json!({ "preset": p })),
+        ["preset", "stop", p] => ("preset_stop", json!({ "preset": p, "force": force })),
+        ["arrange", p] => ("arrange", json!({ "preset": p })),
         ["stop", inst] => ("stop", json!({ "instance": inst, "force": force })),
         ["restart", inst] => ("restart", json!({ "instance": inst, "force": force })),
         ["logs", inst] => (
@@ -93,6 +188,9 @@ fn main() -> ExitCode {
     };
 
     let show_progress = method == "launch" || method == "restart";
+    if method == "preset_run" && !json_out {
+        eprintln!("Abriendo los clientes del preset...");
+    }
     let result = client::call(method, params, |ev| {
         if show_progress {
             output::progress(ev);
@@ -113,6 +211,7 @@ fn main() -> ExitCode {
         let shown = match words[0] {
             "instances" => result["instances"].clone(),
             "versions" => result["versions"].clone(),
+            "presets" => result["presets"].clone(),
             _ => result.clone(),
         };
         println!("{shown}");
@@ -124,8 +223,34 @@ fn main() -> ExitCode {
             "launch" | "restart" => output::launched(&result),
             "stop" => output::stopped(&result),
             "logs" => output::log_lines(&result),
+            "presets" => output::presets(&result),
+            "preset" if method == "preset_run" => output::preset_run(&result),
+            "preset" => output::preset_stopped(&result),
+            "arrange" => output::arranged(&result),
             _ => {}
         }
+    }
+    if method == "preset_run"
+        && result["slots"]
+            .as_array()
+            .is_some_and(|s| s.iter().any(|x| x["outcome"] == "error"))
+    {
+        return ExitCode::FAILURE;
+    }
+    if method == "preset_stop"
+        && result["clients"]
+            .as_array()
+            .is_some_and(|c| c.iter().any(|x| !x["error"].is_null()))
+    {
+        return ExitCode::FAILURE;
+    }
+    if method == "preset_stop"
+        && result["clients"].as_array().is_some_and(|c| {
+            c.iter()
+                .any(|x| x["outcome"] == "no_window" || x["outcome"] == "refused")
+        })
+    {
+        return ExitCode::from(3);
     }
     if words[0] == "logs" && args.follow {
         let Some(path) = result["path"].as_str() else {

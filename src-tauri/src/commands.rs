@@ -9,7 +9,7 @@ use crate::runner::Started;
 use crate::service::{CloseWait, Service, StopOutcome, throttled};
 use crate::settings::Settings;
 use serde::Serialize;
-use snl_protocol::{AppView, InstanceDraft, InstanceView};
+use snl_protocol::{AppView, InstanceDraft, InstanceView, PresetDraft, PresetView};
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter, State};
 
@@ -109,6 +109,7 @@ pub(crate) async fn launch_with_events(
     app: &AppHandle,
     svc: Arc<Service>,
     id: String,
+    server: Option<String>,
     sink: Option<Box<dyn Fn(Progress) + Send + Sync>>,
 ) -> Res<Started> {
     let ui = app.clone();
@@ -137,8 +138,10 @@ pub(crate) async fn launch_with_events(
     // Preparing hashes and extracts files: give it a worker thread with its own runtime
     // instead of tying up the async workers.
     let result = blocking(move || {
-        tauri::async_runtime::block_on(async move { svc.launch(&launch_id, on).await })
-            .map_err(UiError::from)
+        tauri::async_runtime::block_on(async move {
+            svc.launch(&launch_id, server.as_deref(), on).await
+        })
+        .map_err(UiError::from)
     })
     .await;
     if let Ok(Started {
@@ -165,7 +168,7 @@ pub(crate) async fn launch_with_events(
 
 #[tauri::command]
 pub async fn launch_instance(app: AppHandle, svc: Svc<'_>, id: String) -> Res<Launched> {
-    let started = launch_with_events(&app, svc.inner().clone(), id, None).await?;
+    let started = launch_with_events(&app, svc.inner().clone(), id, None, None).await?;
     Ok(Launched {
         pid: started.pid,
         account: started.account,
@@ -252,7 +255,7 @@ pub(crate) async fn restart_with_events(
             account: None,
         });
     }
-    let started = launch_with_events(app, svc, id, sink).await?;
+    let started = launch_with_events(app, svc, id, None, sink).await?;
     Ok(Restarted {
         outcome: "restarted",
         pid: Some(started.pid),
@@ -271,6 +274,168 @@ pub async fn restart_instance(
 ) -> Res<Restarted> {
     let expected = pid.map(|p| (p, None));
     restart_with_events(&app, svc.inner().clone(), id, force, expected, None).await
+}
+
+#[tauri::command]
+pub async fn create_preset(svc: Svc<'_>, draft: PresetDraft) -> Res<PresetView> {
+    let s = svc.inner().clone();
+    blocking(move || Ok(s.create_preset(&draft)?)).await
+}
+
+#[tauri::command]
+pub async fn update_preset(
+    svc: Svc<'_>,
+    id: String,
+    uid: String,
+    draft: PresetDraft,
+) -> Res<PresetView> {
+    let s = svc.inner().clone();
+    blocking(move || Ok(s.update_preset(&id, &uid, &draft)?)).await
+}
+
+#[tauri::command]
+pub async fn delete_preset(svc: Svc<'_>, id: String, uid: String) -> Res<()> {
+    let s = svc.inner().clone();
+    blocking(move || Ok(s.delete_preset(&id, &uid)?)).await
+}
+
+/// How one client of a preset run went.
+#[derive(Debug, Serialize)]
+pub struct SlotRun {
+    pub instance_id: String,
+    /// `started`, `running` (it was open already) or `error`.
+    pub outcome: &'static str,
+    pub pid: Option<u32>,
+    pub account: Option<String>,
+    pub error: Option<UiError>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PresetRun {
+    pub preset: String,
+    pub name: String,
+    pub slots: Vec<SlotRun>,
+}
+
+/// How long a preset run keeps arranging windows that show up.
+const ARRANGE_FOR: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// "Abrir todo": starts every client of the preset that is not open yet, all at once (each
+/// with the usual progress events), and puts their windows in a grid as they show up.
+/// Returns once every launch has its process (or failed).
+pub(crate) async fn run_preset_with_events(
+    app: &AppHandle,
+    svc: Arc<Service>,
+    wanted: String,
+) -> Res<PresetRun> {
+    let s = svc.clone();
+    let (preset, ids) = blocking(move || Ok(s.prepare_preset(&wanted)?)).await?;
+    let s = svc.clone();
+    let open = blocking(move || Ok(crate::procs::running_instances(s.app_dir()))).await?;
+    let starting: Arc<std::sync::Mutex<std::collections::HashSet<String>>> =
+        Arc::new(std::sync::Mutex::new(
+            ids.iter()
+                .filter(|i| !open.contains_key(*i))
+                .cloned()
+                .collect(),
+        ));
+    if ids.len() > 1 {
+        let (s, p, st) = (svc.clone(), preset.clone(), starting.clone());
+        std::thread::spawn(move || {
+            s.arrange(&p, ARRANGE_FOR, &|id| {
+                st.lock().unwrap_or_else(|e| e.into_inner()).contains(id)
+            })
+        });
+    }
+    let mut tasks = Vec::new();
+    for id in &ids {
+        if let Some(r) = open.get(id) {
+            tasks.push((id.clone(), None, Some(r.pid)));
+            continue;
+        }
+        let (app, svc, id2, st) = (app.clone(), svc.clone(), id.clone(), starting.clone());
+        let task = tauri::async_runtime::spawn(async move {
+            let r = launch_with_events(&app, svc, id2.clone(), None, None).await;
+            // A started client stays "starting" until the arranger sees it running, so it is
+            // never missed between two looks at the processes.
+            if r.is_err() {
+                st.lock().unwrap_or_else(|e| e.into_inner()).remove(&id2);
+            }
+            r
+        });
+        tasks.push((id.clone(), Some(task), None));
+    }
+    let mut slots = Vec::new();
+    for (instance_id, task, open_pid) in tasks {
+        let slot = match task {
+            None => SlotRun {
+                instance_id,
+                outcome: "running",
+                pid: open_pid,
+                account: None,
+                error: None,
+            },
+            Some(t) => match t.await {
+                Ok(Ok(started)) => SlotRun {
+                    instance_id,
+                    outcome: "started",
+                    pid: Some(started.pid),
+                    account: Some(started.account),
+                    error: None,
+                },
+                Ok(Err(e)) => SlotRun {
+                    instance_id,
+                    outcome: "error",
+                    pid: None,
+                    account: None,
+                    error: Some(e),
+                },
+                Err(e) => SlotRun {
+                    instance_id,
+                    outcome: "error",
+                    pid: None,
+                    account: None,
+                    error: Some(UiError {
+                        code: "error",
+                        message: e.to_string(),
+                    }),
+                },
+            },
+        };
+        slots.push(slot);
+    }
+    Ok(PresetRun {
+        preset: preset.id,
+        name: preset.name,
+        slots,
+    })
+}
+
+#[tauri::command]
+pub async fn run_preset(app: AppHandle, svc: Svc<'_>, id: String) -> Res<PresetRun> {
+    run_preset_with_events(&app, svc.inner().clone(), id).await
+}
+
+/// "Cerrar todo": asks every open client of the preset to close, or ends them with `force`.
+#[tauri::command]
+pub async fn stop_preset(
+    svc: Svc<'_>,
+    id: String,
+    force: bool,
+) -> Res<Vec<crate::service::SlotStop>> {
+    let s = svc.inner().clone();
+    blocking(move || Ok(s.stop_preset(&id, force)?)).await
+}
+
+/// Puts the preset's open client windows back in their grid; returns how many it placed.
+#[tauri::command]
+pub async fn arrange_preset(svc: Svc<'_>, id: String) -> Res<usize> {
+    let s = svc.inner().clone();
+    blocking(move || {
+        let p = s.find_preset(&id)?;
+        Ok(s.arrange(&p, std::time::Duration::from_secs(8), &|_| false))
+    })
+    .await
 }
 
 #[tauri::command]
@@ -309,7 +474,7 @@ pub async fn guard_action(app: AppHandle, svc: Svc<'_>, id: u64, action: String)
             tauri::async_runtime::spawn(async move {
                 let id = alert.instance_id.clone();
                 let result = if alert.kind == "capped" {
-                    launch_with_events(&app, s.clone(), id, None)
+                    launch_with_events(&app, s.clone(), id, None, None)
                         .await
                         .map(|_| None)
                 } else {
