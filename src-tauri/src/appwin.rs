@@ -42,7 +42,9 @@ pub fn open_guard(app: &AppHandle) {
     }
     let built = WebviewWindowBuilder::new(app, GUARD, WebviewUrl::App("index.html#guard".into()))
         .title("SnLauncher - Memoria")
-        .inner_size(460.0, 280.0)
+        .inner_size(460.0, 300.0)
+        .decorations(false)
+        .shadow(true)
         .resizable(false)
         .minimizable(false)
         .maximizable(false)

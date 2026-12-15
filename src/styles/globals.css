@@ -53,6 +53,44 @@ body {
   user-select: none;
 }
 
+/* Thin, floating scrollbars, the same as SnAgentsOS. The standard properties are only a
+   fallback: where they apply, Chromium (WebView2) ignores the ::-webkit-scrollbar styles. */
+@supports not selector(::-webkit-scrollbar) {
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: color-mix(in srgb, var(--color-text-secondary) 24%, transparent) transparent;
+  }
+}
+
+*::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+*::-webkit-scrollbar-thumb {
+  background-color: color-mix(in srgb, var(--color-text-secondary) 24%, transparent);
+  border-radius: 9999px;
+  /* a transparent border shrinks the visible thumb to a fine pill */
+  border: 3px solid transparent;
+  background-clip: padding-box;
+  min-height: 28px;
+  transition: background-color 0.15s ease;
+}
+
+*::-webkit-scrollbar-thumb:hover {
+  background-color: color-mix(in srgb, var(--color-text-secondary) 48%, transparent);
+}
+
+*::-webkit-scrollbar-corner,
+*::-webkit-scrollbar-button {
+  display: none;
+  background: transparent;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,
