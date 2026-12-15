@@ -121,7 +121,7 @@ export default function App() {
           <section className="mt-8 flex flex-col gap-3" aria-label="Multi-apertura">
             <div className="flex items-center justify-between gap-3">
               <div>
-                <h2 className="font-pixel text-lg font-bold tracking-wide">Multi-apertura</h2>
+                <h2 className="text-sm font-semibold">Multi-apertura</h2>
                 <p className="text-xs text-text-secondary">
                   Varios clientes de una, cada uno con su versión y su cuenta, acomodados en grilla.
                 </p>

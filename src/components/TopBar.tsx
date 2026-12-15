@@ -1,5 +1,5 @@
 import { Plus, Settings } from "lucide-react";
-import logo from "../assets/logo-256.png";
+import { LogoMark } from "./LogoMark";
 import type { AppView } from "../lib/api";
 import { Button, IconButton, StatusDot } from "./ui";
 import { WindowControls } from "./WindowControls";
@@ -27,11 +27,8 @@ export function TopBar({
       data-tauri-drag-region
       className="flex h-12 shrink-0 select-none items-center gap-3 border-b border-border bg-bg-secondary/70 pl-4 backdrop-blur-md"
     >
-      <img src={logo} alt="" width={24} height={24} draggable={false} className="pointer-events-none" />
-      <h1 className="pointer-events-none font-pixel text-lg font-bold tracking-wide">
-        <span className="bg-gradient-to-br from-accent-violet to-accent-blue bg-clip-text text-transparent">Sn</span>
-        Launcher
-      </h1>
+      <LogoMark />
+      <h1 className="pointer-events-none text-[13px] font-semibold text-text-primary">SnLauncher</h1>
       <span className="pointer-events-none flex-1" />
       {pct !== null && (
         <p

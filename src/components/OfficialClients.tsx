@@ -24,7 +24,7 @@ export function OfficialClients({
   return (
     <section className="mt-8 flex flex-col gap-3" aria-label="Lunar oficial">
       <div>
-        <h2 className="font-pixel text-lg font-bold tracking-wide">Abiertos desde Lunar Client</h2>
+        <h2 className="text-sm font-semibold">Abiertos desde Lunar Client</h2>
         <p className="text-xs text-text-secondary">
           Los abrió el launcher oficial: SnLauncher vigila su RAM y avisa, pero no les pone tope ni los reinicia.
         </p>
