@@ -194,6 +194,17 @@ pub fn run() {
     });
 }
 
+/// A copy the installer put on disk (it leaves its `uninstall.exe` next to the exe; the portable
+/// zip has none). Only such a copy updates itself or owns "Arrancar con Windows": a portable or
+/// development copy shares the settings, and would otherwise take them over.
+pub fn installed_build() -> bool {
+    !tauri::is_dev()
+        && std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(|d| d.join("uninstall.exe").is_file()))
+            .unwrap_or(false)
+}
+
 /// Run by the uninstaller (`snlauncher.exe --uninstall-cli`): takes `snl` off the PATH when
 /// this installation put it there.
 pub fn uninstall_cli() {

@@ -133,15 +133,17 @@ pub fn parse_metadata(text: &str) -> Option<Vec<Entry>> {
             if !valid_version(&sub.id) || !valid_version(&major.id) {
                 continue;
             }
-            // Without an asset index SnLauncher could not start it.
-            if sub.assets.is_none() && crate::lunar::install::known_asset_index(&sub.id).is_none() {
+            // An index id names a file: a bad one counts as none. Without an asset index
+            // SnLauncher could not start it.
+            let assets = sub.assets.filter(|a| valid_version(&a.id));
+            if assets.is_none() && crate::lunar::install::known_asset_index(&sub.id).is_none() {
                 continue;
             }
             out.push(Entry {
                 id: sub.id,
                 major: major.id.clone(),
                 module,
-                assets: sub.assets,
+                assets,
             });
         }
     }
@@ -274,6 +276,11 @@ fn cache_file(app_dir: &Path) -> PathBuf {
 }
 
 /// Uses the list saved last time, if any (at startup, before the network answers).
+/// Whether Lunar's list (fresh or saved) is in use, rather than the built-in fallback.
+pub fn has_live() -> bool {
+    LIVE.read().unwrap_or_else(|e| e.into_inner()).is_some()
+}
+
 pub fn load_cached(app_dir: &Path) {
     if let Some(list) = std::fs::read_to_string(cache_file(app_dir))
         .ok()

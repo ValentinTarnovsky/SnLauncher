@@ -140,9 +140,9 @@ pub fn set(on: bool, exe: &std::path::Path) -> io::Result<()> {
 }
 
 /// Makes the `Run` value match the setting for this installed exe (it moves with a reinstall
-/// to another folder). Development builds leave the registry alone.
+/// to another folder). Portable and development copies leave the registry alone.
 pub fn apply(on: bool) -> io::Result<()> {
-    if tauri::is_dev() {
+    if !crate::installed_build() {
         return Ok(());
     }
     let exe = std::env::current_exe()?;

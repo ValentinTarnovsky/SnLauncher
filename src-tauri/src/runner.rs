@@ -212,6 +212,13 @@ pub fn sweep_trash(app_dir: &Path) {
 pub async fn launch(ctx: &Ctx, req: &Request<'_>) -> Result<Started> {
     let li = &ctx.install;
     let instance_id = req.instance_id;
+    // First start, list not here yet: wait for it a little (the built-in fallback lacks the
+    // asset index of versions Lunar never ran on this PC).
+    if !versions::has_live() {
+        let id = li.installation_id();
+        let wait = std::time::Duration::from_secs(15);
+        let _ = tokio::time::timeout(wait, versions::refresh(&ctx.app_dir, &id)).await;
+    }
     // The version as Lunar's list says now, read once: a refresh during this launch never
     // mixes two answers (loader, module, folder and assets all come from here).
     let entry =

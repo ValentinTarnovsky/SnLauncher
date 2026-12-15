@@ -293,16 +293,10 @@ fn update_error(e: impl std::fmt::Display) -> UiError {
 /// `None` when this is the newest version (and always in a development build).
 #[tauri::command]
 pub async fn check_update(app: AppHandle) -> Res<Option<UpdateInfo>> {
-    use tauri_plugin_updater::UpdaterExt;
     if !installed_build() {
         return Ok(None);
     }
-    let found = app
-        .updater()
-        .map_err(update_error)?
-        .check()
-        .await
-        .map_err(update_error)?;
+    let found = find_update(&app).await?;
     Ok(found.map(|u| UpdateInfo {
         version: u.version.clone(),
         notes: u.body.clone(),
@@ -317,13 +311,27 @@ struct UpdateProgress {
 
 /// Only a copy the installer put on disk updates itself: the update IS that installer, so a
 /// portable copy (or a development build) would get a second, installed SnLauncher instead.
-/// The installer leaves its `uninstall.exe` next to the exe; the portable zip has none.
-fn installed_build() -> bool {
-    !tauri::is_dev()
-        && std::env::current_exe()
-            .ok()
-            .and_then(|exe| exe.parent().map(|d| d.join("uninstall.exe").is_file()))
-            .unwrap_or(false)
+use crate::installed_build;
+
+/// One update at a time, across windows (closing to the tray drops the window, not the work).
+static UPDATING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// GitHub's answer to "is there a new version?" and the whole installer download, bounded:
+/// a stalled connection ends in an error the banner shows, never in a button stuck forever.
+const CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const DOWNLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+
+async fn find_update(app: &AppHandle) -> Res<Option<tauri_plugin_updater::Update>> {
+    use tauri_plugin_updater::UpdaterExt;
+    let updater = app
+        .updater_builder()
+        .timeout(DOWNLOAD_TIMEOUT)
+        .build()
+        .map_err(update_error)?;
+    tokio::time::timeout(CHECK_TIMEOUT, updater.check())
+        .await
+        .map_err(|_| update_error("GitHub no respondió a tiempo"))?
+        .map_err(update_error)
 }
 
 /// Downloads the update, checks its signature, runs the installer and restarts SnLauncher.
@@ -331,17 +339,26 @@ fn installed_build() -> bool {
 /// nothing to install (the release was withdrawn since the check, or this is no installed copy).
 #[tauri::command]
 pub async fn install_update(app: AppHandle) -> Res<bool> {
-    use tauri_plugin_updater::UpdaterExt;
+    use std::sync::atomic::Ordering;
     if !installed_build() {
         return Ok(false);
     }
-    let Some(update) = app
-        .updater()
-        .map_err(update_error)?
-        .check()
-        .await
-        .map_err(update_error)?
-    else {
+    if UPDATING.swap(true, Ordering::SeqCst) {
+        return Err(UiError {
+            code: "error",
+            message:
+                "La actualización ya se está bajando: SnLauncher se reinicia solo al terminar."
+                    .into(),
+        });
+    }
+    struct Done;
+    impl Drop for Done {
+        fn drop(&mut self) {
+            UPDATING.store(false, Ordering::SeqCst);
+        }
+    }
+    let _done = Done;
+    let Some(update) = find_update(&app).await? else {
         return Ok(false);
     };
     let ui = app.clone();
