@@ -276,6 +276,77 @@ pub async fn open_mods_folder(svc: Svc<'_>, id: String) -> Res<()> {
     })
 }
 
+/// A newer SnLauncher on GitHub, signed with the release key.
+#[derive(Debug, Serialize)]
+pub struct UpdateInfo {
+    pub version: String,
+    pub notes: Option<String>,
+}
+
+fn update_error(e: impl std::fmt::Display) -> UiError {
+    UiError {
+        code: "error",
+        message: format!("No pude buscar actualizaciones: {e}"),
+    }
+}
+
+/// `None` when this is the newest version (and always in a development build).
+#[tauri::command]
+pub async fn check_update(app: AppHandle) -> Res<Option<UpdateInfo>> {
+    use tauri_plugin_updater::UpdaterExt;
+    if tauri::is_dev() {
+        return Ok(None);
+    }
+    let found = app
+        .updater()
+        .map_err(update_error)?
+        .check()
+        .await
+        .map_err(update_error)?;
+    Ok(found.map(|u| UpdateInfo {
+        version: u.version.clone(),
+        notes: u.body.clone(),
+    }))
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct UpdateProgress {
+    done: u64,
+    total: Option<u64>,
+}
+
+/// Downloads the update, checks its signature, runs the installer and restarts SnLauncher.
+/// Open Minecraft clients keep running (they are separate processes).
+#[tauri::command]
+pub async fn install_update(app: AppHandle) -> Res<()> {
+    use tauri_plugin_updater::UpdaterExt;
+    let Some(update) = app
+        .updater()
+        .map_err(update_error)?
+        .check()
+        .await
+        .map_err(update_error)?
+    else {
+        return Ok(());
+    };
+    let ui = app.clone();
+    let mut done = 0u64;
+    update
+        .download_and_install(
+            move |chunk, total| {
+                done += chunk as u64;
+                let _ = ui.emit("update-progress", UpdateProgress { done, total });
+            },
+            || {},
+        )
+        .await
+        .map_err(|e| UiError {
+            code: "error",
+            message: format!("No pude instalar la actualización: {e}"),
+        })?;
+    app.restart();
+}
+
 #[tauri::command]
 pub async fn skill_status() -> Res<Vec<crate::skill::Status>> {
     Ok(crate::skill::status(env!("CARGO_PKG_VERSION")))

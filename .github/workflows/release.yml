@@ -98,7 +98,12 @@ jobs:
           mkdir -p src-tauri/binaries
           cp target/release/snl.exe src-tauri/binaries/snl-x86_64-pc-windows-msvc.exe
 
+      # The updater artifacts (the installer's .sig) are signed with the release key; installed
+      # copies only accept an update signed by it (public key in tauri.conf.json).
       - name: Build installer
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: npx tauri build --config src-tauri/tauri.release.conf.json
 
       - name: Collect artifacts
@@ -106,6 +111,7 @@ jobs:
           version=$(node -p "require('./package.json').version")
           mkdir -p out/portable
           cp "target/release/bundle/nsis/SnLauncher_${version}_x64-setup.exe" out/
+          cp "target/release/bundle/nsis/SnLauncher_${version}_x64-setup.exe.sig" out/
           cp target/release/snlauncher.exe out/portable/SnLauncher.exe
           cp target/release/snl.exe out/portable/snl.exe
           cp LICENSE.md out/portable/
@@ -115,6 +121,10 @@ jobs:
             sha256sum "$f" | sed 's/ \*/  /' > "$f.sha256"
             cat "$f.sha256"
           done
+          # What installed copies read to find this version (releases/latest/download/latest.json).
+          node ../scripts/updater-manifest.mjs "$version" "$TAG" "$GITHUB_REPOSITORY" \
+            "SnLauncher_${version}_x64-setup.exe.sig" "../docs/release-notes/$TAG.md" > latest.json
+          cat latest.json
 
       - name: Attach artifacts to draft release
         uses: softprops/action-gh-release@v3
@@ -128,6 +138,8 @@ jobs:
             out/*.exe
             out/*.zip
             out/*.sha256
+            out/*.sig
+            out/latest.json
 
   publish:
     name: Verify and publish

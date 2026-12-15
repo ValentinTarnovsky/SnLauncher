@@ -1,6 +1,7 @@
 //! SnLauncher core: launches Lunar Client's Minecraft without the official launcher.
 
 mod appwin;
+mod autostart;
 mod cli_install;
 mod commands;
 mod ctl;
@@ -51,6 +52,7 @@ pub fn run() {
         }))
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(service)
         .setup(move |app| {
             // Packaged builds (installer, portable zip) ship snl.exe next to the app: put it on
@@ -79,6 +81,10 @@ pub fn run() {
                     tokio::time::sleep(std::time::Duration::from_secs(6 * 3600)).await;
                 }
             });
+            // Arrancar con Windows follows the setting, and the exe's current folder.
+            if let Err(e) = autostart::apply(guard_service.settings().start_with_windows) {
+                eprintln!("start with Windows not applied: {e}");
+            }
             appwin::tray(app.handle())?;
             if !hidden {
                 appwin::show_main(app.handle());
@@ -129,6 +135,8 @@ pub fn run() {
             commands::set_mod,
             commands::add_mods,
             commands::open_mods_folder,
+            commands::check_update,
+            commands::install_update,
         ])
         .build(tauri::generate_context!())
         .expect("error while building SnLauncher");
@@ -191,5 +199,12 @@ pub fn run() {
 pub fn uninstall_cli() {
     if let Some(dir) = snl_protocol::app_data_dir() {
         cli_install::remove(&dir);
+    }
+    // Arrancar con Windows: only the value this installation wrote (the app puts it back on
+    // its next start if it is only being updated).
+    if let Ok(exe) = std::env::current_exe()
+        && autostart::read() == Some(autostart::command(&exe))
+    {
+        let _ = autostart::set(false, &exe);
     }
 }

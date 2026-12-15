@@ -250,6 +250,12 @@ export const api = {
     invoke<StopOutcome>("stop_official", { pid, startedAt, force }),
   skillStatus: () => invoke<SkillStatus[]>("skill_status"),
   setSkill: (target: SkillTarget, on: boolean) => invoke<SkillStatus["state"]>("set_skill", { target, on }),
+  /** A newer signed version on GitHub, or null (always null in a development build). */
+  checkUpdate: () => invoke<{ version: string; notes: string | null } | null>("check_update"),
+  /** Downloads, installs and restarts SnLauncher. */
+  installUpdate: () => invoke<void>("install_update"),
+  onUpdateProgress: (cb: (p: { done: number; total: number | null }) => void): Promise<UnlistenFn> =>
+    listen<{ done: number; total: number | null }>("update-progress", (e) => cb(e.payload)),
   getSettings: () => invoke<Settings>("get_settings"),
   saveSettings: (settings: Settings) => invoke<Settings>("save_settings", { settings }),
   guardAlert: () => invoke<GuardAlert | null>("guard_alert"),

@@ -123,6 +123,14 @@ impl Service {
     }
 
     pub fn save_settings(&self, s: Settings) -> Result<Settings> {
+        let before = self.settings().start_with_windows;
+        if s.start_with_windows != before {
+            crate::autostart::apply(s.start_with_windows).map_err(|e| {
+                Error::Invalid(format!(
+                    "Windows no dejó cambiar el arranque automático ({e})."
+                ))
+            })?;
+        }
         settings::save(&self.app_dir, &s)?;
         *self.settings.lock().unwrap_or_else(|e| e.into_inner()) = s.clone();
         Ok(s)
