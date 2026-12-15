@@ -155,6 +155,10 @@ fn main() -> ExitCode {
     };
     let (json_out, force, agent) = (args.json, args.force, args.agent);
     let words: Vec<&str> = args.words.iter().map(String::as_str).collect();
+    // Only launch takes a server: anywhere else it would be silently ignored.
+    if args.server.is_some() && words.first() != Some(&"launch") {
+        return usage_error(json_out, "--server solo va con launch.");
+    }
 
     let (method, params) = match words.as_slice() {
         ["help"] | [] => {
@@ -230,6 +234,13 @@ fn main() -> ExitCode {
         && result["slots"]
             .as_array()
             .is_some_and(|s| s.iter().any(|x| x["outcome"] == "error"))
+    {
+        return ExitCode::FAILURE;
+    }
+    if method == "preset_stop"
+        && result["clients"]
+            .as_array()
+            .is_some_and(|c| c.iter().any(|x| !x["error"].is_null()))
     {
         return ExitCode::FAILURE;
     }

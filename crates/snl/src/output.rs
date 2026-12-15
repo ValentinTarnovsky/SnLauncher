@@ -216,12 +216,11 @@ pub fn presets(v: &Value) {
     ]];
     for p in list {
         let ids = p["instance_ids"].as_array().unwrap_or(&empty);
-        let open = ids
+        // Also a client of a slot removed while it was open: stopping the preset reaches it.
+        let open = instances
             .iter()
-            .filter(|id| {
-                instances.iter().any(|i| {
-                    i["id"] == **id && i["clients"].as_array().is_some_and(|c| !c.is_empty())
-                })
+            .filter(|i| {
+                i["preset"] == p["id"] && i["clients"].as_array().is_some_and(|c| !c.is_empty())
             })
             .count();
         rows.push(vec![

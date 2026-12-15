@@ -146,6 +146,12 @@ export const useStore = create<Store>((set, get) => {
         throw asUiError(e);
       }
       patchPreset(id, null);
+      // Its clients' rows go too: a new preset with the same name must not inherit them.
+      set((s) => {
+        const cards = { ...s.cards };
+        for (const key of Object.keys(cards)) if (key.startsWith(`${id}__`)) delete cards[key];
+        return { cards };
+      });
       await get().refresh();
     },
 

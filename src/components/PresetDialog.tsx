@@ -42,12 +42,15 @@ export function PresetDialog({
   const [error, setError] = useState<UiError | null>(null);
   const [busy, setBusy] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  /** Saving drops slots that already have a folder: asked once before it goes. */
+  const [confirmDrop, setConfirmDrop] = useState(false);
 
   useEffect(() => {
     if (open) {
       setDraft(draftOf(preset, view));
       setError(null);
       setConfirmDelete(false);
+      setConfirmDrop(false);
     }
     // Only when the dialog opens: later refreshes of `view` must not wipe what is being typed.
   }, [open, preset?.uid]);
@@ -76,8 +79,14 @@ export function PresetDialog({
       setBusy(false);
     }
   };
-  const submit = () => {
+  const dropped = preset ? preset.slots.filter((s) => !draft.slots.some((d) => d.key === s.key)).length : 0;
+  const submit = (confirmed = false) => {
     if (confirmDelete || gone) return;
+    if (dropped > 0 && !confirmed) {
+      setConfirmDrop(true);
+      return;
+    }
+    setConfirmDrop(false);
     const server = draft.server?.trim() || null;
     void run(() =>
       savePreset({ ...draft, name: draft.name.trim(), server }, preset ? { id: preset.id, uid: preset.uid } : undefined),
@@ -93,7 +102,20 @@ export function PresetDialog({
       }}
       title={preset ? "Editar preset" : "Nuevo preset"}
       footer={
-        confirmDelete ? (
+        confirmDrop ? (
+          <>
+            <p className="flex-1 text-xs text-text-secondary">
+              {dropped === 1 ? "Quitaste un cliente: se borra su carpeta" : `Quitaste ${dropped} clientes: se borran sus carpetas`}{" "}
+              (opciones, servers, mods y logs). Si está abierto, se borra cuando lo cierres.
+            </p>
+            <Button variant="ghost" size="sm" onClick={() => setConfirmDrop(false)} disabled={busy}>
+              Volver
+            </Button>
+            <Button variant="danger" size="sm" onClick={() => submit(true)} disabled={busy}>
+              Guardar igual
+            </Button>
+          </>
+        ) : confirmDelete ? (
           <>
             <p className="flex-1 text-xs text-text-secondary">
               Se borran el preset y las carpetas de sus clientes (opciones, servers y mods de cada uno). Los archivos de
@@ -123,7 +145,7 @@ export function PresetDialog({
             <Button variant="ghost" size="sm" onClick={onClose} disabled={busy}>
               Cancelar
             </Button>
-            <Button size="sm" onClick={submit} disabled={busy || gone || !draft.name.trim() || draft.slots.length === 0}>
+            <Button size="sm" onClick={() => submit()} disabled={busy || gone || !draft.name.trim() || draft.slots.length === 0}>
               {preset ? "Guardar" : "Crear"}
             </Button>
           </>

@@ -420,6 +420,22 @@ pub fn upsert_managed(
     Ok(inst)
 }
 
+/// Writes `inst` back as it was (undoing a preset change that failed halfway).
+pub fn restore(app_dir: &Path, inst: &Instance) -> Result<()> {
+    let _w = write_lock(app_dir)?;
+    save(app_dir, inst)
+}
+
+/// Removes an instance folder made a moment ago that holds only its settings (undoing a
+/// preset change that failed halfway); anything else in it keeps it.
+pub fn remove_fresh(app_dir: &Path, id: &str) -> Result<()> {
+    let _w = write_lock(app_dir)?;
+    let file = file_of(app_dir, id)?;
+    std::fs::remove_file(&file)?;
+    std::fs::remove_dir(file.parent().expect("instance folder"))?;
+    Ok(())
+}
+
 /// The default RAM within what the PC allows.
 fn default_ram(total_ram_mb: u64) -> u32 {
     let max = u64::from(MAX_RAM_MB).min(total_ram_mb / 512 * 512);

@@ -81,6 +81,7 @@ impl Service {
         let total_ram_mb = total_ram_mb();
         // A failure here only means no "Principal" instance; the app still opens.
         let _ = instances::ensure_default(&app_dir, total_ram_mb);
+        runner::sweep_trash(&app_dir);
         let settings = settings::load(&app_dir);
         Self {
             app_dir,
@@ -193,16 +194,25 @@ impl Service {
     pub fn create_preset(&self, d: &PresetDraft) -> Result<PresetView> {
         let _l = presets::lock();
         let p = presets::create(&self.app_dir, d, self.total_ram_mb)?;
-        self.materialize(&p)?;
+        if let Err(e) = presets::sync_slots(&self.app_dir, &p, self.total_ram_mb) {
+            let _ = presets::discard(&self.app_dir, &p.id);
+            return Err(e);
+        }
         Ok(p.view())
     }
 
     /// Saves the preset and brings its clients' instances in line at once, so a client started
     /// on its own (`snl launch`, a restart) already uses the new settings.
+    /// A failed save leaves everything as it was.
     pub fn update_preset(&self, id: &str, uid: &str, d: &PresetDraft) -> Result<PresetView> {
         let _l = presets::lock();
-        let p = presets::update(&self.app_dir, id, uid, d, self.total_ram_mb)?;
-        self.materialize(&p)?;
+        let (old, p) = presets::plan_update(&self.app_dir, id, uid, d, self.total_ram_mb)?;
+        presets::sync_slots(&self.app_dir, &p, self.total_ram_mb)?;
+        if let Err(e) = presets::save(&self.app_dir, &p) {
+            let _ = presets::sync_slots(&self.app_dir, &old, self.total_ram_mb);
+            return Err(e);
+        }
+        presets::remove_extras(&self.app_dir, &p, |inst| self.remove_managed(inst));
         Ok(p.view())
     }
 
@@ -284,6 +294,8 @@ impl Service {
         // Per slot: the client being placed and the polls in a row its window was already in
         // place. After 3 it is done: moving or minimizing it later is the user's call.
         let mut settled: Vec<(u32, u8)> = vec![(0, 0); ids.len()];
+        // A launch counts as pending only until its client shows up once.
+        let mut seen = vec![false; ids.len()];
         loop {
             let running = procs::running_instances(&self.app_dir);
             let mut all = true;
@@ -291,6 +303,7 @@ impl Service {
                 let Some(r) = running.get(id) else {
                     continue;
                 };
+                seen[k] = true;
                 let s = &mut settled[k];
                 if s.0 != r.pid {
                     *s = (r.pid, 0);
@@ -308,7 +321,8 @@ impl Service {
             }
             let pending = ids
                 .iter()
-                .any(|id| !running.contains_key(id) && starting(id));
+                .enumerate()
+                .any(|(k, id)| !seen[k] && !running.contains_key(id) && starting(id));
             if (all && !pending) || std::time::Instant::now() >= end {
                 return settled.iter().filter(|s| s.1 > 0).count();
             }

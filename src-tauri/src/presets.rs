@@ -88,7 +88,7 @@ fn file_of(app_dir: &Path, id: &str) -> Result<PathBuf> {
     Ok(root(app_dir).join(format!("{}.json", check_id(id)?)))
 }
 
-fn save(app_dir: &Path, p: &Preset) -> Result<()> {
+pub fn save(app_dir: &Path, p: &Preset) -> Result<()> {
     write_atomic(
         &file_of(app_dir, &p.id)?,
         serde_json::to_string_pretty(p)?.as_bytes(),
@@ -270,8 +270,32 @@ fn get_same(app_dir: &Path, id: &str, uid: &str) -> Result<Preset> {
     Ok(p)
 }
 
-/// Call with `lock()` held. Slots keep their key (and so their folder) when the draft
-/// carries it.
+/// Removes a preset file whose clients could not be made (a failed creation).
+pub fn discard(app_dir: &Path, id: &str) -> Result<()> {
+    std::fs::remove_file(file_of(app_dir, id)?)?;
+    Ok(())
+}
+
+/// The preset as it is and as `d` would leave it, without writing anything. Slots keep their
+/// key (and so their folder) when the draft carries it.
+pub fn plan_update(
+    app_dir: &Path,
+    id: &str,
+    uid: &str,
+    d: &PresetDraft,
+    total_ram_mb: u64,
+) -> Result<(Preset, Preset)> {
+    validate(d, total_ram_mb)?;
+    let old = get_same(app_dir, id, uid)?;
+    let mut p = old.clone();
+    let (name, server) = clean(d);
+    p.name = name;
+    p.server = server;
+    p.assign_keys(d.slots.clone());
+    Ok((old, p))
+}
+
+/// Call with `lock()` held. Writes the edit at once (tests and simple callers).
 pub fn update(
     app_dir: &Path,
     id: &str,
@@ -279,12 +303,7 @@ pub fn update(
     d: &PresetDraft,
     total_ram_mb: u64,
 ) -> Result<Preset> {
-    validate(d, total_ram_mb)?;
-    let mut p = get_same(app_dir, id, uid)?;
-    let (name, server) = clean(d);
-    p.name = name;
-    p.server = server;
-    p.assign_keys(d.slots.clone());
+    let (_, p) = plan_update(app_dir, id, uid, d, total_ram_mb)?;
     save(app_dir, &p)?;
     Ok(p)
 }
@@ -298,7 +317,21 @@ pub fn delete(
     remove_all: impl FnOnce(&[Instance]) -> Result<()>,
 ) -> Result<()> {
     let p = get_same(app_dir, id, uid)?;
-    remove_all(&managed(app_dir, &p.id))?;
+    let list = managed(app_dir, &p.id);
+    // A client folder whose settings cannot be read right now would be skipped and left
+    // behind with no preset: refuse instead.
+    let prefix = format!("{}__", p.id);
+    if let Ok(entries) = std::fs::read_dir(app_dir.join("instances")) {
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.starts_with(&prefix) && !list.iter().any(|i| i.id == name) {
+                return Err(Error::Invalid(format!(
+                    "No pude leer la carpeta del cliente {name}: probá de nuevo en un rato."
+                )));
+            }
+        }
+    }
+    remove_all(&list)?;
     std::fs::remove_file(file_of(app_dir, id)?)?;
     Ok(())
 }
@@ -311,28 +344,51 @@ pub fn managed(app_dir: &Path, preset_id: &str) -> Vec<Instance> {
         .collect()
 }
 
-/// Call with `lock()` held. Makes the preset's instances match its slots: one per slot
-/// (created or updated), and those of removed slots deleted through `remove` when they are
-/// not open. Returns the ids to start, in slot order.
+/// Call with `lock()` held. Makes one instance per slot (created or updated) and returns
+/// their ids in slot order. All or nothing: when one fails, the ones already written go back
+/// to what they were.
+pub fn sync_slots(app_dir: &Path, p: &Preset, total_ram_mb: u64) -> Result<Vec<String>> {
+    let mut ids = Vec::new();
+    let mut done: Vec<(String, Option<Instance>)> = Vec::new();
+    for (i, slot) in p.slots.iter().enumerate() {
+        let id = p.instance_id(slot.key);
+        let draft = slot_draft(&format!("{} {}", p.name, i + 1), slot, p.server.as_ref());
+        let before = instances::get(app_dir, &id).ok();
+        if let Err(e) = instances::upsert_managed(app_dir, &id, &p.id, &draft, total_ram_mb) {
+            for (id, before) in done.into_iter().rev() {
+                let _ = match before {
+                    Some(inst) => instances::restore(app_dir, &inst),
+                    None => instances::remove_fresh(app_dir, &id),
+                };
+            }
+            return Err(e);
+        }
+        done.push((id.clone(), before));
+        ids.push(id);
+    }
+    Ok(ids)
+}
+
+/// Call with `lock()` held. Deletes, through `remove`, the instances of slots the preset no
+/// longer has; an open one stays until it is closed (a later save or run removes it).
+pub fn remove_extras(app_dir: &Path, p: &Preset, remove: impl Fn(&Instance) -> Result<()>) {
+    let ids = p.instance_ids();
+    for extra in managed(app_dir, &p.id) {
+        if !ids.contains(&extra.id) {
+            let _ = remove(&extra);
+        }
+    }
+}
+
+/// Call with `lock()` held. `sync_slots`, then `remove_extras`.
 pub fn materialize(
     app_dir: &Path,
     p: &Preset,
     total_ram_mb: u64,
     remove: impl Fn(&Instance) -> Result<()>,
 ) -> Result<Vec<String>> {
-    let mut ids = Vec::new();
-    for (i, slot) in p.slots.iter().enumerate() {
-        let id = p.instance_id(slot.key);
-        let draft = slot_draft(&format!("{} {}", p.name, i + 1), slot, p.server.as_ref());
-        instances::upsert_managed(app_dir, &id, &p.id, &draft, total_ram_mb)?;
-        ids.push(id);
-    }
-    for extra in managed(app_dir, &p.id) {
-        if !ids.contains(&extra.id) {
-            // An open one stays until it is closed; a later save or run removes it.
-            let _ = remove(&extra);
-        }
-    }
+    let ids = sync_slots(app_dir, p, total_ram_mb)?;
+    remove_extras(app_dir, p, remove);
     Ok(ids)
 }
 
@@ -442,6 +498,56 @@ mod tests {
         assert_eq!(all.borrow().len(), 3);
         assert!(list(d.path()).is_empty());
         assert!(instances::list(d.path()).is_empty());
+    }
+
+    #[test]
+    fn a_failed_sync_puts_the_written_clients_back() {
+        let d = tempfile::tempdir().unwrap();
+        let p = create(
+            d.path(),
+            &draft(
+                "Back",
+                vec![slot("1.21.11", Some("Alpha_1")), slot("1.21.11", None)],
+            ),
+            32768,
+        )
+        .unwrap();
+        sync_slots(d.path(), &p, 32768).unwrap();
+        // Client 2's id belongs to a user instance now: syncing a new edit fails on it.
+        let (_, mut next) = plan_update(
+            d.path(),
+            &p.id,
+            &p.uid,
+            &draft(
+                "Back",
+                vec![p.slots[0].clone(), p.slots[1].clone(), slot("1.8.9", None)],
+            ),
+            32768,
+        )
+        .unwrap();
+        next.slots[0].account = Some("Beta_2".into());
+        let blocker = instances::get(d.path(), "back__2").unwrap();
+        let mut foreign = blocker.clone();
+        foreign.preset = None;
+        instances::restore(d.path(), &foreign).unwrap();
+        assert!(sync_slots(d.path(), &next, 32768).is_err());
+        assert_eq!(
+            instances::get(d.path(), "back__1")
+                .unwrap()
+                .account
+                .as_deref(),
+            Some("Alpha_1"),
+            "client 1 went back"
+        );
+        assert!(
+            instances::get(d.path(), "back__3").is_err(),
+            "nothing new left behind"
+        );
+        assert_eq!(
+            get(d.path(), &p.id).unwrap(),
+            p,
+            "the preset file never changed"
+        );
     }
 
     #[test]

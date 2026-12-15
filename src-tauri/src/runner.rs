@@ -163,8 +163,9 @@ pub fn remove_instance(app_dir: &Path, id: &str) -> Result<()> {
     isolation::remove(&dir)
 }
 
-/// Deletes several instances' folders, all or none: every claim is taken first, so one open
-/// client stops the whole deletion before any folder goes.
+/// Deletes several instances' folders, all or none: every claim is taken first (one open
+/// client stops it all), then every folder is renamed aside (one locked folder puts the
+/// others back), and only then are they deleted.
 pub fn remove_instances(app_dir: &Path, ids: &[String]) -> Result<()> {
     let mut claims = Vec::new();
     let mut dirs = Vec::new();
@@ -173,11 +174,39 @@ pub fn remove_instances(app_dir: &Path, ids: &[String]) -> Result<()> {
         claims.push(Claim::take(app_dir, id, Some(&dir))?);
         dirs.push(dir);
     }
+    let mut staged: Vec<(PathBuf, PathBuf)> = Vec::new();
     for dir in dirs.iter().filter(|d| d.exists()) {
-        isolation::remove(dir)?;
+        let name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("x");
+        let aside = dir.with_file_name(format!(".trash-{name}-{}", uuid::Uuid::new_v4().simple()));
+        if let Err(e) = std::fs::rename(dir, &aside) {
+            for (from, to) in staged.into_iter().rev() {
+                let _ = std::fs::rename(&to, &from);
+            }
+            return Err(Error::Invalid(format!(
+                "No pude borrar {} (algún programa tiene abierto un archivo suyo): {e}",
+                dir.display()
+            )));
+        }
+        staged.push((dir.clone(), aside));
     }
     drop(claims);
+    for (_, aside) in &staged {
+        // A leftover is swept on the next start (`sweep_trash`).
+        let _ = isolation::remove(aside);
+    }
     Ok(())
+}
+
+/// Deletes folders a deletion renamed aside but could not finish removing.
+pub fn sweep_trash(app_dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(app_dir.join("instances")) else {
+        return;
+    };
+    for e in entries.flatten() {
+        if e.file_name().to_string_lossy().starts_with(".trash-") {
+            let _ = isolation::remove(&e.path());
+        }
+    }
 }
 
 pub async fn launch(ctx: &Ctx, req: &Request<'_>) -> Result<Started> {

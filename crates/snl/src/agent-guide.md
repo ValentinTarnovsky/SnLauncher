@@ -18,7 +18,7 @@ Add `--json` to any command for one JSON value on stdout.
 | `snl wait <instance> [--timeout S]` | Waits until the instance's client shows its window, the game is up (default 180 s). Exit 1 on timeout. |
 | `snl presets` | The multi-open presets: name, clients by version, server, how many are open. |
 | `snl preset run <preset>` | Starts every client of the preset that is not open, all at once, and puts their windows in a grid on the main screen as they show up. Returns when every client's process started (or failed: exit 1). |
-| `snl preset stop <preset> [--force]` | Asks every open client of the preset to close (exit 3 when some could not be asked: add `--force`). |
+| `snl preset stop <preset> [--force]` | Asks every open client of the preset to close (exit 3 when some could not be asked: add `--force`; exit 1 when one failed, the others still ran). |
 | `snl arrange <preset>` | Puts the preset's open windows back in their grid. |
 | `snl stop <instance>` | Asks the client to close like its window's X button: Minecraft saves and exits on its own within seconds. |
 | `snl stop <instance> --force` | Ends the process at once. Use it when `stop` reports no window (a client stuck while closing, common in 1.8.9) or when the client did not close after about 20 s. |
