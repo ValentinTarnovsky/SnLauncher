@@ -103,7 +103,7 @@ export default function App() {
           </div>
         )}
         {view && own.length > 0 && (
-          <div className="grid grid-cols-[repeat(auto-fill,minmax(280px,1fr))] gap-4">
+          <div className="grid grid-cols-[repeat(auto-fill,minmax(320px,1fr))] gap-4">
             {own.map((inst) => (
               <InstanceCard
                 key={inst.id}
@@ -147,7 +147,7 @@ export default function App() {
             )}
           </section>
         )}
-        {view && <OfficialClients clients={view.official} now={now} />}
+        {view && <OfficialClients clients={view.official} versions={view.versions} now={now} />}
       </main>
       <SettingsDialog
         open={settingsOpen}

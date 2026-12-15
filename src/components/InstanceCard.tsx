@@ -49,9 +49,11 @@ export function InstanceCard({
   return (
     <article className="flex flex-col gap-3 rounded-card border border-border bg-card/70 p-4 backdrop-blur-md">
       <header className="flex items-start justify-between gap-3">
-        <BlockIcon src={blockFor(inst.version, versions.find((v) => v.id === inst.version)?.loader)} />
+        <BlockIcon src={blockFor(shownVersion, loader || undefined)} />
         <div className="min-w-0 flex-1">
-          <h3 className="truncate text-sm font-semibold">{inst.name}</h3>
+          <h3 className="truncate text-sm font-semibold" title={inst.name}>
+            {inst.name}
+          </h3>
           <p className="mt-0.5 text-xs text-text-secondary">
             <span className="font-mono">{shownVersion}</span> · {loaderLabel(loader)} · {formatRamMb(inst.ram_mb)}
           </p>

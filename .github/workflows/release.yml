@@ -114,7 +114,7 @@ jobs:
           cp "target/release/bundle/nsis/SnLauncher_${version}_x64-setup.exe.sig" out/
           cp target/release/snlauncher.exe out/portable/SnLauncher.exe
           cp target/release/snl.exe out/portable/snl.exe
-          cp LICENSE.md out/portable/
+          cp LICENSE.md THIRD-PARTY-NOTICES.md out/portable/
           (cd out/portable && 7z a -tzip "../SnLauncher-${version}-portable.zip" . > /dev/null)
           cd out
           for f in *.exe *.zip; do

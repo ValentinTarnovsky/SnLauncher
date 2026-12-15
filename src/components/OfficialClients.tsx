@@ -1,6 +1,6 @@
 import { useRef, useState } from "react";
 import { Square } from "lucide-react";
-import { api, asUiError, type ClientView, type UiError } from "../lib/api";
+import { api, asUiError, type ClientView, type UiError, type VersionView } from "../lib/api";
 import { formatBytes, formatUptime } from "../lib/format";
 import { useStore } from "../store";
 import { Button, Sparkline, StatusDot } from "./ui";
@@ -11,7 +11,15 @@ import { BlockIcon } from "./BlockIcon";
 const FORCE_AFTER_MS = 20_000;
 
 /** Lunar clients the official launcher opened: SnLauncher shows their RAM and can close them. */
-export function OfficialClients({ clients, now }: { clients: ClientView[]; now: number }) {
+export function OfficialClients({
+  clients,
+  versions,
+  now,
+}: {
+  clients: ClientView[];
+  versions: VersionView[];
+  now: number;
+}) {
   if (clients.length === 0) return null;
   return (
     <section className="mt-8 flex flex-col gap-3" aria-label="Lunar oficial">
@@ -21,16 +29,16 @@ export function OfficialClients({ clients, now }: { clients: ClientView[]; now: 
           Los abrió el launcher oficial: SnLauncher vigila su RAM y avisa, pero no les pone tope ni los reinicia.
         </p>
       </div>
-      <div className="grid grid-cols-[repeat(auto-fill,minmax(280px,1fr))] gap-4">
+      <div className="grid grid-cols-[repeat(auto-fill,minmax(320px,1fr))] gap-4">
         {clients.map((c) => (
-          <OfficialCard key={c.pid} client={c} now={now} />
+          <OfficialCard key={c.pid} client={c} now={now} loader={versions.find((v) => v.id === c.version)?.loader} />
         ))}
       </div>
     </section>
   );
 }
 
-function OfficialCard({ client, now }: { client: ClientView; now: number }) {
+function OfficialCard({ client, now, loader }: { client: ClientView; now: number; loader?: string }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<UiError | null>(null);
   const [needsForce, setNeedsForce] = useState(false);
@@ -57,7 +65,7 @@ function OfficialCard({ client, now }: { client: ClientView; now: number }) {
   return (
     <article className="flex flex-col gap-3 rounded-card border border-border bg-card/70 p-4 backdrop-blur-md">
       <header className="flex items-start gap-3">
-        <BlockIcon src={blockFor(client.version)} />
+        <BlockIcon src={blockFor(client.version, loader)} />
         <div className="min-w-0 flex-1">
           <h3 className="truncate text-sm font-semibold">Lunar Client</h3>
           <p className="mt-0.5 text-xs text-text-secondary">
