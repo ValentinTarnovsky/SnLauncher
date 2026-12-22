@@ -714,13 +714,18 @@ impl Service {
             .join(&inst.id)
             .join("logs")
             .join("stdout.log");
+        let mut file_id = None;
         let (lines, end) = match std::fs::File::open(&file) {
-            Ok(f) => last_lines(f, tail, 2 * 1024 * 1024)?,
+            Ok(f) => {
+                file_id = snl_protocol::file_id(&f);
+                last_lines(f, tail, 2 * 1024 * 1024)?
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Vec::new(), 0),
             Err(e) => return Err(e.into()),
         };
         Ok(Logs {
             path: file,
+            file_id,
             lines: lines.iter().map(|l| snl_protocol::redact(l)).collect(),
             end,
         })
@@ -868,6 +873,8 @@ fn memory_view(g: &snl_protocol::GuardSettings) -> MemoryView {
 #[derive(Debug, Serialize)]
 pub struct Logs {
     pub path: PathBuf,
+    /// Which file was read (`snl_protocol::file_id`): a new client writes another one.
+    pub file_id: Option<String>,
     pub lines: Vec<String>,
     /// Byte offset the lines end at: the last complete line, so a half-written one is read
     /// again by whoever follows the file from here.

@@ -15,7 +15,7 @@ Add `--json` to any command for one JSON value on stdout.
 | `snl instances` | The instances (with `--json`: only the list) |
 | `snl versions` | Versions SnLauncher can start (with `--json`: only the list) |
 | `snl launch <instance> [--server host:port]` | Starts an instance, by id or by name. Downloads what is missing first (one progress line per stage on stderr). Returns when the game **process** has started, not when it reaches the menu (that takes 20 to 60 s more). `--server` joins that server on start, this time only (an instance can also have a saved server). |
-| `snl wait <instance> [--timeout S]` | Waits until the instance's client shows its window, the game is up (default 180 s). Exit 1 on timeout. |
+| `snl wait <instance> [--timeout S]` | Waits until the instance's client shows its window, the game is up (default 180 s; `0` only looks once). Exit 1 on timeout. |
 | `snl presets` | The multi-open presets: name, clients by version, server, how many are open. |
 | `snl preset run <preset>` | Starts every client of the preset that is not open, all at once, and puts their windows in a grid on the main screen as they show up. Returns when every client's process started (or failed: exit 1). |
 | `snl preset stop <preset> [--force]` | Asks every open client of the preset to close (exit 3 when some could not be asked: add `--force`; exit 1 when one failed, the others still ran). |
@@ -27,7 +27,7 @@ Add `--json` to any command for one JSON value on stdout.
 | `snl stop <instance>` | Asks the client to close like its window's X button: Minecraft saves and exits on its own within seconds. |
 | `snl stop <instance> --force` | Ends the process at once. Use it when `stop` reports no window (a client stuck while closing, common in 1.8.9) or when the client did not close after about 20 s. |
 | `snl restart <instance>` | Closes the client like its X button, waits up to 30 s for Minecraft to save and close, then starts it again (progress on stderr). Exit code 3 when it did not close on its own: add `--force`. |
-| `snl logs <instance> [--tail N] [--follow]` | The last N lines (default 50) of the game's output; `--follow` keeps printing new lines until Ctrl+C. Tokens are hidden. |
+| `snl logs <instance> [--tail N] [--follow]` | The last N lines (default 50) of the game's output; `--follow` keeps printing new lines until Ctrl+C, also of the clients the instance starts later. Tokens are hidden. |
 | `snl help --agent` | This guide (`--json`: `{"help": "..."}`). |
 
 ## Exit codes
@@ -42,7 +42,7 @@ Add `--json` to any command for one JSON value on stdout.
 - `status`: `{lunar:{found, official_launcher_open, accounts:[{local_id, name, active, expires_at, expired}]}, versions:[{id, loader}], instances:[...], presets:[...], official:[...], total_ram_mb, memory:{commit_bytes, commit_limit_bytes, level}}`. `memory` is the PC's committed memory against its limit (RAM + page file); `level` is `ok`, `warn` or `critical` by the RAM guardian's settings. `official`: Lunar clients the official launcher started, as clients with an empty `instance_id` (shown for their RAM; `snl` does not stop them).
 - instance: `{uid, id, name, version, ram_mb, isolated, account, width, height, server, preset, clients:[{pid, instance_id, instance_name, version, started_at, private_bytes, window, level, xmx_mb, ram_history}]}`. `server`: joined on start; `preset`: the preset whose client it is. A client's `level` (`ok`, `warn`, `critical`) is its memory above its own `-Xmx`. `clients` is empty while it is closed; `started_at` is Unix seconds; `private_bytes` is the commit charge, the memory SnLauncher's RAM guardian watches; `window` false means starting or stuck; `ram_history` is its commit in MB every 5 s, oldest first, up to 5 minutes.
 - `launch`: `{instance, outcome: "started", pid, account}`; `restart`: the same with `outcome` `restarted`, or `needs_force` (no pid).
-- `logs`: `{path, lines}`; with `--follow --json`, then one `{"line": ...}` per new line.
+- `logs`: `{path, lines, end, file_id}` (`path` is the current client's output; the one before it stays next to it as `stdout.prev.log`, raw, so read it only through a filter that hides tokens); with `--follow --json`, then one `{"line": ...}` per new line.
 - `stop`: `{instance, outcome}` with `closing`, `no_window`, `refused` (Windows refused the close request), `killed` or `not_running`.
 - `presets`: `[{uid, id, name, server, slots:[{version, account, ram_mb}], instance_ids}]`; `instance_ids[k]` is the instance that runs slot k (id `<preset>__<key>`, the slot's stable `key`), listed in `status` with `preset` set.
 - `preset run`: `{preset, name, slots:[{instance_id, outcome: started|running|error, pid, account, error:{code, message}}]}`.

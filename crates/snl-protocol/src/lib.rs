@@ -275,6 +275,26 @@ pub struct AccountView {
     pub expired: bool,
 }
 
+/// What tells a file apart from another one that takes its path later: its volume and file
+/// index. Creation times do not (Windows gives a file made again under the same name the old
+/// one). `None` when Windows does not say.
+pub fn file_id(file: &std::fs::File) -> Option<String> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+    // SAFETY: zeroed POD struct.
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: a handle borrowed from a live `File` and a valid out pointer.
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle().cast(), &mut info) };
+    (ok != 0).then(|| {
+        format!(
+            "{:x}-{:x}{:08x}",
+            info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow
+        )
+    })
+}
+
 /// Hides session tokens in a line of game output, the same way wherever it is shown: any JWT,
 /// wherever it starts (a URL path, a JSON value), and the value of an access token field or
 /// argument (`--accessToken X`, `accessToken=X`, `"accessToken": "Bearer X"`, `access_token`).
@@ -418,6 +438,20 @@ mod tests {
         ] {
             assert_eq!(redact(&input), want);
         }
+    }
+
+    #[test]
+    fn a_file_made_again_under_the_same_name_is_another_file() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("stdout.log");
+        std::fs::write(&p, "a").unwrap();
+        let first = std::fs::File::open(&p).unwrap();
+        let id = file_id(&first).unwrap();
+        assert_eq!(file_id(&std::fs::File::open(&p).unwrap()).unwrap(), id);
+        std::fs::rename(&p, d.path().join("stdout.prev.log")).unwrap();
+        std::fs::write(&p, "a").unwrap();
+        assert_ne!(file_id(&std::fs::File::open(&p).unwrap()).unwrap(), id);
+        assert_eq!(file_id(&first).unwrap(), id, "a rename keeps it");
     }
 
     #[test]

@@ -2,6 +2,7 @@
 //! control pipe (see `src-tauri/src/ctl.rs`) and starts it when it is closed.
 
 mod client;
+mod follow;
 mod output;
 
 use serde_json::{Value, json};
@@ -11,6 +12,10 @@ const USAGE: &str = "Uso: snl <status|instances|versions|presets|launch <instanc
 
 /// How long `snl wait` waits by default for a client's window, in seconds.
 const WAIT_DEFAULT_S: u64 = 180;
+/// Longest `--timeout` taken, a week: anything above means "as long as it takes".
+const WAIT_MAX_S: u64 = 7 * 24 * 3600;
+/// The least a look at the app gets, so `--timeout 0` still means "is it open now?".
+const WAIT_LOOK: std::time::Duration = std::time::Duration::from_secs(2);
 
 const AGENT_GUIDE: &str = include_str!("agent-guide.md");
 
@@ -78,14 +83,28 @@ fn parse(raw: &[String]) -> Result<Args, String> {
 }
 
 /// `snl wait`: polls until the instance's client shows its window (the game is up), or
-/// `timeout_s` passes (exit 1).
+/// `timeout_s` passes (exit 1). Each look at the app gets only the time left: one that hangs,
+/// or an app slow to start, never holds the command past its deadline.
 fn wait(wanted: &str, timeout_s: u64, json_out: bool) -> ExitCode {
+    let timeout_s = timeout_s.min(WAIT_MAX_S);
     let end = std::time::Instant::now() + std::time::Duration::from_secs(timeout_s);
     let wanted = wanted.trim().to_lowercase();
+    let mut first = true;
+    let mut last_seen = "no está abierta";
     loop {
-        let view = match client::call("status", Value::Null, |_| {}) {
-            Ok(v) => v,
-            Err(e) => return fail(json_out, &e),
+        let left = end.saturating_duration_since(std::time::Instant::now());
+        let look = if first { left.max(WAIT_LOOK) } else { left };
+        first = false;
+        let timed_out = |why: &str| {
+            fail(
+                json_out,
+                &format!("Pasaron {timeout_s} s y {wanted} {why}."),
+            )
+        };
+        let view = match client::call_within("status", Value::Null, look) {
+            Some(Ok(v)) => v,
+            Some(Err(e)) => return fail(json_out, &e),
+            None => return timed_out(last_seen),
         };
         let empty = Vec::new();
         let list = view["instances"].as_array().unwrap_or(&empty);
@@ -122,18 +141,16 @@ fn wait(wanted: &str, timeout_s: u64, json_out: bool) -> ExitCode {
             }
             return ExitCode::SUCCESS;
         }
-        if std::time::Instant::now() >= end {
-            let why = if client.is_some() {
-                "sigue sin ventana"
-            } else {
-                "no está abierta"
-            };
-            return fail(
-                json_out,
-                &format!("Pasaron {timeout_s} s y {wanted} {why}."),
-            );
+        last_seen = if client.is_some() {
+            "sigue sin ventana"
+        } else {
+            "no está abierta"
+        };
+        let left = end.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return timed_out(last_seen);
         }
-        std::thread::sleep(std::time::Duration::from_secs(1));
+        std::thread::sleep(left.min(std::time::Duration::from_secs(1)));
     }
 }
 
@@ -315,8 +332,12 @@ fn main() -> ExitCode {
         let Some(path) = result["path"].as_str() else {
             return ExitCode::FAILURE;
         };
-        let from = result["end"].as_u64().unwrap_or(0);
-        return output::follow(std::path::Path::new(path), from, json_out);
+        let log = follow::Follower::new(
+            path.into(),
+            result["end"].as_u64().unwrap_or(0),
+            result["file_id"].as_str().map(str::to_string),
+        );
+        return output::follow(log, json_out);
     }
     let needs_force = result["outcome"] == "no_window"
         || result["outcome"] == "refused"

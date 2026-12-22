@@ -14,6 +14,9 @@ use std::process::{Command, Stdio};
 /// JVM property that marks a client as started by SnLauncher (and by which instance).
 pub const INSTANCE_PROPERTY: &str = "snlauncher.instance";
 
+/// The output of the client before the last one, next to `stdout.log`.
+pub const PREV_LOG: &str = "stdout.prev.log";
+
 /// Everything needed to build the command line, already resolved and checked.
 pub struct Inputs<'a> {
     pub java: &'a Path,
@@ -230,6 +233,9 @@ pub fn spawn(plan: &Plan, stdout_log: &Path) -> Result<std::process::Child> {
     // closing that terminal never takes the game with it.
     const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
     const ACCESS_DENIED: i32 = 5;
+    // The previous output stays one more round (it may say why that client crashed), and this
+    // one is always a new file, which is how `snl logs --follow` notices the new client.
+    let _ = std::fs::rename(stdout_log, stdout_log.with_file_name(PREV_LOG));
     let log = std::fs::File::create(stdout_log)?;
     let start = |flags: u32| -> std::io::Result<std::process::Child> {
         Command::new(&plan.program)
@@ -374,6 +380,23 @@ mod tests {
         let x = log4j_config(Path::new(r"C:\inst\logs"));
         assert!(x.contains(r#"fileName="C:\inst\logs\latest.log""#));
         assert!(x.contains("%d{HH:mm:ss}"));
+    }
+
+    #[test]
+    fn a_new_client_writes_a_new_log_and_keeps_the_last_one() {
+        let d = tempfile::tempdir().unwrap();
+        let log = d.path().join("logs").join("stdout.log");
+        for word in ["first", "second"] {
+            let plan = Plan {
+                program: "cmd".into(),
+                args: vec!["/C".into(), "echo".into(), word.into()],
+                cwd: d.path().to_path_buf(),
+            };
+            spawn(&plan, &log).unwrap().wait().unwrap();
+        }
+        let read = |p: &Path| std::fs::read_to_string(p).unwrap().trim().to_string();
+        assert_eq!(read(&log), "second");
+        assert_eq!(read(&log.with_file_name(PREV_LOG)), "first");
     }
 
     #[test]

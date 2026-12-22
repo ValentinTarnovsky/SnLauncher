@@ -414,39 +414,20 @@ pub fn log_lines(v: &Value) {
     }
 }
 
-/// Prints what is appended to `path` from byte `from` on until interrupted (Ctrl+C), like
-/// `tail -f`. Tokens are hidden the same way the app hides them.
-pub fn follow(path: &std::path::Path, from: u64, json: bool) -> std::process::ExitCode {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut pos = from;
-    let mut pending = String::new();
+/// Prints what is appended to the log until interrupted (Ctrl+C), like `tail -F`: when a new
+/// client starts, its log is followed from the beginning. Tokens are hidden the same way the
+/// app hides them.
+pub fn follow(mut log: crate::follow::Follower, json: bool) -> std::process::ExitCode {
     loop {
         std::thread::sleep(std::time::Duration::from_millis(500));
-        let Ok(mut f) = std::fs::File::open(path) else {
-            continue;
-        };
-        let len = f.metadata().map(|m| m.len()).unwrap_or(0);
-        if len < pos {
-            pos = 0; // a new client started and rewrote the file
-        }
-        if len == pos || f.seek(SeekFrom::Start(pos)).is_err() {
-            continue;
-        }
-        let mut buf = Vec::new();
-        if f.read_to_end(&mut buf).is_err() {
-            continue;
-        }
-        pos += buf.len() as u64;
-        pending.push_str(&String::from_utf8_lossy(&buf));
-        while let Some(i) = pending.find('\n') {
-            let line: String = pending.drain(..=i).collect();
-            let line = snl_protocol::redact(line.trim_end_matches(['\r', '\n']));
+        log.poll(&mut |line| {
+            let line = snl_protocol::redact(line);
             if json {
                 println!("{}", serde_json::json!({ "line": line }));
             } else {
                 println!("{line}");
             }
-        }
+        });
     }
 }
 
