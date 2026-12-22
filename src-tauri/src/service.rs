@@ -801,6 +801,17 @@ impl Service {
         self.guard().alert.clone()
     }
 
+    /// Deletes the game builds nothing needs any more (see `cleanup`). Blocking, and launches
+    /// wait for it: for a thread of its own.
+    pub fn free_disk(&self) -> Result<crate::cleanup::Freed> {
+        let _launches_wait = runner::no_preparations();
+        // Without a full look at what runs, nothing is known to be free.
+        let Some(in_use) = procs::java_arguments() else {
+            return Ok(crate::cleanup::Freed::default());
+        };
+        crate::cleanup::sweep(&self.app_dir, &in_use, std::time::SystemTime::now())
+    }
+
     /// Opens the official Lunar launcher, which the game needs to refresh an expired session.
     pub fn open_official_launcher(&self) -> Result<()> {
         let exe = install::official_launcher_exe().ok_or_else(|| {

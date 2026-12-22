@@ -247,7 +247,10 @@ pub fn create(app_dir: &Path, d: &PresetDraft, total_ram_mb: u64) -> Result<Pres
             .open(&file)
         {
             Ok(_) => {
-                save(app_dir, &p)?;
+                if let Err(e) = save(app_dir, &p) {
+                    let _ = std::fs::remove_file(&file);
+                    return Err(e);
+                }
                 return Ok(p);
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,

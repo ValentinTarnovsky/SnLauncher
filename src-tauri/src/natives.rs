@@ -8,7 +8,7 @@ use crate::paths::join_under;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-const DONE_MARKER: &str = ".snl-complete";
+pub const DONE_MARKER: &str = ".snl-complete";
 
 /// Folder name for a set of natives: the first 16 hex digits of the SHA-1 of their checksums.
 pub fn key(meta: &LaunchMeta) -> String {
@@ -27,6 +27,7 @@ pub fn ensure(meta: &LaunchMeta, multiver: &Path, root: &Path) -> Result<PathBuf
     let key = key(meta);
     let dir = root.join(&key);
     if intact(&dir) {
+        crate::cleanup::mark_used(&dir.join(DONE_MARKER));
         return Ok(dir);
     }
     std::fs::create_dir_all(root)?;

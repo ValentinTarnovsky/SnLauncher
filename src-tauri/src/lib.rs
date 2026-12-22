@@ -2,6 +2,7 @@
 
 mod appwin;
 mod autostart;
+pub mod cleanup;
 mod cli_install;
 mod commands;
 mod ctl;
@@ -40,6 +41,7 @@ pub fn run() {
     let service = std::sync::Arc::new(service::Service::new(app_dir));
     let ctl_service = service.clone();
     let guard_service = service.clone();
+    let disk_service = service.clone();
     let exit_service = service.clone();
     let runtime_file = std::sync::Arc::new(std::sync::Mutex::new(None::<std::path::PathBuf>));
     let runtime_slot = runtime_file.clone();
@@ -79,6 +81,20 @@ pub fn run() {
                         eprintln!("version list not refreshed: {e}");
                     }
                     tokio::time::sleep(std::time::Duration::from_secs(6 * 3600)).await;
+                }
+            });
+            // Old game builds pile up fast: cleared once things are quiet, then twice a day.
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_secs(3 * 60));
+                loop {
+                    match disk_service.free_disk() {
+                        Ok(f) if f.items > 0 => {
+                            eprintln!("freed {} MB ({} items)", f.bytes >> 20, f.items)
+                        }
+                        Ok(_) => {}
+                        Err(e) => eprintln!("disk cleanup stopped: {e}"),
+                    }
+                    std::thread::sleep(std::time::Duration::from_secs(12 * 3600));
                 }
             });
             // Arrancar con Windows follows the setting, and the exe's current folder.

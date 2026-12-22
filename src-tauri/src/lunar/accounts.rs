@@ -179,8 +179,10 @@ impl Accounts {
 
 /// Compares ISO-8601 UTC timestamps by their `YYYY-MM-DDTHH:MM:SS` prefix.
 pub fn is_expired(expires_at: &str, now_iso: &str) -> bool {
-    let n = 19;
-    expires_at.len() < n || now_iso.len() < n || expires_at[..n] <= now_iso[..n]
+    match (expires_at.get(..19), now_iso.get(..19)) {
+        (Some(expires), Some(now)) => expires <= now,
+        _ => true,
+    }
 }
 
 /// `YYYY-MM-DDTHH:MM:SS` for a Unix time (UTC), without a date library.
@@ -298,5 +300,9 @@ mod tests {
             "2026-12-14T07:06:53.000Z",
             "2026-12-14T07:06:52"
         ));
+        assert!(
+            is_expired("2026-12-14T07:06:5\u{f1}.000Z", "2026-12-14T07:06:52"),
+            "not a date: expired, never a crash"
+        );
     }
 }

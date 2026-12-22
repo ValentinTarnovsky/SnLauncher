@@ -103,34 +103,45 @@ pub async fn fetch(
     installation_id: &str,
     cache_dir: &Path,
 ) -> Result<Fetched> {
-    let (text, live) = match fetch_live(client, version, module, installation_id).await {
-        Ok(raw) => (raw, true),
-        Err(live_err) => {
-            // Only an answer for this very module: another module's files would not match.
-            let legacy = crate::lunar::versions::CATALOG
-                .iter()
-                .any(|(v, l)| *v == version && l.module() == module)
-                .then(|| cache_dir.join(format!("launch-{version}.json")));
-            let cached = std::fs::read_to_string(cache_path(cache_dir, version, module))
-                .or_else(|e| match &legacy {
-                    Some(old) => std::fs::read_to_string(old),
-                    None => Err(e),
-                })
-                .map_err(|_| match live_err {
-                    Error::Http(_) => Error::MetaUnavailable(version.to_string()),
-                    other => other,
-                })?;
-            (cached, false)
+    match fetch_live(client, version, module, installation_id).await {
+        Ok(text) => Fetched::read(text, module, true)?
+            .ok_or_else(|| Error::UnknownVersion(version.to_string())),
+        Err(live_err) => cached(version, module, cache_dir).ok_or(match live_err {
+            Error::Http(_) => Error::MetaUnavailable(version.to_string()),
+            other => other,
+        }),
+    }
+}
+
+/// The last answer for `version` and this very module (another module's files would not match)
+/// whose files were all on disk.
+pub fn cached(version: &str, module: &str, cache_dir: &Path) -> Option<Fetched> {
+    let legacy = crate::lunar::versions::CATALOG
+        .iter()
+        .any(|(v, l)| *v == version && l.module() == module)
+        .then(|| cache_dir.join(format!("launch-{version}.json")));
+    let text = std::fs::read_to_string(cache_path(cache_dir, version, module))
+        .ok()
+        .or_else(|| std::fs::read_to_string(legacy?).ok())?;
+    Fetched::read(text, module, false).ok()?
+}
+
+/// Every answer saved in `cache_dir`, for any version and module: what an offline launch may
+/// need. An unreadable one is an error, so nothing it names is taken for unneeded.
+pub fn all_cached(cache_dir: &Path) -> Result<Vec<Fetched>> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(cache_dir)? {
+        let e = e?;
+        let name = e.file_name().to_string_lossy().into_owned();
+        if name.starts_with("launch-") && name.ends_with(".json") {
+            out.extend(Fetched::read(
+                std::fs::read_to_string(e.path())?,
+                "",
+                false,
+            )?);
         }
-    };
-    let meta = parse(&text).ok_or_else(|| Error::UnknownVersion(version.to_string()))?;
-    Ok(Fetched {
-        meta,
-        raw: serde_json::from_str(&text)?,
-        text,
-        live,
-        module: module.to_string(),
-    })
+    }
+    Ok(out)
 }
 
 fn cache_path(cache_dir: &Path, version: &str, module: &str) -> std::path::PathBuf {
@@ -144,10 +155,24 @@ pub struct Fetched {
     text: String,
     /// `false` when it came from the cache (no network).
     pub live: bool,
-    module: String,
+    pub module: String,
 }
 
 impl Fetched {
+    /// `None` when Lunar says it failed.
+    fn read(text: String, module: &str, live: bool) -> Result<Option<Self>> {
+        let Some(meta) = parse(&text) else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            meta,
+            raw: serde_json::from_str(&text)?,
+            text,
+            live,
+            module: module.to_string(),
+        }))
+    }
+
     /// Saves this answer as the last one whose files are all on disk. Call it only after the
     /// install succeeded, so an offline launch never picks a build that is half downloaded.
     pub fn remember(&self, version: &str, cache_dir: &Path) -> Result<()> {
@@ -234,6 +259,20 @@ pub(crate) mod tests {
         assert_eq!(m.jre.folder_checksum, "abc123");
         assert_eq!(m.ui.source_sha1, "def999");
         assert_eq!(m.base_modpack.unwrap().version, "0.0.28");
+    }
+
+    #[test]
+    fn a_saved_answer_is_found_by_its_module_only() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("launch-9.9-lunar.json"), SAMPLE).unwrap();
+        assert!(cached("9.9", "fabric", d.path()).is_none());
+        let f = cached("9.9", "lunar", d.path()).unwrap();
+        assert!(!f.live && f.module == "lunar");
+        // Older SnLauncher files had no module: they are the built-in list's.
+        std::fs::write(d.path().join("launch-1.8.9.json"), SAMPLE).unwrap();
+        assert!(cached("1.8.9", "lunar", d.path()).is_some());
+        assert!(cached("1.8.9", "fabric", d.path()).is_none());
+        assert_eq!(all_cached(d.path()).unwrap().len(), 2);
     }
 
     #[test]

@@ -38,6 +38,9 @@ impl Loader {
     }
 }
 
+/// The modules SnLauncher runs.
+pub const MODULES: [&str; 2] = ["fabric", "lunar"];
+
 /// Built-in list, oldest first: used until Lunar's own list was read once.
 pub const CATALOG: &[(&str, Loader)] = &[
     ("1.7.10", Loader::OptiFine),
@@ -118,7 +121,7 @@ pub fn parse_metadata(text: &str) -> Option<Vec<Entry>> {
     let mut out = Vec::new();
     for major in m.versions {
         for sub in major.subversions {
-            let known = |id: &str| id == "fabric" || id == "lunar";
+            let known = |id: &str| MODULES.contains(&id);
             let module = sub
                 .modules
                 .iter()

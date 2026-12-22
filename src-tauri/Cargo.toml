@@ -42,6 +42,7 @@ windows-sys = { version = "0.61", features = [
   "Win32_System_Registry",
   "Win32_System_JobObjects",
   "Win32_Graphics_Dwm",
+  "Win32_Storage_FileSystem",
 ] }
 junction = "2.1.0"
 sha2 = "0.11.3"

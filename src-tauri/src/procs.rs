@@ -242,27 +242,34 @@ fn scope(app_dir: &std::path::Path) -> String {
         .to_string()
 }
 
-/// `None` when Windows could not list the processes at all. Only clients of `app_dir` count.
-fn snapshot(app_dir: &std::path::Path) -> Option<Snapshot> {
+/// Every process with its command line, `None` when Windows could not list them at all.
+fn processes() -> Option<sysinfo::System> {
     use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
-    let prefix = format!("-D{}=", crate::launch::INSTANCE_PROPERTY);
-    let ours = format!("@{}", scope(app_dir));
     let mut sys = System::new().ok()?;
     // Zero means Windows could not take the process snapshot: no list proves nothing.
-    if sys.refresh_processes_specifics(
+    (sys.refresh_processes_specifics(
         ProcessesToUpdate::All,
         true,
         ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always),
-    ) == 0
-    {
-        return None;
-    }
+    ) > 0)
+        .then_some(sys)
+}
+
+fn is_java(p: &sysinfo::Process) -> bool {
+    let name = p.name().to_string_lossy().to_lowercase();
+    name == "javaw.exe" || name == "java.exe"
+}
+
+/// `None` when Windows could not list the processes at all. Only clients of `app_dir` count.
+fn snapshot(app_dir: &std::path::Path) -> Option<Snapshot> {
+    let prefix = format!("-D{}=", crate::launch::INSTANCE_PROPERTY);
+    let ours = format!("@{}", scope(app_dir));
+    let sys = processes()?;
     let mut found = HashMap::new();
     let mut unsure = false;
     let mut official = Vec::new();
     for p in sys.processes().values() {
-        let name = p.name().to_string_lossy().to_lowercase();
-        let java = name == "javaw.exe" || name == "java.exe";
+        let java = is_java(p);
         if p.cmd().is_empty() {
             unsure |= java;
             continue;
@@ -319,6 +326,19 @@ fn snapshot(app_dir: &std::path::Path) -> Option<Snapshot> {
         unsure,
         official,
     })
+}
+
+/// Every command line argument of the Java processes running now, in lower case, for telling
+/// which folders are in use. `None` when some process could not be read.
+pub fn java_arguments() -> Option<Vec<String>> {
+    let mut out = Vec::new();
+    for p in processes()?.processes().values().filter(|p| is_java(p)) {
+        if p.cmd().is_empty() {
+            return None;
+        }
+        out.extend(p.cmd().iter().map(|a| a.to_string_lossy().to_lowercase()));
+    }
+    Some(out)
 }
 
 /// SnLauncher's running clients by instance id, and the Lunar clients the official launcher
