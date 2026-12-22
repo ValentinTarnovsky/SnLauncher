@@ -73,10 +73,7 @@ pub fn open_guard(app: &AppHandle) {
 
 fn guard_closed(app: &AppHandle) {
     if let Some(svc) = app.try_state::<std::sync::Arc<crate::service::Service>>() {
-        svc.guard
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .closed(std::time::Instant::now());
+        svc.guard().closed(std::time::Instant::now());
     }
 }
 

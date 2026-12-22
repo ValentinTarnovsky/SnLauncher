@@ -214,18 +214,19 @@ export const api = {
   updateInstance: (id: string, uid: string, draft: InstanceDraft) =>
     invoke<InstanceView>("update_instance", { id, uid, draft }),
   deleteInstance: (id: string, uid: string) => invoke<void>("delete_instance", { id, uid }),
-  launchInstance: (id: string) =>
-    invoke<{ pid: number; account: string }>("launch_instance", { id }),
+  /** `uid`: the instance shown; another one that took its id since is never started. */
+  launchInstance: (id: string, uid: string) =>
+    invoke<{ pid: number; account: string }>("launch_instance", { id, uid }),
   /** `pid`: the client meant; a different one running now is left alone. */
   stopInstance: (id: string, force: boolean, pid: number | null) =>
     invoke<StopOutcome>("stop_instance", { id, force, pid }),
   openOfficialLauncher: () => invoke<void>("open_official_launcher"),
   openInstanceFolder: (id: string) => invoke<void>("open_instance_folder", { id }),
   /** `pid`: the client meant; another one started since is left alone ("replaced"). */
-  restartInstance: (id: string, force: boolean, pid?: number) =>
+  restartInstance: (id: string, uid: string, force: boolean, pid?: number) =>
     invoke<{ outcome: "restarted" | "needs_force" | "replaced"; pid: number | null; account: string | null }>(
       "restart_instance",
-      { id, force, pid: pid ?? null },
+      { id, uid, force, pid: pid ?? null },
     ),
   createPreset: (draft: PresetDraft) => invoke<PresetView>("create_preset", { draft }),
   updatePreset: (id: string, uid: string, draft: PresetDraft) =>

@@ -292,6 +292,12 @@ pub fn create(app_dir: &Path, d: &InstanceDraft, total_ram_mb: u64) -> Result<In
     Ok(inst)
 }
 
+/// The uid in an instance's settings file, `None` when it cannot be read.
+pub fn uid_in(file: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(file).ok()?;
+    serde_json::from_str::<Instance>(&text).ok().map(|i| i.uid)
+}
+
 fn new_uid() -> String {
     uuid::Uuid::new_v4().simple().to_string()
 }

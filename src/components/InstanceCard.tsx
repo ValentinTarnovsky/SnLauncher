@@ -122,7 +122,7 @@ export function InstanceCard({
       {state.restartNeedsForce && running && (
         <div className="flex items-center gap-2 rounded-btn border border-state-warn/40 bg-state-warn/5 p-2.5">
           <p className="flex-1 text-xs text-text-primary">No se cerró solo para reiniciarse.</p>
-          <Button size="sm" variant="danger" onClick={() => void restart(inst.id, true, state.stopPid ?? client?.pid)}>
+          <Button size="sm" variant="danger" onClick={() => void restart(inst.id, inst.uid, true, state.stopPid ?? client?.pid)}>
             Forzar y reiniciar
           </Button>
         </div>
@@ -153,7 +153,7 @@ export function InstanceCard({
               <Button
                 variant="ghost"
                 disabled={state.phase === "stopping"}
-                onClick={() => client && void restart(inst.id, false, client.pid)}
+                onClick={() => client && void restart(inst.id, inst.uid, false, client.pid)}
               >
                 <RotateCcw size={16} />
                 Reiniciar
@@ -161,7 +161,7 @@ export function InstanceCard({
             )}
           </>
         ) : (
-          <Button className="flex-1" disabled={!lunarFound} onClick={() => void launch(inst.id)}>
+          <Button className="flex-1" disabled={!lunarFound} onClick={() => void launch(inst.id, inst.uid)}>
             <Play size={16} />
             Jugar
           </Button>

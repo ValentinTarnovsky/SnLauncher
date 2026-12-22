@@ -246,8 +246,8 @@ async fn launch<W: AsyncWriteExt + Unpin>(
     svc: Arc<Service>,
     restart: Option<bool>,
 ) -> io::Result<Response> {
-    let id = match resolve(&svc, params).await {
-        Ok(id) => id,
+    let (id, uid) = match resolve_uid(&svc, params).await {
+        Ok(found) => found,
         Err(e) => return Ok(Response::err(e)),
     };
     let server = params
@@ -263,12 +263,14 @@ async fn launch<W: AsyncWriteExt + Unpin>(
             let _ = tx.send(p);
         });
         match restart {
-            None => launch_with_events(&app, svc, task_id, server, Some(sink))
+            None => launch_with_events(&app, svc, task_id, Some(uid), server, Some(sink))
                 .await
                 .map(|s| (Some(s.pid), Some(s.account), "started")),
-            Some(force) => restart_with_events(&app, svc, task_id, force, None, Some(sink))
-                .await
-                .map(|r| (r.pid, r.account, r.outcome)),
+            Some(force) => {
+                restart_with_events(&app, svc, task_id, Some(uid), force, None, Some(sink))
+                    .await
+                    .map(|r| (r.pid, r.account, r.outcome))
+            }
         }
     });
     // The channel closes when the launch finishes and drops its progress callback. A client
@@ -391,8 +393,16 @@ fn param(params: &serde_json::Value, key: &str) -> Result<String, String> {
         .ok_or_else(|| format!("Falta el parámetro {key}."))
 }
 
-/// The instance named in `params.instance`, by id or by name (case-insensitive).
+/// The id of the instance named in `params.instance`, by id or by name (case-insensitive).
 async fn resolve(svc: &Arc<Service>, params: &serde_json::Value) -> Result<String, String> {
+    resolve_uid(svc, params).await.map(|(id, _)| id)
+}
+
+/// `resolve`, with the instance's uid too.
+async fn resolve_uid(
+    svc: &Arc<Service>,
+    params: &serde_json::Value,
+) -> Result<(String, String), String> {
     let wanted = params
         .get("instance")
         .and_then(|v| v.as_str())
@@ -404,7 +414,9 @@ async fn resolve(svc: &Arc<Service>, params: &serde_json::Value) -> Result<Strin
     let list = tauri::async_runtime::spawn_blocking(move || crate::instances::list(s.app_dir()))
         .await
         .map_err(|e| e.to_string())?;
-    pick(&list, &wanted)
+    let id = pick(&list, &wanted)?;
+    let uid = list.into_iter().find(|i| i.id == id).map(|i| i.uid);
+    Ok((id, uid.unwrap_or_default()))
 }
 
 /// An id wins; a name counts only when exactly one instance has it, so a stop never hits

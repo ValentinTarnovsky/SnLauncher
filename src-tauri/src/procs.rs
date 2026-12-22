@@ -14,7 +14,36 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 const STILL_ACTIVE: u32 = 259;
 
+/// The exit code of a client SnLauncher ended by force, to tell it apart from a crash.
+pub const FORCED_EXIT: u32 = 0x534E;
+
 struct Handle(HANDLE);
+
+/// A process kept open to read how it ended once it is gone.
+pub struct Watched(Handle);
+
+// SAFETY: a process handle is a kernel handle, valid from any thread; it is only queried here
+// and closed once on drop.
+unsafe impl Send for Watched {}
+// SAFETY: the only operation through `&Watched` is a read-only query.
+unsafe impl Sync for Watched {}
+
+impl Watched {
+    /// The process `pid` as long as it is the one started at `created`.
+    pub fn open(pid: u32, created: u64) -> Option<Self> {
+        let h = Handle::open(pid)?;
+        info(&h).filter(|i| i.created == created)?;
+        Some(Self(h))
+    }
+
+    /// Its exit code, `None` while it runs (or when Windows does not say).
+    pub fn exit_code(&self) -> Option<u32> {
+        let mut code = 0u32;
+        // SAFETY: valid handle and out pointer.
+        let ok = unsafe { GetExitCodeProcess(self.0.0, &mut code) } != 0;
+        (ok && code != STILL_ACTIVE).then_some(code)
+    }
+}
 
 impl Handle {
     fn open(pid: u32) -> Option<Self> {
@@ -400,7 +429,7 @@ pub fn terminate(pid: u32, created: u64) -> std::io::Result<bool> {
         return Ok(false);
     }
     // SAFETY: valid handle opened with PROCESS_TERMINATE.
-    if unsafe { TerminateProcess(h.0, 1) } == 0 {
+    if unsafe { TerminateProcess(h.0, FORCED_EXIT) } == 0 {
         return Err(std::io::Error::last_os_error());
     }
     Ok(true)
@@ -498,9 +527,18 @@ mod tests {
             !running_instances(elsewhere).contains_key("snl-test-marker"),
             "another app folder never sees it"
         );
+        assert!(Watched::open(pid, created + 1).is_none());
+        let watched = Watched::open(pid, created).unwrap();
+        assert_eq!(watched.exit_code(), None, "still running");
         assert!(!terminate(pid, created + 1).unwrap());
         assert!(terminate(pid, created).unwrap());
         child.wait().unwrap();
+        assert_eq!(watched.exit_code(), Some(FORCED_EXIT));
+        assert_eq!(
+            state(pid, created),
+            State::Gone,
+            "an open handle does not make it look alive"
+        );
     }
 
     #[test]

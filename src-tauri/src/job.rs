@@ -42,14 +42,15 @@ fn name(pid: u32, created: u64) -> Vec<u16> {
 }
 
 /// Puts `process` (a `std::process::Child`, whose handle has the rights this needs) into a new
-/// job that caps its commit at `limit_bytes`. The job outlives this call for as long as the
-/// client runs.
+/// job that caps its commit at `limit_bytes`, and returns that job: whoever keeps it can read
+/// the peak once the client is gone, however soon that is. The job outlives this call for as
+/// long as the client runs.
 pub fn cap(
     process: &impl std::os::windows::io::AsRawHandle,
     pid: u32,
     created: u64,
     limit_bytes: u64,
-) -> io::Result<()> {
+) -> io::Result<Job> {
     let n = name(pid, created);
     // SAFETY: NUL-terminated name, default security.
     let h = unsafe { CreateJobObjectW(std::ptr::null(), n.as_ptr()) };
@@ -93,7 +94,7 @@ pub fn cap(
             DUPLICATE_SAME_ACCESS,
         )
     };
-    Ok(())
+    Ok(job)
 }
 
 impl Job {
@@ -139,10 +140,12 @@ pub fn hit_cap(peak: u64, limit: u64) -> bool {
 /// What the JVM prints when Windows refuses it memory (the cap, here).
 const JVM_NO_MEMORY: &str = "insufficient memory for the Java Runtime Environment";
 
-/// Whether a capped client ended at its cap: its peak reached the limit, or the JVM said it
-/// could not get memory (a large refused request can leave the peak well under the limit).
-pub fn ended_at_cap(peak: u64, limit: u64, log_tail: &str) -> bool {
-    limit > 0 && (hit_cap(peak, limit) || log_tail.contains(JVM_NO_MEMORY))
+/// Whether a capped client ended at its cap: the JVM said it could not get memory (a large
+/// refused request can leave the peak well under the limit), or its peak reached the limit.
+/// The peak alone proves nothing about a client that was `closed` on purpose (it said normal
+/// exit, or SnLauncher ended it): it may have come near the cap hours before.
+pub fn ended_at_cap(peak: u64, limit: u64, report: &str, closed: bool) -> bool {
+    limit > 0 && (report.contains(JVM_NO_MEMORY) || (!closed && hit_cap(peak, limit)))
 }
 
 #[cfg(test)]
@@ -218,7 +221,7 @@ mod tests {
         );
         // The crash report is a bonus: with no memory left the JVM may not write it.
         eprintln!("crash report says why: {}", report.contains(JVM_NO_MEMORY));
-        assert!(ended_at_cap(peak, lim, &report));
+        assert!(ended_at_cap(peak, lim, &report, status.code() == Some(0)));
     }
 
     #[test]
@@ -231,8 +234,14 @@ mod tests {
         assert!(!hit_cap(8 * gb, 12 * gb));
         assert!(!hit_cap(0, 0));
         let msg = "# There is insufficient memory for the Java Runtime Environment to continue.";
-        assert!(ended_at_cap(gb, 12 * gb, msg));
-        assert!(!ended_at_cap(gb, 12 * gb, "normal exit"));
-        assert!(!ended_at_cap(gb, 0, msg), "no cap, no cap closure");
+        assert!(ended_at_cap(gb, 12 * gb, msg, false));
+        assert!(!ended_at_cap(gb, 12 * gb, "", false));
+        assert!(!ended_at_cap(gb, 0, msg, false), "no cap, no cap closure");
+        assert!(ended_at_cap(12 * gb, 12 * gb, "", false));
+        assert!(
+            !ended_at_cap(12 * gb, 12 * gb, "", true),
+            "closed on purpose after coming near the cap once"
+        );
+        assert!(ended_at_cap(12 * gb, 12 * gb, msg, true), "the JVM said so");
     }
 }

@@ -104,11 +104,12 @@ struct FinishedEvent {
 
 /// Launches an instance for the UI or the CLI alike: progress and the end of the launch reach
 /// the window as events (so a launch started from `snl` shows on its card too), and `sink`
-/// gets every progress update unthrottled.
+/// gets every progress update unthrottled. `uid`: the instance the caller saw, when it saw one.
 pub(crate) async fn launch_with_events(
     app: &AppHandle,
     svc: Arc<Service>,
     id: String,
+    uid: Option<String>,
     server: Option<String>,
     sink: Option<Box<dyn Fn(Progress) + Send + Sync>>,
 ) -> Res<Started> {
@@ -139,7 +140,8 @@ pub(crate) async fn launch_with_events(
     // instead of tying up the async workers.
     let result = blocking(move || {
         tauri::async_runtime::block_on(async move {
-            svc.launch(&launch_id, server.as_deref(), on).await
+            svc.launch(&launch_id, uid.as_deref(), server.as_deref(), on)
+                .await
         })
         .map_err(UiError::from)
     })
@@ -167,8 +169,13 @@ pub(crate) async fn launch_with_events(
 }
 
 #[tauri::command]
-pub async fn launch_instance(app: AppHandle, svc: Svc<'_>, id: String) -> Res<Launched> {
-    let started = launch_with_events(&app, svc.inner().clone(), id, None, None).await?;
+pub async fn launch_instance(
+    app: AppHandle,
+    svc: Svc<'_>,
+    id: String,
+    uid: String,
+) -> Res<Launched> {
+    let started = launch_with_events(&app, svc.inner().clone(), id, Some(uid), None, None).await?;
     Ok(Launched {
         pid: started.pid,
         account: started.account,
@@ -418,6 +425,7 @@ pub(crate) async fn restart_with_events(
     app: &AppHandle,
     svc: Arc<Service>,
     id: String,
+    uid: Option<String>,
     force: bool,
     expected: Option<(u32, Option<u64>)>,
     sink: Option<Box<dyn Fn(Progress) + Send + Sync>>,
@@ -437,7 +445,7 @@ pub(crate) async fn restart_with_events(
             account: None,
         });
     }
-    let started = launch_with_events(app, svc, id, None, sink).await?;
+    let started = launch_with_events(app, svc, id, uid, None, sink).await?;
     Ok(Restarted {
         outcome: "restarted",
         pid: Some(started.pid),
@@ -451,11 +459,13 @@ pub async fn restart_instance(
     app: AppHandle,
     svc: Svc<'_>,
     id: String,
+    uid: String,
     force: bool,
     pid: Option<u32>,
 ) -> Res<Restarted> {
     let expected = pid.map(|p| (p, None));
-    restart_with_events(&app, svc.inner().clone(), id, force, expected, None).await
+    let svc = svc.inner().clone();
+    restart_with_events(&app, svc, id, Some(uid), force, expected, None).await
 }
 
 #[tauri::command]
@@ -537,7 +547,7 @@ pub(crate) async fn run_preset_with_events(
         }
         let (app, svc, id2, st) = (app.clone(), svc.clone(), id.clone(), starting.clone());
         let task = tauri::async_runtime::spawn(async move {
-            let r = launch_with_events(&app, svc, id2.clone(), None, None).await;
+            let r = launch_with_events(&app, svc, id2.clone(), None, None, None).await;
             // A started client stays "starting" until the arranger sees it running, so it is
             // never missed between two looks at the processes.
             if r.is_err() {
@@ -630,7 +640,7 @@ pub async fn guard_alert(svc: Svc<'_>) -> Res<Option<guard::Alert>> {
 #[tauri::command]
 pub async fn guard_action(app: AppHandle, svc: Svc<'_>, id: u64, action: String) -> Res<()> {
     let s = svc.inner().clone();
-    let alert = s.guard.lock().unwrap_or_else(|e| e.into_inner()).answer(id);
+    let alert = s.guard().answer(id);
     // An answer to an older alert leaves the popup alone: it shows a newer one.
     let Some(alert) = alert else {
         return Ok(());
@@ -638,46 +648,38 @@ pub async fn guard_action(app: AppHandle, svc: Svc<'_>, id: u64, action: String)
     appwin::close_guard(&app);
     let now = std::time::Instant::now();
     match action.as_str() {
-        "snooze" => {
-            s.guard
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .quiet(&alert, guard::SNOOZE, now)
-        }
-        "ignore" => {
-            s.guard
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .quiet(&alert, guard::IGNORE, now)
-        }
+        "snooze" => s.guard().quiet(&alert, guard::SNOOZE, now),
+        "ignore" => s.guard().quiet(&alert, guard::IGNORE, now),
         "dismiss" => {}
         "restart" | "force" | "reopen" => {
             let force = action == "force";
             tauri::async_runtime::spawn(async move {
                 let id = alert.instance_id.clone();
+                // The instance the alert is about, never one that took its id since.
+                let uid = Some(alert.instance_uid.clone());
                 let result = if alert.kind == "capped" {
-                    launch_with_events(&app, s.clone(), id, None, None)
+                    launch_with_events(&app, s.clone(), id, uid, None, None)
                         .await
                         .map(|_| None)
                 } else {
                     let expected = Some((alert.pid, Some(alert.created)));
-                    restart_with_events(&app, s.clone(), id, force, expected, None)
+                    restart_with_events(&app, s.clone(), id, uid, force, expected, None)
                         .await
                         .map(|r| (r.outcome == "needs_force").then_some(()))
                 };
                 match result {
                     Ok(Some(())) => {
-                        s.guard
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .raise(guard::Alert {
-                                kind: "needs_force",
-                                ..alert
-                            });
-                        appwin::open_guard(&app);
+                        let shown = s.guard().raise(guard::Alert {
+                            kind: "needs_force",
+                            ..alert
+                        });
+                        // Another alert is showing: this one opens the popup after it.
+                        if shown {
+                            appwin::open_guard(&app);
+                        }
                     }
                     Ok(None) => {}
-                    Err(e) => appwin::notify(&app, "No pude reiniciar el cliente", &e.message),
+                    Err(e) => appwin::notify(&app, "No pude abrir el cliente", &e.message),
                 }
             });
         }

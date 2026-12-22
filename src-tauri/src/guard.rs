@@ -9,10 +9,11 @@
 //! processes or windows; `tick` only gathers the numbers and carries the actions out.
 
 use crate::job::{self, Job};
-use crate::procs::Running;
+use crate::procs::{self, Running, Watched};
 use serde::Serialize;
 use snl_protocol::GuardSettings;
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub const MB: u64 = 1024 * 1024;
@@ -20,6 +21,8 @@ pub const TICK: Duration = Duration::from_secs(5);
 pub const SNOOZE: Duration = Duration::from_secs(10 * 60);
 pub const IGNORE: Duration = Duration::from_secs(60 * 60);
 const REMIND_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
+/// A client gone within this time of SnLauncher asking it to close closed because of that.
+const CLOSING: Duration = Duration::from_secs(120);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -78,6 +81,10 @@ pub struct Alert {
     /// not close on its own: force it?).
     pub kind: &'static str,
     pub instance_id: String,
+    /// Tells that instance apart from a later one with the same id: Reabrir never starts
+    /// another one.
+    #[serde(skip)]
+    pub instance_uid: String,
     pub instance_name: String,
     pub private_bytes: u64,
     pub xmx_mb: Option<u32>,
@@ -105,6 +112,7 @@ pub enum Action {
 /// What the guardian remembers of one running client.
 pub struct Tracked {
     pub instance_id: String,
+    pub instance_uid: String,
     pub name: String,
     pub pid: u32,
     pub created: u64,
@@ -118,7 +126,55 @@ pub struct Tracked {
     pub popped: bool,
     pub last_reminder: Option<Instant>,
     /// Its cap job, kept open to read the peak once it is gone.
-    pub job: Option<Job>,
+    pub job: Option<Arc<Job>>,
+    /// Its process, kept open to read how it ended.
+    pub process: Option<Watched>,
+    /// When SnLauncher last asked it to close.
+    pub asked_to_close: Option<Instant>,
+}
+
+impl Tracked {
+    fn new(
+        r: &Running,
+        instance_id: String,
+        instance_uid: String,
+        name: String,
+        job: Option<Arc<Job>>,
+    ) -> Self {
+        Self {
+            instance_id,
+            instance_uid,
+            name,
+            pid: r.pid,
+            created: r.created,
+            started_unix: procs::filetime_to_unix(r.created),
+            xmx_mb: r.xmx_mb,
+            private_bytes: 0,
+            level: Level::Ok,
+            quiet_until: None,
+            popped: false,
+            last_reminder: None,
+            job,
+            process: Watched::open(r.pid, r.created),
+            asked_to_close: None,
+        }
+    }
+}
+
+/// What a client that is gone left behind.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Left {
+    /// The head of its crash report, empty when it wrote none.
+    pub report: String,
+    /// `None` when it could not be read.
+    pub exit_code: Option<u32>,
+}
+
+/// The instance a running client belongs to, as saved now.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Named {
+    pub uid: String,
+    pub name: String,
 }
 
 fn gb(bytes: u64) -> String {
@@ -151,6 +207,7 @@ pub fn step_client(
             id: 0,
             kind: "critical",
             instance_id: t.instance_id.clone(),
+            instance_uid: t.instance_uid.clone(),
             instance_name: t.name.clone(),
             private_bytes: t.private_bytes,
             xmx_mb: t.xmx_mb,
@@ -191,6 +248,16 @@ pub struct SystemState {
     pub popped: bool,
 }
 
+impl Default for SystemState {
+    fn default() -> Self {
+        Self {
+            level: Level::Ok,
+            quiet_until: None,
+            popped: false,
+        }
+    }
+}
+
 pub fn step_system(
     s: &mut SystemState,
     level: Level,
@@ -224,6 +291,7 @@ pub fn step_system(
             id: 0,
             kind: "critical",
             instance_id: t.instance_id.clone(),
+            instance_uid: t.instance_uid.clone(),
             instance_name: t.name.clone(),
             private_bytes: t.private_bytes,
             xmx_mb: t.xmx_mb,
@@ -236,15 +304,23 @@ pub fn step_system(
     out
 }
 
-/// A client that is gone: did the cap end it? `report` is what it left behind (its crash report
-/// and the end of its output).
-pub fn ended(t: &Tracked, report: &str) -> Option<Action> {
+/// Whether a client that is gone was closed on purpose: it reported a normal exit, or
+/// SnLauncher ended it or had just asked it to close.
+fn closed_on_purpose(t: &Tracked, left: &Left, now: Instant) -> bool {
+    matches!(left.exit_code, Some(0 | procs::FORCED_EXIT))
+        || t.asked_to_close
+            .is_some_and(|at| now.duration_since(at) <= CLOSING)
+}
+
+/// A client that is gone: did the cap end it?
+pub fn ended(t: &Tracked, left: &Left, now: Instant) -> Option<Action> {
     let (peak, limit) = t.job.as_ref()?.peak_and_limit()?;
-    job::ended_at_cap(peak, limit, report).then(|| {
+    job::ended_at_cap(peak, limit, &left.report, closed_on_purpose(t, left, now)).then(|| {
         Action::Popup(Alert {
             id: 0,
             kind: "capped",
             instance_id: t.instance_id.clone(),
+            instance_uid: t.instance_uid.clone(),
             instance_name: t.name.clone(),
             private_bytes: peak,
             xmx_mb: t.xmx_mb,
@@ -263,7 +339,8 @@ pub struct State {
     official: HashMap<(u32, u64), Tracked>,
     pub system: SystemState,
     pub alert: Option<Alert>,
-    /// Cap closures waiting for the popup: each is told once, so none is dropped.
+    /// Alerts told only once (cap closures, clients that did not close) waiting for the
+    /// popup, so none is dropped.
     queue: std::collections::VecDeque<Alert>,
     next_id: u64,
 }
@@ -273,11 +350,7 @@ impl Default for State {
         Self {
             clients: HashMap::new(),
             official: HashMap::new(),
-            system: SystemState {
-                level: Level::Ok,
-                quiet_until: None,
-                popped: false,
-            },
+            system: SystemState::default(),
             alert: None,
             queue: std::collections::VecDeque::new(),
             next_id: 1,
@@ -286,8 +359,38 @@ impl Default for State {
 }
 
 impl State {
+    /// Starts watching a client the moment it was started, with the job that caps it: one that
+    /// hits its cap before the next tick is still told about.
+    pub fn track(&mut self, r: &Running, id: &str, named: &Named, job: Option<Arc<Job>>) {
+        let t = Tracked::new(r, id.into(), named.uid.clone(), named.name.clone(), job);
+        self.clients.insert((r.pid, r.created), t);
+    }
+
+    /// SnLauncher asks the client (`pid`, `created`) to close: how near the cap it ever came
+    /// says nothing about why it ends now.
+    pub fn asked_to_close(&mut self, pid: u32, created: u64, now: Instant) {
+        if let Some(t) = self.clients.get_mut(&(pid, created)) {
+            t.asked_to_close = Some(now);
+        }
+    }
+
+    /// The guardian is off: it forgets the clients and takes its own warnings down. A restart
+    /// that needs an answer still gets its popup.
+    pub fn off(&mut self) -> Vec<Action> {
+        self.clients.clear();
+        self.official.clear();
+        self.system = SystemState::default();
+        self.queue.retain(|a| a.kind == "needs_force");
+        let retired = self.alert.take_if(|a| a.kind != "needs_force").is_some();
+        let mut out = self.deliver(Vec::new());
+        if retired && self.alert.is_none() {
+            out.push(Action::ClosePopup);
+        }
+        out
+    }
+
     /// One tick over the clients running now (`running`: instance id -> client; `names`:
-    /// instance id -> name). `report` is asked about a tracked client missing from `running`:
+    /// instance id -> instance). `report` is asked about a tracked client missing from `running`:
     /// `None` while it is not certainly gone (the list is best effort), else what it left
     /// behind. Returns the actions to carry out; a popup is only returned when no other alert
     /// is waiting, and then becomes the current alert.
@@ -296,9 +399,9 @@ impl State {
         &mut self,
         g: &GuardSettings,
         running: &HashMap<String, Running>,
-        names: &HashMap<String, String>,
+        names: &HashMap<String, Named>,
         private: &dyn Fn(u32) -> u64,
-        report: &dyn Fn(&Tracked) -> Option<String>,
+        report: &dyn Fn(&Tracked) -> Option<Left>,
         commit: Option<(u64, u64)>,
         now: Instant,
         now_unix: u64,
@@ -327,8 +430,10 @@ impl State {
                 self.alert = None;
                 retired = true;
             }
+            self.queue
+                .retain(|a| a.kind == "capped" || (a.pid, a.created) != k);
             if let Some(t) = self.clients.remove(&k)
-                && let Some(a) = ended(&t, &left)
+                && let Some(a) = ended(&t, &left, now)
             {
                 actions.push(Action::Notify {
                     title: format!("{} se cerró por el tope de memoria", t.name),
@@ -339,26 +444,16 @@ impl State {
         }
         let pct = commit.map(|(u, l)| percent(u, l)).unwrap_or(0);
         for (id, r) in running {
-            let t = self
-                .clients
-                .entry((r.pid, r.created))
-                .or_insert_with(|| Tracked {
-                    instance_id: id.clone(),
-                    name: names.get(id).cloned().unwrap_or_else(|| id.clone()),
-                    pid: r.pid,
-                    created: r.created,
-                    started_unix: crate::procs::filetime_to_unix(r.created),
-                    xmx_mb: r.xmx_mb,
-                    private_bytes: 0,
-                    level: Level::Ok,
-                    quiet_until: None,
-                    popped: false,
-                    last_reminder: None,
-                    job: Job::open(r.pid, r.created),
+            let t = self.clients.entry((r.pid, r.created)).or_insert_with(|| {
+                let n = names.get(id).cloned().unwrap_or_else(|| Named {
+                    uid: String::new(),
+                    name: id.clone(),
                 });
-            // The cap is set right after the start: a first look may come before it.
+                Tracked::new(r, id.clone(), n.uid, n.name, None)
+            });
+            // A client started before this SnLauncher, or seen just before its cap was set.
             if t.job.is_none() {
-                t.job = Job::open(r.pid, r.created);
+                t.job = Job::open(r.pid, r.created).map(Arc::new);
             }
             t.private_bytes = private(r.pid);
             let level = client_level(g, t.private_bytes, t.xmx_mb);
@@ -376,13 +471,13 @@ impl State {
         out
     }
 
-    /// Only one popup at a time. A critical one comes back on a later tick; a cap closure
-    /// waits in the queue, and replaces a critical alert about the very client it ended.
+    /// Only one popup at a time. A critical one comes back on a later tick; the others are told
+    /// once, so they wait in the queue, and replace a critical alert about their own client.
     fn deliver(&mut self, actions: Vec<Action>) -> Vec<Action> {
         let mut out = Vec::new();
         for a in actions {
             match a {
-                Action::Popup(alert) if alert.kind == "capped" => {
+                Action::Popup(alert) if alert.kind != "critical" => {
                     let stale = self.alert.as_ref().is_some_and(|cur| {
                         cur.kind == "critical"
                             && (cur.pid, cur.created) == (alert.pid, alert.created)
@@ -425,26 +520,13 @@ impl State {
             .retain(|k, _| official.iter().any(|r| (r.pid, r.created) == *k) || !gone(k.0, k.1));
         let mut out = Vec::new();
         for r in official {
-            let t = self
-                .official
-                .entry((r.pid, r.created))
-                .or_insert_with(|| Tracked {
-                    instance_id: String::new(),
-                    name: match &r.version {
-                        Some(v) => format!("Lunar Client {v}"),
-                        None => "Lunar Client".into(),
-                    },
-                    pid: r.pid,
-                    created: r.created,
-                    started_unix: crate::procs::filetime_to_unix(r.created),
-                    xmx_mb: r.xmx_mb,
-                    private_bytes: 0,
-                    level: Level::Ok,
-                    quiet_until: None,
-                    popped: false,
-                    last_reminder: None,
-                    job: None,
-                });
+            let t = self.official.entry((r.pid, r.created)).or_insert_with(|| {
+                let name = match &r.version {
+                    Some(v) => format!("Lunar Client {v}"),
+                    None => "Lunar Client".into(),
+                };
+                Tracked::new(r, String::new(), String::new(), name, None)
+            });
             t.private_bytes = private(r.pid);
             let before = t.level;
             let level = client_level(g, t.private_bytes, t.xmx_mb);
@@ -484,21 +566,17 @@ impl State {
     fn mark_popped(&mut self, alert: &Alert) {
         if alert.because_system {
             self.system.popped = true;
-        } else if let Some(t) = self
-            .clients
-            .values_mut()
-            .find(|t| t.instance_id == alert.instance_id)
-        {
+        } else if let Some(t) = self.clients.get_mut(&(alert.pid, alert.created)) {
             t.popped = true;
         }
     }
 
-    /// A new alert raised outside a tick (a restart that needs force).
-    pub fn raise(&mut self, mut alert: Alert) -> Alert {
-        alert.id = self.next_id;
-        self.next_id += 1;
-        self.alert = Some(alert.clone());
-        alert
+    /// A new alert raised outside a tick (a restart that needs force): shown now (`true`), or
+    /// after the one that is showing, which is never replaced.
+    pub fn raise(&mut self, alert: Alert) -> bool {
+        self.deliver(vec![Action::Popup(alert)])
+            .iter()
+            .any(|a| matches!(a, Action::Popup(_)))
     }
 
     /// The popup was answered "later": quiet for `d`, then it may pop again.
@@ -506,11 +584,7 @@ impl State {
         if alert.because_system {
             self.system.quiet_until = Some(now + d);
             self.system.popped = false;
-        } else if let Some(t) = self
-            .clients
-            .values_mut()
-            .find(|t| t.instance_id == alert.instance_id)
-        {
+        } else if let Some(t) = self.clients.get_mut(&(alert.pid, alert.created)) {
             t.quiet_until = Some(now + d);
             t.popped = false;
         }
@@ -534,8 +608,16 @@ mod tests {
         GuardSettings::default()
     }
 
-    fn no_report(_: &Tracked) -> Option<String> {
-        Some(String::new())
+    fn no_report(_: &Tracked) -> Option<Left> {
+        Some(Left::default())
+    }
+
+    fn named(id: &str, name: &str) -> HashMap<String, Named> {
+        let n = Named {
+            uid: format!("uid-{id}"),
+            name: name.into(),
+        };
+        HashMap::from([(id.to_string(), n)])
     }
 
     fn running(pid: u32, xmx: u32) -> Running {
@@ -568,7 +650,7 @@ mod tests {
         let g = g();
         let mut st = State::default();
         let run = HashMap::from([("test".to_string(), running(10, 4096))]);
-        let names = HashMap::from([("test".to_string(), "Test".to_string())]);
+        let names = named("test", "Test");
         let t0 = Instant::now();
         let size = std::cell::Cell::new(7 * 1024 * MB);
         let private = |_: u32| size.get();
@@ -721,7 +803,7 @@ mod tests {
         let r = running(3, 4096);
         let start = crate::procs::filetime_to_unix(r.created);
         let run = HashMap::from([("x".to_string(), r)]);
-        let names = HashMap::from([("x".to_string(), "X".to_string())]);
+        let names = named("x", "X");
         let private = |_: u32| MB;
         let t0 = Instant::now();
         let at = |h: u64| start + h * 3600;
@@ -765,20 +847,10 @@ mod tests {
     #[test]
     fn answers_apply_only_to_the_current_alert() {
         let mut st = State::default();
-        let a = st.raise(Alert {
-            id: 0,
-            kind: "needs_force",
-            instance_id: "x".into(),
-            instance_name: "X".into(),
-            private_bytes: 0,
-            xmx_mb: None,
-            system_pct: 0,
-            because_system: false,
-            pid: 1,
-            created: 2,
-        });
-        assert!(st.answer(a.id + 1).is_none());
-        assert_eq!(st.answer(a.id).map(|x| x.kind), Some("needs_force"));
+        assert!(st.raise(alert("needs_force", 1)));
+        let id = st.alert.as_ref().unwrap().id;
+        assert!(st.answer(id + 1).is_none());
+        assert_eq!(st.answer(id).map(|x| x.kind), Some("needs_force"));
         assert!(st.alert.is_none());
     }
 
@@ -787,6 +859,7 @@ mod tests {
             id: 0,
             kind,
             instance_id: format!("i{pid}"),
+            instance_uid: format!("uid-i{pid}"),
             instance_name: format!("I{pid}"),
             private_bytes: 0,
             xmx_mb: None,
@@ -833,9 +906,92 @@ mod tests {
     }
 
     #[test]
+    fn a_client_that_did_not_close_waits_for_the_alert_that_is_showing() {
+        let mut st = State::default();
+        st.deliver(vec![Action::Popup(alert("capped", 1))]);
+        assert!(!st.raise(alert("needs_force", 2)), "the current one stays");
+        assert_eq!(st.alert.as_ref().map(|a| a.kind), Some("capped"));
+        let id = st.alert.as_ref().unwrap().id;
+        st.answer(id);
+        assert_eq!(kinds(&st.deliver(Vec::new())), [("needs_force", 2)]);
+    }
+
+    #[test]
+    fn turning_the_guardian_off_takes_its_warnings_down() {
+        let g = g();
+        let run = HashMap::from([("i".to_string(), running(7, 2048))]);
+        let big = |_: u32| 12 * 1024 * MB;
+        let mut st = State::default();
+        let now = Instant::now();
+        st.tick(&g, &run, &named("i", "I"), &big, &no_report, None, now, 0);
+        assert!(st.alert.is_some());
+        st.queue.push_back(alert("capped", 8));
+        assert_eq!(st.off(), [Action::ClosePopup]);
+        assert!(st.alert.is_none() && st.queue.is_empty() && st.clients.is_empty());
+        assert!(st.off().is_empty(), "nothing left to take down");
+
+        st.raise(alert("needs_force", 9));
+        assert!(st.off().is_empty(), "an answer is still pending");
+        assert!(st.alert.is_some());
+    }
+
+    /// A real process under a cap it is already near: what decides is how it ended.
+    #[test]
+    fn a_client_near_its_cap_is_told_about_only_when_the_cap_ended_it() {
+        let gone = |code: Option<u32>, ask: bool| {
+            let mut child = std::process::Command::new("cmd")
+                .args(["/C", "ping", "-n", "5", "127.0.0.1", ">NUL"])
+                .spawn()
+                .unwrap();
+            let pid = child.id();
+            let created = procs::query(pid).unwrap().created;
+            // Under the heuristic's margin, so any peak counts as "near the cap".
+            let job = job::cap(&child, pid, created, 100 * MB).unwrap();
+            let r = Running {
+                created,
+                ..running(pid, 2048)
+            };
+            let mut st = State::default();
+            let n = named("i", "I").remove("i").unwrap();
+            st.track(&r, "i", &n, Some(Arc::new(job)));
+            let now = Instant::now();
+            if ask {
+                st.asked_to_close(pid, created, now);
+            }
+            child.kill().unwrap();
+            child.wait().unwrap();
+            // Gone before any tick ever saw it running.
+            let left = |_: &Tracked| {
+                Some(Left {
+                    report: String::new(),
+                    exit_code: code,
+                })
+            };
+            let a = st.tick(
+                &g(),
+                &HashMap::new(),
+                &named("i", "I"),
+                &|_| 0,
+                &left,
+                None,
+                now,
+                0,
+            );
+            assert!(st.clients.is_empty());
+            (kinds(&a), st.alert.map(|a| a.instance_uid))
+        };
+        let (told, uid) = gone(Some(1), false);
+        assert_eq!(told.len(), 1, "crashed near the cap");
+        assert_eq!((told[0].0, uid.as_deref()), ("capped", Some("uid-i")));
+        assert!(gone(Some(0), false).0.is_empty(), "closed normally");
+        assert!(gone(Some(procs::FORCED_EXIT), false).0.is_empty());
+        assert!(gone(Some(1), true).0.is_empty(), "SnLauncher closed it");
+    }
+
+    #[test]
     fn closing_the_popup_snoozes_a_critical_alert_and_ends_the_rest() {
         let g = g();
-        let names = HashMap::from([("i".to_string(), "I".to_string())]);
+        let names = named("i", "I");
         let run = HashMap::from([("i".to_string(), running(7, 2048))]);
         let big = |_: u32| 12 * 1024 * MB;
         let t0 = Instant::now();

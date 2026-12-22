@@ -1,5 +1,5 @@
-//! What the app can do, in one place: the UI's Tauri commands and (later) the `snl` control
-//! pipe both call these, so they always agree.
+//! What the app can do, in one place: the UI's Tauri commands and the `snl` control pipe both
+//! call these, so they always agree.
 
 use crate::download::{OnProgress, Progress};
 use crate::error::{Error, Result};
@@ -29,8 +29,7 @@ pub struct Service {
     ctx: Mutex<Option<Arc<Ctx>>>,
     total_ram_mb: u64,
     settings: Mutex<Settings>,
-    /// The RAM guardian's memory between ticks (see `guard`).
-    pub guard: Mutex<guard::State>,
+    guard: Mutex<guard::State>,
     /// Each open client's commit in MB, one sample per tick, for the RAM graphs.
     history: Mutex<HashMap<(u32, u64), VecDeque<u32>>>,
 }
@@ -499,17 +498,23 @@ impl Service {
     /// each client's RAM for its graph, and the guardian's tick. Returns what to tell the user.
     pub fn tick(&self) -> Vec<guard::Action> {
         let (running, official) = procs::clients(&self.app_dir);
-        let names: HashMap<String, String> = if running.is_empty() {
+        let names: HashMap<String, guard::Named> = if running.is_empty() {
             HashMap::new()
         } else {
             instances::list(&self.app_dir)
                 .into_iter()
-                .map(|i| (i.id, i.name))
+                .map(|i| {
+                    let named = guard::Named {
+                        uid: i.uid,
+                        name: i.name,
+                    };
+                    (i.id, named)
+                })
                 .collect()
         };
         for (id, r) in &running {
-            if let (Some(name), Some(version)) = (names.get(id), &r.version) {
-                window::retitle(r.pid, &window::title(name, version));
+            if let (Some(n), Some(version)) = (names.get(id), &r.version) {
+                window::retitle(r.pid, &window::title(&n.name, version));
             }
         }
         let bytes: HashMap<u32, u64> = running
@@ -520,25 +525,25 @@ impl Service {
         self.record(running.values().chain(official.iter()), &bytes);
         let g = self.settings().guard;
         if !g.enabled {
-            return Vec::new();
+            return self.guard().off();
         }
         let private = |pid: u32| bytes.get(&pid).copied().unwrap_or(0);
         let mut out = self.guard_tick(&g, &running, &names, &private);
         let now_unix = now_unix();
-        out.extend(
-            self.guard
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .tick_official(
-                    &g,
-                    &official,
-                    &private,
-                    &|pid, created| procs::state(pid, created) == procs::State::Gone,
-                    std::time::Instant::now(),
-                    now_unix,
-                ),
-        );
+        out.extend(self.guard().tick_official(
+            &g,
+            &official,
+            &private,
+            &|pid, created| procs::state(pid, created) == procs::State::Gone,
+            std::time::Instant::now(),
+            now_unix,
+        ));
         out
+    }
+
+    /// The RAM guardian's memory between ticks (see `guard`).
+    pub fn guard(&self) -> std::sync::MutexGuard<'_, guard::State> {
+        self.guard.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn record<'a>(
@@ -561,14 +566,21 @@ impl Service {
         h.retain(|k, _| live.contains(k));
     }
 
-    /// Starts the instance; `server` overrides the server it joins (this time only).
+    /// Starts the instance; `server` overrides the server it joins (this time only). `uid`: the
+    /// instance the caller saw; another one that took its id since is never started.
     pub async fn launch(
         &self,
         id: &str,
+        uid: Option<&str>,
         server: Option<&str>,
         on_progress: OnProgress,
     ) -> Result<Started> {
         let inst = instances::get(&self.app_dir, id)?;
+        if uid.is_some_and(|u| u != inst.uid) {
+            return Err(Error::Invalid(format!(
+                "La instancia {id} que querías abrir ya no existe: ahora hay otra con ese nombre."
+            )));
+        }
         if let Some(s) = server
             && !instances::valid_server(s)
         {
@@ -580,7 +592,7 @@ impl Service {
         let g = self.settings().guard;
         let memory_cap_mb =
             (g.enabled && g.cap_enabled).then(|| u64::from(inst.ram_mb) + u64::from(g.cap_over_mb));
-        runner::launch(
+        let started = runner::launch(
             &ctx,
             &Request {
                 instance_id: &inst.id,
@@ -591,12 +603,29 @@ impl Service {
                 width: inst.width,
                 height: inst.height,
                 on_progress,
-                config: Some(&instances::config_file(&self.app_dir, &inst.id)?),
+                saved: Some((&instances::config_file(&self.app_dir, &inst.id)?, &inst.uid)),
                 memory_cap_mb,
                 server: server.or(inst.server.as_deref()),
             },
         )
-        .await
+        .await?;
+        // Watched from now on, not from the next tick: a client that hits its cap in its first
+        // seconds is told about too.
+        if let Some(job) = &started.job {
+            let client = procs::Running {
+                pid: started.pid,
+                created: started.created,
+                version: Some(inst.version),
+                xmx_mb: Some(inst.ram_mb),
+            };
+            let named = guard::Named {
+                uid: inst.uid,
+                name: inst.name,
+            };
+            self.guard()
+                .track(&client, &inst.id, &named, Some(job.clone()));
+        }
+        Ok(started)
     }
 
     /// Closes the instance's client like its X button does, or by force.
@@ -609,6 +638,8 @@ impl Service {
         if expected_pid.is_some_and(|p| p != pid) {
             return Ok(StopOutcome::NotRunning);
         }
+        self.guard()
+            .asked_to_close(pid, created, std::time::Instant::now());
         if force {
             return match procs::terminate(pid, created) {
                 Ok(true) => Ok(StopOutcome::Killed),
@@ -654,6 +685,8 @@ impl Service {
             }
             false
         };
+        self.guard()
+            .asked_to_close(pid, created, std::time::Instant::now());
         let asked = procs::close_windows(pid) == procs::Close::Sent;
         if asked && gone(CLOSE_WAIT) {
             return Ok(CloseWait::Closed);
@@ -698,7 +731,7 @@ impl Service {
         &self,
         g: &snl_protocol::GuardSettings,
         running: &HashMap<String, procs::Running>,
-        names: &HashMap<String, String>,
+        names: &HashMap<String, guard::Named>,
         private: &dyn Fn(u32) -> u64,
     ) -> Vec<guard::Action> {
         let logs = self.app_dir.join("instances");
@@ -717,20 +750,26 @@ impl Service {
                 .ok()
                 .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
                 .is_some_and(|m| m.as_secs() + 2 >= t.started_unix);
+            let exit_code = t.process.as_ref().and_then(|p| p.exit_code());
             if !fresh {
-                return Some(String::new());
+                return Some(guard::Left {
+                    report: String::new(),
+                    exit_code,
+                });
             }
             let head = std::fs::File::open(&file).and_then(|f| {
                 use std::io::Read;
                 let mut b = Vec::new();
                 f.take(4096).read_to_end(&mut b).map(|_| b)
             });
-            Some(
-                head.map(|b| String::from_utf8_lossy(&b).into_owned())
+            Some(guard::Left {
+                report: head
+                    .map(|b| String::from_utf8_lossy(&b).into_owned())
                     .unwrap_or_default(),
-            )
+                exit_code,
+            })
         };
-        self.guard.lock().unwrap_or_else(|e| e.into_inner()).tick(
+        self.guard().tick(
             g,
             running,
             names,
@@ -743,11 +782,7 @@ impl Service {
     }
 
     pub fn guard_alert(&self) -> Option<guard::Alert> {
-        self.guard
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .alert
-            .clone()
+        self.guard().alert.clone()
     }
 
     /// Opens the official Lunar launcher, which the game needs to refresh an expired session.
@@ -829,8 +864,7 @@ fn memory_view(g: &snl_protocol::GuardSettings) -> MemoryView {
     }
 }
 
-/// A log line with anything that looks like a session token hidden.
-/// What `Service::logs` read.
+/// What `Service::logs` read, tokens hidden.
 #[derive(Debug, Serialize)]
 pub struct Logs {
     pub path: PathBuf,

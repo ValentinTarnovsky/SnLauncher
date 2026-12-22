@@ -48,9 +48,9 @@ interface Store {
   savePreset: (draft: PresetDraft, target?: { id: string; uid: string }) => Promise<void>;
   removePreset: (id: string, uid: string) => Promise<void>;
   clearPresetError: (id: string) => void;
-  launch: (id: string) => Promise<void>;
+  launch: (id: string, uid: string) => Promise<void>;
   stop: (id: string, force: boolean, pid: number) => Promise<void>;
-  restart: (id: string, force: boolean, pid?: number) => Promise<void>;
+  restart: (id: string, uid: string, force: boolean, pid?: number) => Promise<void>;
   /** Creates (no target) or edits an instance; throws the UiError for the dialog to show. */
   save: (draft: InstanceDraft, target?: { id: string; uid: string }) => Promise<void>;
   remove: (id: string, uid: string) => Promise<void>;
@@ -182,10 +182,10 @@ export const useStore = create<Store>((set, get) => {
       }
     },
 
-    launch: async (id) => {
+    launch: async (id, uid) => {
       patch(id, { phase: "launching", error: undefined, progress: undefined, noWindow: false });
       try {
-        await api.launchInstance(id);
+        await api.launchInstance(id, uid);
         patch(id, null);
       } catch (e) {
         patch(id, { phase: "idle", progress: undefined, error: asUiError(e) });
@@ -215,10 +215,10 @@ export const useStore = create<Store>((set, get) => {
       await get().refresh();
     },
 
-    restart: async (id, force, pid) => {
+    restart: async (id, uid, force, pid) => {
       patch(id, { phase: "restarting", error: undefined, restartNeedsForce: false, noWindow: false });
       try {
-        const r = await api.restartInstance(id, force, pid);
+        const r = await api.restartInstance(id, uid, force, pid);
         patch(id, {
           phase: "idle",
           progress: undefined,

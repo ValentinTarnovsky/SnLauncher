@@ -64,16 +64,17 @@ pub struct Request<'a> {
     pub height: u32,
     /// Download progress, for the UI (stage label and counts).
     pub on_progress: OnProgress,
-    /// The instance's saved settings: once the instance is claimed this file must still exist,
-    /// so a launch never revives an instance deleted a moment before.
-    pub config: Option<&'a Path>,
+    /// The instance's settings file and its uid: once the instance is claimed the file must
+    /// still be that instance's, so a launch never revives one deleted a moment before nor
+    /// starts another one that took its id.
+    pub saved: Option<(&'a Path, &'a str)>,
     /// Hard cap on the client's commit, in MB (see `job`); `None` leaves it uncapped.
     pub memory_cap_mb: Option<u64>,
     /// Server to join on start.
     pub server: Option<&'a str>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Started {
     pub pid: u32,
     pub created: u64,
@@ -84,6 +85,8 @@ pub struct Started {
     pub account: String,
     /// Why the memory cap asked for could not be set (the client runs without it).
     pub cap_failed: Option<String>,
+    /// The job that caps it, for the guardian to watch from the first moment.
+    pub job: Option<std::sync::Arc<crate::job::Job>>,
 }
 
 /// One preparation at a time inside this process; files shared with other processes are
@@ -231,7 +234,9 @@ pub async fn launch(ctx: &Ctx, req: &Request<'_>) -> Result<Started> {
     }
     let inst_dir = ctx.instance_dir(instance_id)?;
     let _claim = Claim::take(&ctx.app_dir, instance_id, Some(&inst_dir))?;
-    if req.config.is_some_and(|f| !f.is_file()) {
+    if let Some((file, uid)) = req.saved
+        && crate::instances::uid_in(file).as_deref() != Some(uid)
+    {
         return Err(Error::UnknownInstance(instance_id.into()));
     }
     // This attempt owns the instance now: say so before any wait (another launch may hold the
@@ -453,11 +458,14 @@ pub async fn launch(ctx: &Ctx, req: &Request<'_>) -> Result<Started> {
     };
     // Without the cap the client still runs and the guardian's warnings still apply, but the
     // caller is told, so nobody believes it is protected.
-    let cap_failed = req.memory_cap_mb.and_then(|cap_mb| {
-        crate::job::cap(&child, pid, created, cap_mb * 1024 * 1024)
-            .err()
-            .map(|e| e.to_string())
-    });
+    let capped = req
+        .memory_cap_mb
+        .map(|cap_mb| crate::job::cap(&child, pid, created, cap_mb * 1024 * 1024));
+    let (job, cap_failed) = match capped {
+        Some(Ok(job)) => (Some(std::sync::Arc::new(job)), None),
+        Some(Err(e)) => (None, Some(e.to_string())),
+        None => (None, None),
+    };
     // Backup record for when the process list cannot be read (see `Claim::take`).
     let record = serde_json::json!({ "pid": pid, "created": created }).to_string();
     if let Err(e) = download::write_atomic(&inst_dir.join(RUNNING_FILE), record.as_bytes()) {
@@ -471,6 +479,7 @@ pub async fn launch(ctx: &Ctx, req: &Request<'_>) -> Result<Started> {
         stdout_log,
         account: session.name,
         cap_failed,
+        job,
     })
 }
 
