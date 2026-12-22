@@ -46,7 +46,7 @@ impl Follower {
             };
             // Another client started between the first lines and now: first what the last one
             // still wrote after them.
-            if self.from.is_some() && self.from != id {
+            if self.from.is_some() && id.is_some() && self.from != id {
                 let prev = File::open(self.path.with_file_name(snl_protocol::PREV_LOG));
                 if let Ok(old) = prev
                     && snl_protocol::file_id(&old) == self.from
@@ -63,7 +63,9 @@ impl Follower {
         }
         self.read(out);
         let replaced = match (&self.file, &now) {
-            (Some((_, old)), Some((_, new))) => old != new,
+            (Some((_, Some(old))), Some((_, Some(new)))) => old != new,
+            // Windows did not say which file it is: shorter than what was read is another one.
+            (Some(_), Some((f, _))) => f.metadata().is_ok_and(|m| m.len() < self.pos),
             _ => false,
         };
         if replaced {
@@ -218,6 +220,20 @@ mod tests {
         // Cut short in place.
         std::fs::write(&path, "again\n").unwrap();
         assert_eq!(poll(&mut late), ["again"]);
+    }
+
+    #[test]
+    fn without_file_ids_a_shorter_log_is_a_new_one() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("stdout.log");
+        std::fs::write(&path, "one\ntwo\nthree\n").unwrap();
+        let mut f = Follower::new(path.clone(), 0, None);
+        assert_eq!(poll(&mut f).len(), 3);
+        f.file.as_mut().unwrap().1 = None;
+        assert!(poll(&mut f).is_empty(), "the same file is not read again");
+        std::fs::rename(&path, d.path().join("stdout.prev.log")).unwrap();
+        std::fs::write(&path, "new\n").unwrap();
+        assert_eq!(poll(&mut f), ["new"]);
     }
 
     #[test]

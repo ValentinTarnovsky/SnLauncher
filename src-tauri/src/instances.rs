@@ -302,6 +302,23 @@ pub fn uid_in(file: &Path) -> Option<String> {
     serde_json::from_str::<Instance>(&text).ok().map(|i| i.uid)
 }
 
+/// Gives a uid to the instances saved before uids existed, once, before anything refers to them.
+/// One that cannot be saved stays as it was.
+pub fn ensure_uids(app_dir: &Path) {
+    if list(app_dir).iter().all(|i| !i.uid.is_empty()) {
+        return;
+    }
+    let Ok(_w) = write_lock(app_dir) else {
+        return;
+    };
+    for mut inst in list(app_dir) {
+        if inst.uid.is_empty() {
+            inst.uid = new_uid();
+            let _ = save(app_dir, &inst);
+        }
+    }
+}
+
 fn new_uid() -> String {
     uuid::Uuid::new_v4().simple().to_string()
 }

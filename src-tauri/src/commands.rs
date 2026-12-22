@@ -484,8 +484,10 @@ pub(crate) async fn restart_with_events(
     sink: Option<Box<dyn Fn(Progress) + Send + Sync>>,
 ) -> Res<Restarted> {
     let s = svc.clone();
-    let close_id = id.clone();
-    let wait = blocking(move || Ok(s.close_and_wait(&close_id, force, expected)?)).await?;
+    let (close_id, close_uid) = (id.clone(), uid.clone());
+    let wait =
+        blocking(move || Ok(s.close_and_wait(&close_id, close_uid.as_deref(), force, expected)?))
+            .await?;
     let outcome = match wait {
         CloseWait::Closed => None,
         CloseWait::NeedsForce => Some("needs_force"),

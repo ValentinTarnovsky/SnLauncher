@@ -25,9 +25,13 @@ impl Drop for Key {
 }
 
 fn open(access: u32) -> io::Result<Key> {
+    open_key(RUN, access)
+}
+
+fn open_key(name: &str, access: u32) -> io::Result<Key> {
     let mut h: HKEY = std::ptr::null_mut();
     // SAFETY: valid key name and out pointer.
-    let rc = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, wide(RUN).as_ptr(), 0, access, &mut h) };
+    let rc = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, wide(name).as_ptr(), 0, access, &mut h) };
     if rc == 0 {
         Ok(Key(h))
     } else {
@@ -176,14 +180,16 @@ pub fn apply(on: bool) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows_sys::Win32::System::Registry::KEY_ENUMERATE_SUB_KEYS;
 
     #[test]
     fn a_missing_value_is_not_the_same_as_an_unreadable_one() {
-        let key = open(KEY_QUERY_VALUE).unwrap();
+        // A key every profile has, only read: the user's startup is not touched.
+        let key = open_key("Software", KEY_QUERY_VALUE).unwrap();
         let none = value(&key, "SnLauncher-test-no-such-value").unwrap();
         assert_eq!(none, None);
         // A key opened without the right to read values.
-        let blind = open(KEY_SET_VALUE).unwrap();
+        let blind = open_key("Software", KEY_ENUMERATE_SUB_KEYS).unwrap();
         assert!(value(&blind, "SnLauncher-test-no-such-value").is_err());
     }
 

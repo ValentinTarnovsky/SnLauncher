@@ -101,6 +101,7 @@ impl Service {
         versions::load_cached(&app_dir);
         // A failure here only means no "Principal" instance; the app still opens.
         let _ = instances::ensure_default(&app_dir, total_ram_mb);
+        instances::ensure_uids(&app_dir);
         runner::sweep_trash(&app_dir);
         let settings = settings::load(&app_dir);
         Self {
@@ -256,6 +257,11 @@ impl Service {
     }
 
     pub fn delete(&self, id: &str, uid: &str) -> Result<()> {
+        // Its own mods folder goes too: not in the middle of an import.
+        let _held = match self.mods_dir(id) {
+            Ok((inst, dir)) if inst.isolated => Some(mods::lock(&self.app_dir, &dir)?),
+            _ => None,
+        };
         instances::delete(&self.app_dir, id, uid, || {
             runner::remove_instance(&self.app_dir, id)
         })
@@ -460,24 +466,34 @@ impl Service {
         })
     }
 
+    /// `mods_dir` held for one change. Getting hold of it can take a while: an instance deleted,
+    /// replaced or moved to another version meanwhile is an error, never a change elsewhere.
+    fn hold_mods_dir(&self, id: &str) -> Result<(Instance, PathBuf, crate::lock::FileLock)> {
+        let (inst, dir) = self.mods_dir(id)?;
+        let held = mods::lock(&self.app_dir, &dir)?;
+        match self.mods_dir(id) {
+            Ok((now, now_dir)) if now.uid == inst.uid && now_dir == dir => Ok((now, dir, held)),
+            _ => Err(Error::Invalid(
+                "La instancia cambió mientras tanto. Volvé a intentar.".into(),
+            )),
+        }
+    }
+
     pub fn set_mod(&self, id: &str, file: &str, on: bool) -> Result<String> {
-        let (_, dir) = self.mods_dir(id)?;
-        let _l = mods::lock(&self.app_dir, &dir)?;
+        let (_, dir, _held) = self.hold_mods_dir(id)?;
         mods::set_enabled(&dir, file, on)
     }
 
     /// `set_mod` for a mod named by file, id or name: found and switched in the same folder,
     /// whatever happens to the instance meanwhile.
     pub fn set_named_mod(&self, id: &str, wanted: &str, on: bool) -> Result<String> {
-        let (inst, dir) = self.mods_dir(id)?;
-        let _l = mods::lock(&self.app_dir, &dir)?;
+        let (inst, dir, _held) = self.hold_mods_dir(id)?;
         let file = mods::find(&mods::list(&dir, &inst.version)?, wanted)?;
         mods::set_enabled(&dir, &file, on)
     }
 
     pub fn add_mods(&self, id: &str, files: &[PathBuf]) -> Result<mods::Added> {
-        let (_, dir) = self.mods_dir(id)?;
-        let _l = mods::lock(&self.app_dir, &dir)?;
+        let (_, dir, _held) = self.hold_mods_dir(id)?;
         mods::add(&dir, files)
     }
 
@@ -496,13 +512,15 @@ impl Service {
                 "Todav\u{ed}a no hay log: se crea la primera vez que la abr\u{ed}s.".into(),
             )
         })?;
+        // The same open file for its last line: a launch meanwhile renames it.
+        let rest = f.try_clone()?;
         let (lines, end) = last_lines(f, usize::MAX, 4 * 1024 * 1024)?;
         let mut text = String::new();
         for l in lines {
             text.push_str(&snl_protocol::redact(&l));
             text.push_str("\r\n");
         }
-        text.push_str(&open_line(std::fs::File::open(&file)?, end)?);
+        text.push_str(&open_line(rest, end)?);
         let view = file.with_file_name("stdout-view.log");
         crate::download::write_atomic(&view, text.as_bytes())?;
         Ok(view)
@@ -734,6 +752,7 @@ impl Service {
     pub fn close_and_wait(
         &self,
         id: &str,
+        uid: Option<&str>,
         force: bool,
         expected: Option<ClientRef>,
     ) -> Result<CloseWait> {
@@ -741,6 +760,12 @@ impl Service {
         let Some((pid, created)) = runner::running_client(&self.app_dir, id) else {
             return Ok(CloseWait::Closed);
         };
+        // Another instance took the id since: that client is not the one meant.
+        if let Some(uid) = uid
+            && instances::get(&self.app_dir, id)?.uid != uid
+        {
+            return Err(Error::UnknownInstance(id.into()));
+        }
         if expected.is_some_and(|e| e != client_ref(pid, created)) {
             return Ok(CloseWait::Replaced);
         }
@@ -1211,6 +1236,54 @@ mod tests {
         assert_eq!(own.version, inst.version, "unknown: the saved one");
         let lunar = with(PathBuf::from(r"C:\Users\x\.lunarclient"));
         assert_eq!(lunar.isolated, Some(false));
+    }
+
+    #[test]
+    fn instances_from_before_uids_get_one_at_start() {
+        let d = tempfile::tempdir().unwrap();
+        let app = d.path().to_path_buf();
+        let made = instances::list(Service::new(app.clone()).app_dir()).remove(0);
+        let file = app.join("instances").join(&made.id).join("instance.json");
+        let text = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&file, text.replace(&made.uid, "")).unwrap();
+        let first = instances::list(Service::new(app.clone()).app_dir()).remove(0);
+        assert!(!first.uid.is_empty() && first.uid != made.uid);
+        let again = instances::list(Service::new(app).app_dir()).remove(0);
+        assert_eq!(again, first, "only once, and nothing else changes");
+    }
+
+    #[test]
+    fn mods_never_land_in_an_instance_that_took_the_id_meanwhile() {
+        let d = tempfile::tempdir().unwrap();
+        let s = Service::new(d.path().to_path_buf());
+        let draft = InstanceDraft {
+            name: "Test".into(),
+            version: "1.21.11".into(),
+            ram_mb: 2048,
+            isolated: true,
+            account: None,
+            width: 854,
+            height: 480,
+            server: None,
+        };
+        let old = s.create(&draft).unwrap();
+        let jar = d.path().join("a.jar");
+        std::fs::write(&jar, "x").unwrap();
+        let (_, dir) = s.mods_dir("test").unwrap();
+        let held = mods::lock(s.app_dir(), &dir).unwrap();
+        std::thread::scope(|t| {
+            let adding = t.spawn(|| s.add_mods("test", std::slice::from_ref(&jar)));
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            instances::delete(s.app_dir(), "test", &old.uid, || {
+                runner::remove_instance(s.app_dir(), "test")
+            })
+            .unwrap();
+            s.create(&draft).unwrap();
+            drop(held);
+            assert!(adding.join().unwrap().is_err());
+        });
+        assert!(!dir.join("a.jar").exists());
+        assert_eq!(s.add_mods("test", &[jar]).unwrap().added, ["a.jar"]);
     }
 
     #[test]

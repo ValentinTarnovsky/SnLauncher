@@ -572,7 +572,8 @@ enum Effort {
     Best { until: std::time::Instant },
 }
 
-/// Failed connections, with no answer from any server yet, that say the network is down.
+/// Failed connections in a row that say the network is down. Twice as many once a server has
+/// answered: a hiccup is not worth giving the rest up.
 const GIVE_UP: usize = 12;
 
 /// Downloads every file of `wanted` that is missing or different, and returns how many were
@@ -649,7 +650,7 @@ async fn fetch_all(
         let err = match r {
             Ok(Ok((path, sha1, st))) => {
                 fetched += 1;
-                answered = true;
+                (answered, unreachable) = (true, 0);
                 if let Some(st) = st {
                     cache.record_stamped(&path, &sha1, st);
                 }
@@ -663,8 +664,9 @@ async fn fetch_all(
         if matches!(&err, Error::Http(e) if e.status().is_none()) {
             unreachable += 1;
         } else {
-            answered = true;
+            (answered, unreachable) = (true, 0);
         }
+        let give_up = if answered { 2 * GIVE_UP } else { GIVE_UP };
         match effort {
             // The stage fails anyway: waiting for the rest (each up to the connect timeout
             // when the network is down) would only delay the error. Files already written
@@ -675,7 +677,7 @@ async fn fetch_all(
                 set.abort_all();
             }
             Effort::All => {}
-            Effort::Best { .. } if !answered && unreachable >= GIVE_UP => break,
+            Effort::Best { .. } if unreachable >= give_up => break,
             Effort::Best { .. } => {}
         }
     }
@@ -1274,15 +1276,17 @@ mod tests {
         };
         let d = tempfile::tempdir().unwrap();
         let base = format!("http://127.0.0.1:{port}");
-        let wanted: Vec<Wanted> = (0..3000)
-            .map(|n| from_server(d.path(), &base, &format!("/ok/{n}")))
+        // One arrives first: the network went down after it.
+        let (up, _) = server();
+        let wanted: Vec<Wanted> = std::iter::once(from_server(d.path(), &up, "/ok/first"))
+            .chain((0..3000).map(|n| from_server(d.path(), &base, &format!("/ok/{n}"))))
             .collect();
         let start = std::time::Instant::now();
         let best = Effort::Best {
             until: start + std::time::Duration::from_secs(60),
         };
         let http = reqwest::Client::builder()
-            .connect_timeout(std::time::Duration::from_secs(1))
+            .connect_timeout(std::time::Duration::from_millis(300))
             .build()
             .unwrap();
         let left = fetch_all(
