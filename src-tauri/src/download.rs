@@ -572,7 +572,7 @@ enum Effort {
     Best { until: std::time::Instant },
 }
 
-/// Failures in a row, with nothing downloaded yet, that say the network is down.
+/// Failed connections, with no answer from any server yet, that say the network is down.
 const GIVE_UP: usize = 12;
 
 /// Downloads every file of `wanted` that is missing or different, and returns how many were
@@ -632,7 +632,7 @@ async fn fetch_all(
             r
         });
     }
-    let (mut fetched, mut failed) = (0usize, 0usize);
+    let (mut fetched, mut unreachable, mut answered) = (0usize, 0usize, false);
     let mut first_err = None;
     loop {
         let next = match effort {
@@ -649,6 +649,7 @@ async fn fetch_all(
         let err = match r {
             Ok(Ok((path, sha1, st))) => {
                 fetched += 1;
+                answered = true;
                 if let Some(st) = st {
                     cache.record_stamped(&path, &sha1, st);
                 }
@@ -658,7 +659,12 @@ async fn fetch_all(
             Ok(Err(e)) => e,
             Err(e) => Error::Invalid(format!("Descarga interrumpida: {e}")),
         };
-        failed += 1;
+        // A missing or damaged file, or one the disk refused, says nothing about the others.
+        if matches!(&err, Error::Http(e) if e.status().is_none()) {
+            unreachable += 1;
+        } else {
+            answered = true;
+        }
         match effort {
             // The stage fails anyway: waiting for the rest (each up to the connect timeout
             // when the network is down) would only delay the error. Files already written
@@ -669,7 +675,7 @@ async fn fetch_all(
                 set.abort_all();
             }
             Effort::All => {}
-            Effort::Best { .. } if fetched == 0 && failed >= GIVE_UP => break,
+            Effort::Best { .. } if !answered && unreachable >= GIVE_UP => break,
             Effort::Best { .. } => {}
         }
     }
@@ -1214,6 +1220,24 @@ mod tests {
         // The files the game needs: one missing ends the stage.
         let r = fetch_all(&http, &mut cache, wanted(), "x", &quiet(), Effort::All).await;
         assert!(r.is_err());
+    }
+
+    #[tokio::test]
+    async fn files_the_server_lacks_never_stop_the_others() {
+        let (base, _) = server();
+        let d = tempfile::tempdir().unwrap();
+        let wanted: Vec<Wanted> = (0..60)
+            .map(|n| format!("/gone/{n}"))
+            .chain(["/ok/1".to_string(), "/ok/2".to_string()])
+            .map(|p| from_server(d.path(), &base, &p))
+            .collect();
+        let best = Effort::Best {
+            until: std::time::Instant::now() + std::time::Duration::from_secs(20),
+        };
+        let http = reqwest::Client::new();
+        let mut cache = HashCache::default();
+        let left = fetch_all(&http, &mut cache, wanted, "x", &quiet(), best).await;
+        assert_eq!(left.unwrap(), 60);
     }
 
     #[tokio::test]

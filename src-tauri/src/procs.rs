@@ -1,6 +1,7 @@
 //! Process queries on Windows: is a PID still the same process, how much it commits, which
 //! instance it belongs to, and closing it.
 
+use crate::lunar::versions::Loader;
 use std::collections::{HashMap, HashSet};
 use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HWND, LPARAM};
 use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
@@ -189,6 +190,9 @@ pub struct Running {
     pub account: Option<String>,
     /// Its `-Dlunar.dataDir`: the instance's own folder, or Lunar's.
     pub data_dir: Option<String>,
+    /// The module it runs (`fabric` or `lunar`), when its command line tells: offline it may be
+    /// another one than Lunar's list names now.
+    pub loader: Option<&'static str>,
 }
 
 /// `-Xmx4096m`, `-Xmx4g`, `-Xmx4G` -> MB.
@@ -296,6 +300,14 @@ fn snapshot(app_dir: &std::path::Path) -> Option<Snapshot> {
                 .cmd()
                 .iter()
                 .find_map(|a| Some(a.to_str()?.strip_prefix("-Dlunar.dataDir=")?.to_string())),
+            loader: p
+                .cmd()
+                .iter()
+                .any(|a| {
+                    a.to_str()
+                        .is_some_and(|a| a.starts_with(crate::launch::FABRIC_PROPERTY))
+                })
+                .then_some(Loader::Fabric.module()),
         };
         let Some(id) = p.cmd().iter().find_map(|a| {
             a.to_str()?
@@ -324,6 +336,8 @@ fn snapshot(app_dir: &std::path::Path) -> Option<Snapshot> {
                     id.to_string(),
                     Running {
                         created: info.created,
+                        // SnLauncher always names the Fabric loader it starts.
+                        loader: client.loader.or(Some(Loader::OptiFine.module())),
                         ..client
                     },
                 );
@@ -561,6 +575,7 @@ mod tests {
             xmx_mb: Some(2048),
             account: Some("Alpha_1".into()),
             data_dir: Some(r"C:\snl-test-scope\data".into()),
+            loader: Some("lunar"),
         };
         assert_eq!(seen, started_with);
         let here = std::path::Path::new(r"C:\snl-test-scope");

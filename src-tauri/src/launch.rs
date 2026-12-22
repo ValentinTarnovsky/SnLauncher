@@ -14,6 +14,9 @@ use std::process::{Command, Stdio};
 /// JVM property that marks a client as started by SnLauncher (and by which instance).
 pub const INSTANCE_PROPERTY: &str = "snlauncher.instance";
 
+/// Says which Fabric loader to start with; only Fabric clients carry it.
+pub const FABRIC_PROPERTY: &str = "-Dichor.fabricLoaderVersion=";
+
 /// The output of the client before the last one, next to `stdout.log`.
 pub const PREV_LOG: &str = "stdout.prev.log";
 
@@ -107,7 +110,7 @@ pub fn build(i: &Inputs) -> Plan {
     args.push(format!("-Dlunar.dataDir={}", p(i.data_dir)));
     if let Some(f) = &i.fabric {
         args.push(format!("-Dichor.fabric.localModPath={}", p(f.mods_dir)));
-        args.push(format!("-Dichor.fabricLoaderVersion={}", f.loader_version));
+        args.push(format!("{FABRIC_PROPERTY}{}", f.loader_version));
     }
     args.push(format!("-Djava.library.path={}", p(i.natives_dir)));
     args.push(format!("-Dlog4j.configurationFile={}", p(i.log_config)));

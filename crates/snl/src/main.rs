@@ -14,7 +14,7 @@ const USAGE: &str = "Uso: snl <status|instances|versions|presets|launch <instanc
 const WAIT_DEFAULT_S: u64 = 180;
 /// Longest `--timeout` taken, a week: anything above means "as long as it takes".
 const WAIT_MAX_S: u64 = 7 * 24 * 3600;
-/// The least a look at the app gets, so `--timeout 0` still means "is it open now?".
+/// What `--timeout 0` gives its only look at the app: it means "is it open now?".
 const WAIT_LOOK: std::time::Duration = std::time::Duration::from_secs(2);
 
 const AGENT_GUIDE: &str = include_str!("agent-guide.md");
@@ -89,12 +89,10 @@ fn wait(wanted: &str, timeout_s: u64, json_out: bool) -> ExitCode {
     let timeout_s = timeout_s.min(WAIT_MAX_S);
     let end = std::time::Instant::now() + std::time::Duration::from_secs(timeout_s);
     let wanted = wanted.trim().to_lowercase();
-    let mut first = true;
     let mut last_seen = "no está abierta";
     loop {
         let left = end.saturating_duration_since(std::time::Instant::now());
-        let look = if first { left.max(WAIT_LOOK) } else { left };
-        first = false;
+        let look = if timeout_s == 0 { WAIT_LOOK } else { left };
         let timed_out = |why: &str| {
             fail(
                 json_out,

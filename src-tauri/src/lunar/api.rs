@@ -127,18 +127,18 @@ pub fn cached(version: &str, module: &str, cache_dir: &Path) -> Option<Fetched> 
 }
 
 /// Every answer saved in `cache_dir`, for any version and module: what an offline launch may
-/// need. An unreadable one is an error, so nothing it names is taken for unneeded.
+/// need. An unreadable or damaged one is an error, so nothing it names is taken for unneeded.
 pub fn all_cached(cache_dir: &Path) -> Result<Vec<Fetched>> {
     let mut out = Vec::new();
     for e in std::fs::read_dir(cache_dir)? {
         let e = e?;
         let name = e.file_name().to_string_lossy().into_owned();
         if name.starts_with("launch-") && name.ends_with(".json") {
-            out.extend(Fetched::read(
-                std::fs::read_to_string(e.path())?,
-                "",
-                false,
-            )?);
+            let text = std::fs::read_to_string(e.path())?;
+            out.push(
+                Fetched::read(text, "", false)?
+                    .ok_or_else(|| Error::Invalid(format!("{name} está dañado.")))?,
+            );
         }
     }
     Ok(out)

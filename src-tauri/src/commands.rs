@@ -372,8 +372,9 @@ async fn find_update(app: &AppHandle) -> Res<Option<tauri_plugin_updater::Update
 /// Downloads the update, checks its signature, runs the installer and restarts SnLauncher.
 /// Open Minecraft clients keep running (they are separate processes). `false` when there is
 /// nothing to install (the release was withdrawn since the check, or this is no installed copy).
+/// `version`: the one the window offers, shown until GitHub answers again.
 #[tauri::command]
-pub async fn install_update(app: AppHandle) -> Res<bool> {
+pub async fn install_update(app: AppHandle, version: String) -> Res<bool> {
     use std::sync::atomic::Ordering;
     if !installed_build() {
         return Ok(false);
@@ -394,6 +395,11 @@ pub async fn install_update(app: AppHandle) -> Res<bool> {
         }
     }
     let _done = Done;
+    *update_now() = Some(UpdateStatus {
+        version,
+        done: 0,
+        total: None,
+    });
     let result = download_and_install(&app).await;
     if let Ok(true) = result {
         app.restart();

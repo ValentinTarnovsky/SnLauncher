@@ -20,7 +20,8 @@ export function ModsDialog({ inst, onClose }: { inst: InstanceView | null; onClo
   const asked = useRef(0);
 
   const load = async () => {
-    if (!id) return;
+    // Called by work that ends after the dialog moved on: the list shown now is not its business.
+    if (!id || current.current !== id) return;
     const n = ++asked.current;
     const latest = () => current.current === id && asked.current === n;
     try {
@@ -35,6 +36,7 @@ export function ModsDialog({ inst, onClose }: { inst: InstanceView | null; onClo
     setView(null);
     setError(null);
     setNotice(null);
+    setBusy(null);
     if (!id) return;
     void load();
     // Files dropped anywhere on the window while this is open go to this instance.
@@ -67,6 +69,7 @@ export function ModsDialog({ inst, onClose }: { inst: InstanceView | null; onClo
             if (current.current === id) setError(asUiError(x));
           })
           .finally(() => {
+            if (current.current !== id) return;
             setBusy(null);
             void load();
           });
@@ -84,7 +87,7 @@ export function ModsDialog({ inst, onClose }: { inst: InstanceView | null; onClo
     } catch (e) {
       if (current.current === id) setError(asUiError(e));
     } finally {
-      setBusy(null);
+      if (current.current === id) setBusy(null);
       void load();
     }
   };

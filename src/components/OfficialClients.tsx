@@ -29,7 +29,7 @@ export function OfficialClients({
       </div>
       <div className="grid grid-cols-[repeat(auto-fill,minmax(320px,1fr))] gap-4">
         {clients.map((c) => (
-          <OfficialCard key={`${c.pid}-${c.started_at}`} client={c} now={now} loader={versions.find((v) => v.id === c.version)?.loader} />
+          <OfficialCard key={`${c.pid}-${c.started_at}`} client={c} now={now} loader={c.loader ?? versions.find((v) => v.id === c.version)?.loader} />
         ))}
       </div>
     </section>

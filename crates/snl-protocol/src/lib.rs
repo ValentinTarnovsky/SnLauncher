@@ -283,6 +283,9 @@ pub struct ClientView {
     /// It runs in the instance's own folder (`true`) or in Lunar's; `None` when unknown.
     #[serde(default)]
     pub isolated: Option<bool>,
+    /// The module it runs, `fabric` or `lunar` (OptiFine), when its command line tells.
+    #[serde(default)]
+    pub loader: Option<String>,
     /// Its commit in MB every 5 s, oldest first, up to the last 5 minutes.
     #[serde(default)]
     pub ram_history: Vec<u32>,

@@ -328,6 +328,10 @@ mod tests {
         std::fs::create_dir_all(&name).unwrap(); // a folder: reading it fails
         let later = SystemTime::now() + GRACE + Duration::from_secs(60);
         assert!(sweep(d.path(), &[], later).is_err());
+        std::fs::remove_dir(&name).unwrap();
+        let whole = answer("x");
+        std::fs::write(&name, &whole[..whole.len() / 2]).unwrap(); // cut short
+        assert!(sweep(d.path(), &[], later).is_err());
         assert!(build.exists());
     }
 }

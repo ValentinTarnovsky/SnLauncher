@@ -31,7 +31,7 @@ export function InstanceCard({
   const shownRam = client?.xmx_mb ?? inst.ram_mb;
   const isolated = client?.isolated ?? inst.isolated;
   const pending = client ? pendingChanges(inst, client) : [];
-  const loader = versions.find((v) => v.id === shownVersion)?.loader ?? "";
+  const loader = client?.loader ?? versions.find((v) => v.id === shownVersion)?.loader ?? "";
 
   const account = client?.account
     ? `Cuenta: ${client.account}`

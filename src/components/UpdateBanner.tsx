@@ -66,7 +66,7 @@ export function UpdateBanner() {
     setError(null);
     try {
       // On success SnLauncher restarts and this never answers.
-      if (!(await api.installUpdate())) end(null);
+      if (!(await api.installUpdate(version))) end(null);
     } catch (e) {
       end(asUiError(e).message);
     }

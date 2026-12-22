@@ -373,13 +373,24 @@ fn add_one(dir: &Path, src: &Path) -> Result<String> {
         let _ = std::fs::remove_file(&part);
         return Err(e.into());
     }
-    if let Err(e) = std::fs::rename(&part, dir.join(&name)) {
+    // Its disabled copy steps aside first: when that or the swap fails, all is as before.
+    let twin = dir.join(format!("{name}{DISABLED}"));
+    let aside = part.with_extension("old");
+    let has_twin = twin.exists();
+    let ready = if has_twin {
+        std::fs::rename(&twin, &aside)
+    } else {
+        Ok(())
+    };
+    if let Err(e) = ready.and_then(|()| std::fs::rename(&part, dir.join(&name))) {
+        if has_twin {
+            let _ = std::fs::rename(&aside, &twin);
+        }
         let _ = std::fs::remove_file(&part);
         return Err(in_use(e));
     }
-    let twin = dir.join(format!("{name}{DISABLED}"));
-    if twin.exists() {
-        std::fs::remove_file(&twin).map_err(in_use)?;
+    if has_twin {
+        let _ = std::fs::remove_file(&aside);
     }
     Ok(name)
 }
@@ -611,6 +622,43 @@ mod tests {
             &parse_version("1.21.11").unwrap()
         ));
         assert!(predicate("nonsense!!", &v), "unreadable terms never warn");
+    }
+
+    #[test]
+    fn a_jar_that_cannot_take_its_place_changes_nothing() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let (d, src) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let new = src.path().join("a.jar");
+        std::fs::write(&new, "new").unwrap();
+        let names = || {
+            let mut v: Vec<String> = std::fs::read_dir(d.path())
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            v.sort();
+            v
+        };
+        let both = ["a.jar", "a.jar.disabled"];
+        for f in both {
+            std::fs::write(d.path().join(f), "old").unwrap();
+        }
+        for held in both {
+            // Open with no sharing, as a program that uses it does.
+            let open = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(d.path().join(held))
+                .unwrap();
+            let r = add(d.path(), std::slice::from_ref(&new)).unwrap();
+            assert_eq!((r.added.len(), r.failed.len()), (0, 1), "{held}");
+            drop(open);
+            assert_eq!(names(), both, "{held}");
+            assert_eq!(std::fs::read(d.path().join("a.jar")).unwrap(), b"old");
+        }
+        let r = add(d.path(), &[new]).unwrap();
+        assert_eq!(r.added, ["a.jar"]);
+        assert_eq!(names(), ["a.jar"]);
+        assert_eq!(std::fs::read(d.path().join("a.jar")).unwrap(), b"new");
     }
 
     #[test]

@@ -13,6 +13,7 @@ const client = (p: Partial<ClientView> = {}): ClientView => ({
   window: true,
   level: "ok",
   xmx_mb: 4096,
+  loader: null,
   account: "Alpha_1",
   isolated: true,
   ram_history: [],

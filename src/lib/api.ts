@@ -22,6 +22,8 @@ export interface ClientView {
   /** What it started with; edits of its instance made since apply on the next start. */
   account: string | null;
   isolated: boolean | null;
+  /** The loader it runs, when known: offline it may differ from the version list's. */
+  loader: string | null;
   /** Commit in MB every 5 s, oldest first, up to 5 minutes. */
   ram_history: number[];
 }
@@ -284,8 +286,8 @@ export const api = {
   /** The update being installed now, also one a window closed since asked for; or null. */
   updateStatus: () => invoke<UpdateStatus | null>("update_status"),
   /** Downloads, installs and restarts SnLauncher. `false`: nothing to install any more (the
-   * release was withdrawn since the check). */
-  installUpdate: () => invoke<boolean>("install_update"),
+   * release was withdrawn since the check). `version`: the one offered. */
+  installUpdate: (version: string) => invoke<boolean>("install_update", { version }),
   onUpdateProgress: (cb: (p: UpdateStatus) => void): Promise<UnlistenFn> =>
     listen<UpdateStatus>("update-progress", (e) => cb(e.payload)),
   /** An update ended without a restart: why, or null when there was nothing to install. */

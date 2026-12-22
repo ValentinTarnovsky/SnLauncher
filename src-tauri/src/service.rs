@@ -691,22 +691,40 @@ impl Service {
         if expected.is_some_and(|e| e != client_ref(pid, created)) {
             return Ok(StopOutcome::NotRunning);
         }
-        self.guard()
-            .asked_to_close(pid, created, std::time::Instant::now());
         if force {
-            return match procs::terminate(pid, created) {
-                Ok(true) => Ok(StopOutcome::Killed),
-                Ok(false) => Ok(StopOutcome::NotRunning),
-                Err(e) => Err(Error::Invalid(format!(
-                    "Windows no dejó cerrar el cliente ({e})."
-                ))),
-            };
+            return Ok(if self.end_client(pid, created)? {
+                StopOutcome::Killed
+            } else {
+                StopOutcome::NotRunning
+            });
         }
-        match procs::close_windows(pid) {
-            procs::Close::Sent => Ok(StopOutcome::Closing),
-            procs::Close::NoWindow => Ok(StopOutcome::NoWindow),
-            procs::Close::Refused => Ok(StopOutcome::Refused),
+        Ok(match self.ask_to_close(pid, created) {
+            procs::Close::Sent => StopOutcome::Closing,
+            procs::Close::NoWindow => StopOutcome::NoWindow,
+            procs::Close::Refused => StopOutcome::Refused,
+        })
+    }
+
+    /// Asks the client to close like its X button. The guardian hears of it only when Windows
+    /// took the request, and waits meanwhile: it never finds the client gone without knowing.
+    fn ask_to_close(&self, pid: u32, created: u64) -> procs::Close {
+        let mut guard = self.guard();
+        let asked = procs::close_windows(pid);
+        if asked == procs::Close::Sent {
+            guard.asked_to_close(pid, created, std::time::Instant::now());
         }
+        asked
+    }
+
+    /// Ends the client by force; `false` when it was gone already. For the guardian, as above.
+    fn end_client(&self, pid: u32, created: u64) -> Result<bool> {
+        let mut guard = self.guard();
+        let ended = procs::terminate(pid, created)
+            .map_err(|e| Error::Invalid(format!("Windows no dejó cerrar el cliente ({e}).")))?;
+        if ended {
+            guard.asked_to_close(pid, created, std::time::Instant::now());
+        }
+        Ok(ended)
     }
 
     /// Closes the instance's client for a restart and waits until it is gone: asks it to close
@@ -736,22 +754,19 @@ impl Service {
             }
             false
         };
-        self.guard()
-            .asked_to_close(pid, created, std::time::Instant::now());
-        let asked = procs::close_windows(pid) == procs::Close::Sent;
+        let asked = self.ask_to_close(pid, created) == procs::Close::Sent;
         if asked && gone(CLOSE_WAIT) {
             return Ok(CloseWait::Closed);
         }
         if !force {
             return Ok(CloseWait::NeedsForce);
         }
-        match procs::terminate(pid, created) {
-            Ok(_) if gone(std::time::Duration::from_secs(10)) => Ok(CloseWait::Closed),
-            Ok(_) => Ok(CloseWait::NeedsForce),
-            Err(e) => Err(Error::Invalid(format!(
-                "Windows no dejó cerrar el cliente ({e})."
-            ))),
-        }
+        self.end_client(pid, created)?;
+        Ok(if gone(std::time::Duration::from_secs(10)) {
+            CloseWait::Closed
+        } else {
+            CloseWait::NeedsForce
+        })
     }
 
     /// The last `tail` lines of the instance's game output (tokens hidden), the file they come
@@ -899,6 +914,7 @@ fn client_view(
         xmx_mb: r.xmx_mb,
         account: r.account.clone(),
         isolated,
+        loader: r.loader.map(str::to_string),
         ram_history: Vec::new(),
     }
 }
@@ -1144,6 +1160,31 @@ mod tests {
         s.launch_ended("a1");
         assert!(!s.launch_progress("a1", p));
         assert!(s.snapshot().launches.is_empty());
+    }
+
+    #[test]
+    fn only_a_close_windows_accepted_counts_as_asked() {
+        let d = tempfile::tempdir().unwrap();
+        let s = Service::new(d.path().to_path_buf());
+        let mut child = std::process::Command::new("cmd")
+            .args(["/C", "ping", "-n", "10", "127.0.0.1", ">NUL"])
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let created = procs::query(pid).unwrap().created;
+        let r = procs::Running {
+            pid,
+            created,
+            ..procs::Running::default()
+        };
+        s.guard().track(&r, "i", &guard::Named::default(), None);
+        let asked = || s.guard().clients[&(pid, created)].asked_to_close.is_some();
+        assert_eq!(s.ask_to_close(pid, created), procs::Close::NoWindow);
+        assert!(!asked(), "it has no window: nothing was asked");
+        assert!(s.end_client(pid, created).unwrap());
+        assert!(asked());
+        child.wait().unwrap();
+        assert!(!s.end_client(pid, created).unwrap_or(false));
     }
 
     #[test]

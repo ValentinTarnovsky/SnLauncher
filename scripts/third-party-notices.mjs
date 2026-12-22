@@ -1,9 +1,9 @@
 // Third-party notices for what a build ships: the fonts (THIRD-PARTY-NOTICES.md, by hand), the
 // JavaScript libraries inside the interface and the Rust crates inside the two programs.
 // Usage: node third-party-notices.mjs <output file>
-// Fails when a library has neither a license file nor a declared license.
+// Fails when a library comes without its license text and scripts/licenses has none for it.
 import { execFileSync } from "node:child_process";
-import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -24,17 +24,24 @@ function licenseTexts(dir) {
     .filter(Boolean);
 }
 
+/** The license texts `name` ships, or the ones scripts/licenses keeps for it: some libraries
+ * publish packages without the license their repository has. `/` in a name is `+` there. */
+function textsOf(name, dir) {
+  const own = licenseTexts(dir);
+  if (own.length) return own;
+  const kept = join(root, "scripts", "licenses", `${name.replaceAll("/", "+")}.txt`);
+  return existsSync(kept) ? [readFileSync(kept, "utf8").replace(/\r\n/g, "\n").trim()] : [];
+}
+
 /** npm packages installed for production: the ones Vite can put in the bundle. */
 function npmPackages() {
   const lock = JSON.parse(readFileSync(join(root, "package-lock.json"), "utf8"));
   return Object.entries(lock.packages)
     .filter(([path, p]) => path && !p.dev && !p.optional)
-    .map(([path, p]) => ({
-      name: path.slice(path.lastIndexOf("node_modules/") + "node_modules/".length),
-      version: p.version,
-      license: p.license,
-      texts: licenseTexts(join(root, path)),
-    }))
+    .map(([path, p]) => {
+      const name = path.slice(path.lastIndexOf("node_modules/") + "node_modules/".length);
+      return { name, version: p.version, license: p.license, texts: textsOf(name, join(root, path)) };
+    })
     // Their license is in THIRD-PARTY-NOTICES.md already.
     .filter((p) => !p.name.startsWith("@fontsource/"));
 }
@@ -62,8 +69,7 @@ function crates() {
       name: p.name,
       version: p.version,
       license: p.license,
-      authors: p.authors,
-      texts: licenseTexts(dirname(p.manifest_path)),
+      texts: textsOf(p.name, dirname(p.manifest_path)),
     }));
 }
 
@@ -77,17 +83,17 @@ function numberOf(text) {
 }
 
 function section(title, intro, list) {
-  const bad = list.filter((p) => p.texts.length === 0 && !p.license);
+  const bad = list.filter((p) => p.texts.length === 0);
   if (bad.length) {
-    console.error(`No license found for: ${bad.map((p) => `${p.name} ${p.version}`).join(", ")}`);
+    const names = bad.map((p) => `${p.name} ${p.version} (${p.license ?? "none declared"})`).join(", ");
+    console.error(`No license text for: ${names}. Add the one from its repository to scripts/licenses.`);
     process.exit(1);
   }
   const rows = [...list]
     .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
     .map((p) => {
-      const by = p.texts.length === 0 && p.authors?.length ? `, by ${p.authors.join(", ")}` : "";
-      const texts = p.texts.length ? `: ${p.texts.map((x) => `[${numberOf(x)}]`).join(" ")}` : "";
-      return `- ${p.name} ${p.version} (${p.license ?? "see its text"})${by}${texts}`;
+      const texts = p.texts.map((x) => `[${numberOf(x)}]`).join(" ");
+      return `- ${p.name} ${p.version} (${p.license ?? "see its text"}): ${texts}`;
     });
   return `# ${title}\n\n${intro}\n\n${rows.join("\n")}\n`;
 }
@@ -110,7 +116,11 @@ if (js.length === 0 || rust.length === 0) {
 const file = [
   readFileSync(join(root, "THIRD-PARTY-NOTICES.md"), "utf8").replace(/\r\n/g, "\n").trimEnd() + "\n",
   section("JavaScript libraries", "In SnLauncher's interface. The numbers point to the license texts below.", js),
-  section("Rust crates", "In SnLauncher and the snl command. The numbers point to the license texts below.", rust),
+  section(
+    "Rust crates",
+    "In SnLauncher and the snl command, unmodified. The numbers point to the license texts below; the source of each one is at https://crates.io/crates/<name>/<version>.",
+    rust,
+  ),
   licenseSection(),
 ].join("\n");
 mkdirSync(dirname(resolve(out)), { recursive: true });
