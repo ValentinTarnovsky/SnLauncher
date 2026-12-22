@@ -1,6 +1,7 @@
 //! Process queries on Windows: is a PID still the same process, how much it commits, which
 //! instance it belongs to, and closing it.
 
+use crate::lunar::versions::Loader;
 use std::collections::{HashMap, HashSet};
 use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HWND, LPARAM};
 use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
@@ -14,7 +15,36 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 const STILL_ACTIVE: u32 = 259;
 
+/// The exit code of a client SnLauncher ended by force, to tell it apart from a crash.
+pub const FORCED_EXIT: u32 = 0x534E;
+
 struct Handle(HANDLE);
+
+/// A process kept open to read how it ended once it is gone.
+pub struct Watched(Handle);
+
+// SAFETY: a process handle is a kernel handle, valid from any thread; it is only queried here
+// and closed once on drop.
+unsafe impl Send for Watched {}
+// SAFETY: the only operation through `&Watched` is a read-only query.
+unsafe impl Sync for Watched {}
+
+impl Watched {
+    /// The process `pid` as long as it is the one started at `created`.
+    pub fn open(pid: u32, created: u64) -> Option<Self> {
+        let h = Handle::open(pid)?;
+        info(&h).filter(|i| i.created == created)?;
+        Some(Self(h))
+    }
+
+    /// Its exit code, `None` while it runs (or when Windows does not say).
+    pub fn exit_code(&self) -> Option<u32> {
+        let mut code = 0u32;
+        // SAFETY: valid handle and out pointer.
+        let ok = unsafe { GetExitCodeProcess(self.0.0, &mut code) } != 0;
+        (ok && code != STILL_ACTIVE).then_some(code)
+    }
+}
 
 impl Handle {
     fn open(pid: u32) -> Option<Self> {
@@ -148,7 +178,7 @@ pub enum Scan {
 }
 
 /// A client found by its instance marker.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Running {
     pub pid: u32,
     pub created: u64,
@@ -156,6 +186,13 @@ pub struct Running {
     pub version: Option<String>,
     /// Its `-Xmx`, in MB.
     pub xmx_mb: Option<u32>,
+    /// The `--username` it was started with.
+    pub account: Option<String>,
+    /// Its `-Dlunar.dataDir`: the instance's own folder, or Lunar's.
+    pub data_dir: Option<String>,
+    /// The module it runs (`fabric` or `lunar`), when its command line tells: offline it may be
+    /// another one than Lunar's list names now.
+    pub loader: Option<&'static str>,
 }
 
 /// `-Xmx4096m`, `-Xmx4g`, `-Xmx4G` -> MB.
@@ -213,39 +250,65 @@ fn scope(app_dir: &std::path::Path) -> String {
         .to_string()
 }
 
-/// `None` when Windows could not list the processes at all. Only clients of `app_dir` count.
-fn snapshot(app_dir: &std::path::Path) -> Option<Snapshot> {
+/// Every process with its command line, `None` when Windows could not list them at all.
+fn processes() -> Option<sysinfo::System> {
     use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
-    let prefix = format!("-D{}=", crate::launch::INSTANCE_PROPERTY);
-    let ours = format!("@{}", scope(app_dir));
     let mut sys = System::new().ok()?;
     // Zero means Windows could not take the process snapshot: no list proves nothing.
-    if sys.refresh_processes_specifics(
+    (sys.refresh_processes_specifics(
         ProcessesToUpdate::All,
         true,
         ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always),
-    ) == 0
-    {
-        return None;
-    }
+    ) > 0)
+        .then_some(sys)
+}
+
+fn is_java(p: &sysinfo::Process) -> bool {
+    let name = p.name().to_string_lossy().to_lowercase();
+    name == "javaw.exe" || name == "java.exe"
+}
+
+/// `None` when Windows could not list the processes at all. Only clients of `app_dir` count.
+fn snapshot(app_dir: &std::path::Path) -> Option<Snapshot> {
+    let prefix = format!("-D{}=", crate::launch::INSTANCE_PROPERTY);
+    let ours = format!("@{}", scope(app_dir));
+    let sys = processes()?;
     let mut found = HashMap::new();
     let mut unsure = false;
     let mut official = Vec::new();
     for p in sys.processes().values() {
-        let name = p.name().to_string_lossy().to_lowercase();
-        let java = name == "javaw.exe" || name == "java.exe";
+        let java = is_java(p);
         if p.cmd().is_empty() {
             unsure |= java;
             continue;
         }
         let pid = p.pid().as_u32();
-        let version = p
-            .cmd()
-            .windows(2)
-            .find(|w| w[0].to_str() == Some("--version"))
-            .and_then(|w| w[1].to_str())
-            .map(str::to_string);
-        let xmx_mb = p.cmd().iter().find_map(|a| parse_xmx(a.to_str()?));
+        let value = |key: &str| {
+            p.cmd()
+                .windows(2)
+                .find(|w| w[0].to_str() == Some(key))
+                .and_then(|w| w[1].to_str())
+                .map(str::to_string)
+        };
+        let client = Running {
+            pid,
+            created: 0,
+            version: value("--version"),
+            xmx_mb: p.cmd().iter().find_map(|a| parse_xmx(a.to_str()?)),
+            account: value("--username"),
+            data_dir: p
+                .cmd()
+                .iter()
+                .find_map(|a| Some(a.to_str()?.strip_prefix("-Dlunar.dataDir=")?.to_string())),
+            loader: p
+                .cmd()
+                .iter()
+                .any(|a| {
+                    a.to_str()
+                        .is_some_and(|a| a.starts_with(crate::launch::FABRIC_PROPERTY))
+                })
+                .then_some(Loader::Fabric.module()),
+        };
         let Some(id) = p.cmd().iter().find_map(|a| {
             a.to_str()?
                 .strip_prefix(prefix.as_str())?
@@ -261,10 +324,8 @@ fn snapshot(app_dir: &std::path::Path) -> Option<Snapshot> {
                 && let Some(info) = query(pid)
             {
                 official.push(Running {
-                    pid,
                     created: info.created,
-                    version,
-                    xmx_mb,
+                    ..client
                 });
             }
             continue;
@@ -274,10 +335,10 @@ fn snapshot(app_dir: &std::path::Path) -> Option<Snapshot> {
                 found.insert(
                     id.to_string(),
                     Running {
-                        pid,
                         created: info.created,
-                        version,
-                        xmx_mb,
+                        // SnLauncher always names the Fabric loader it starts.
+                        loader: client.loader.or(Some(Loader::OptiFine.module())),
+                        ..client
                     },
                 );
             }
@@ -290,6 +351,19 @@ fn snapshot(app_dir: &std::path::Path) -> Option<Snapshot> {
         unsure,
         official,
     })
+}
+
+/// Every command line argument of the Java processes running now, in lower case, for telling
+/// which folders are in use. `None` when some process could not be read.
+pub fn java_arguments() -> Option<Vec<String>> {
+    let mut out = Vec::new();
+    for p in processes()?.processes().values().filter(|p| is_java(p)) {
+        if p.cmd().is_empty() {
+            return None;
+        }
+        out.extend(p.cmd().iter().map(|a| a.to_string_lossy().to_lowercase()));
+    }
+    Some(out)
 }
 
 /// SnLauncher's running clients by instance id, and the Lunar clients the official launcher
@@ -400,7 +474,7 @@ pub fn terminate(pid: u32, created: u64) -> std::io::Result<bool> {
         return Ok(false);
     }
     // SAFETY: valid handle opened with PROCESS_TERMINATE.
-    if unsafe { TerminateProcess(h.0, 1) } == 0 {
+    if unsafe { TerminateProcess(h.0, FORCED_EXIT) } == 0 {
         return Err(std::io::Error::last_os_error());
     }
     Ok(true)
@@ -473,6 +547,12 @@ mod tests {
                         "snl-test-marker"
                     )
                 ),
+                "-Xmx2048m",
+                r"-Dlunar.dataDir=C:\snl-test-scope\data",
+                "--version",
+                "1.8.9",
+                "--username",
+                "Alpha_1",
             ])
             .spawn()
             .unwrap();
@@ -480,14 +560,24 @@ mod tests {
         let seen = (0..40).find_map(|_| {
             running_instances(std::path::Path::new(r"C:\snl-test-scope"))
                 .get("snl-test-marker")
-                .map(|r| (r.pid, r.created))
+                .cloned()
                 .or_else(|| {
                     std::thread::sleep(std::time::Duration::from_millis(50));
                     None
                 })
         });
-        let (found_pid, created) = seen.expect("marker seen");
-        assert_eq!(found_pid, pid);
+        let seen = seen.expect("marker seen");
+        let created = seen.created;
+        let started_with = Running {
+            pid,
+            created,
+            version: Some("1.8.9".into()),
+            xmx_mb: Some(2048),
+            account: Some("Alpha_1".into()),
+            data_dir: Some(r"C:\snl-test-scope\data".into()),
+            loader: Some("lunar"),
+        };
+        assert_eq!(seen, started_with);
         let here = std::path::Path::new(r"C:\snl-test-scope");
         assert_eq!(
             scan_instance(here, "snl-test-marker"),
@@ -498,9 +588,18 @@ mod tests {
             !running_instances(elsewhere).contains_key("snl-test-marker"),
             "another app folder never sees it"
         );
+        assert!(Watched::open(pid, created + 1).is_none());
+        let watched = Watched::open(pid, created).unwrap();
+        assert_eq!(watched.exit_code(), None, "still running");
         assert!(!terminate(pid, created + 1).unwrap());
         assert!(terminate(pid, created).unwrap());
         child.wait().unwrap();
+        assert_eq!(watched.exit_code(), Some(FORCED_EXIT));
+        assert_eq!(
+            state(pid, created),
+            State::Gone,
+            "an open handle does not make it look alive"
+        );
     }
 
     #[test]

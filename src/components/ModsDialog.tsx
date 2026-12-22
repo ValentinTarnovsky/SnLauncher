@@ -13,18 +13,22 @@ export function ModsDialog({ inst, onClose }: { inst: InstanceView | null; onClo
   const [hover, setHover] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const id = inst?.id;
-  // Answers for an instance this dialog no longer shows are dropped.
+  // Answers for an instance this dialog no longer shows are dropped, and so is a list asked
+  // for before a newer one: it may miss the last change.
   const current = useRef<string | undefined>(id);
   current.current = id;
+  const asked = useRef(0);
 
   const load = async () => {
-    if (!id) return;
-    const forId = id;
+    // Called by work that ends after the dialog moved on: the list shown now is not its business.
+    if (!id || current.current !== id) return;
+    const n = ++asked.current;
+    const latest = () => current.current === id && asked.current === n;
     try {
-      const v = await api.listMods(forId);
-      if (current.current === forId) setView(v);
+      const v = await api.listMods(id);
+      if (latest()) setView(v);
     } catch (e) {
-      if (current.current === forId) setError(asUiError(e));
+      if (latest()) setError(asUiError(e));
     }
   };
 
@@ -32,6 +36,7 @@ export function ModsDialog({ inst, onClose }: { inst: InstanceView | null; onClo
     setView(null);
     setError(null);
     setNotice(null);
+    setBusy(null);
     if (!id) return;
     void load();
     // Files dropped anywhere on the window while this is open go to this instance.
@@ -48,15 +53,23 @@ export function ModsDialog({ inst, onClose }: { inst: InstanceView | null; onClo
         }
         setBusy("add");
         setError(null);
+        setNotice(null);
         void api
           .addMods(id, jars)
-          .then((added) => {
-            if (current.current === id) setNotice(`Agregados: ${added.join(", ")}. Se cargan la próxima vez que la abras.`);
+          .then(({ added, failed }) => {
+            if (current.current !== id) return;
+            if (added.length > 0) setNotice(`Agregados: ${added.join(", ")}. Se cargan la próxima vez que la abras.`);
+            if (failed.length > 0)
+              setError({
+                code: "error",
+                message: failed.map((f) => `${f.file} no se agregó: ${f.error}`).join("\n"),
+              });
           })
           .catch((x) => {
             if (current.current === id) setError(asUiError(x));
           })
           .finally(() => {
+            if (current.current !== id) return;
             setBusy(null);
             void load();
           });
@@ -74,7 +87,7 @@ export function ModsDialog({ inst, onClose }: { inst: InstanceView | null; onClo
     } catch (e) {
       if (current.current === id) setError(asUiError(e));
     } finally {
-      setBusy(null);
+      if (current.current === id) setBusy(null);
       void load();
     }
   };
@@ -119,7 +132,7 @@ export function ModsDialog({ inst, onClose }: { inst: InstanceView | null; onClo
         )}
         {notice && <p className="text-xs text-state-running">{notice}</p>}
         {error && (
-          <p role="alert" className="text-xs text-state-critical">
+          <p role="alert" className="whitespace-pre-line text-xs text-state-critical">
             {error.message}
           </p>
         )}

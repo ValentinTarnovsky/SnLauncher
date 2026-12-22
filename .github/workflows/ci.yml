@@ -48,6 +48,10 @@ jobs:
       - name: Build frontend
         run: npm run build
 
+      # Fails when a library without a known license gets in.
+      - name: Third-party notices
+        run: node scripts/third-party-notices.mjs target/notices/THIRD-PARTY-NOTICES.md
+
       - name: rustfmt
         run: cargo fmt --all -- --check
 

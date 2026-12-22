@@ -25,9 +25,13 @@ impl Drop for Key {
 }
 
 fn open(access: u32) -> io::Result<Key> {
+    open_key(RUN, access)
+}
+
+fn open_key(name: &str, access: u32) -> io::Result<Key> {
     let mut h: HKEY = std::ptr::null_mut();
     // SAFETY: valid key name and out pointer.
-    let rc = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, wide(RUN).as_ptr(), 0, access, &mut h) };
+    let rc = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, wide(name).as_ptr(), 0, access, &mut h) };
     if rc == 0 {
         Ok(Key(h))
     } else {
@@ -64,10 +68,22 @@ pub fn command(exe: &std::path::Path) -> String {
     format!("\"{}\" {}", exe.display(), crate::HIDDEN_ARG)
 }
 
-/// The value now, if any.
-pub fn read() -> Option<String> {
-    let key = open(KEY_QUERY_VALUE).ok()?;
-    let name = wide(VALUE);
+/// The value now, `None` when Windows confirms there is none. Failing to read it is an error:
+/// SnLauncher may start with Windows all the same.
+pub fn read() -> io::Result<Option<String>> {
+    match open(KEY_QUERY_VALUE) {
+        Ok(key) => value(&key, VALUE),
+        Err(e) if missing(&e) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn missing(e: &io::Error) -> bool {
+    e.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32)
+}
+
+fn value(key: &Key, name: &str) -> io::Result<Option<String>> {
+    let name = wide(name);
     let mut kind = 0u32;
     let mut len = 0u32;
     // SAFETY: size query with a null buffer.
@@ -81,8 +97,15 @@ pub fn read() -> Option<String> {
             &mut len,
         )
     };
-    if rc != 0 || kind != REG_SZ || len == 0 {
-        return None;
+    if rc == ERROR_FILE_NOT_FOUND {
+        return Ok(None);
+    }
+    if rc != 0 {
+        return Err(io::Error::from_raw_os_error(rc as i32));
+    }
+    // Something else than a command under our name: there, and not what we write.
+    if kind != REG_SZ {
+        return Ok(Some(String::new()));
     }
     let mut buf = vec![0u16; (len as usize).div_ceil(2)];
     // SAFETY: the buffer holds `len` bytes.
@@ -97,10 +120,10 @@ pub fn read() -> Option<String> {
         )
     };
     if rc != 0 {
-        return None;
+        return Err(io::Error::from_raw_os_error(rc as i32));
     }
     let s = String::from_utf16_lossy(&buf);
-    Some(s.trim_end_matches('\0').to_string())
+    Ok(Some(s.trim_end_matches('\0').to_string()))
 }
 
 /// Writes (`on`) or removes the value for `exe`. Removing a value that is not there is fine.
@@ -127,7 +150,7 @@ pub fn set(on: bool, exe: &std::path::Path) -> io::Result<()> {
         let key = match open(KEY_SET_VALUE) {
             Ok(key) => key,
             // No Run key at all: no value to remove either.
-            Err(e) if e.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32) => return Ok(()),
+            Err(e) if missing(&e) => return Ok(()),
             Err(e) => return Err(e),
         };
         // SAFETY: valid key and value name.
@@ -147,7 +170,8 @@ pub fn apply(on: bool) -> io::Result<()> {
     }
     let exe = std::env::current_exe()?;
     let want = on.then(|| command(&exe));
-    if read() == want {
+    // Unreadable is not "already so": writing says whether Windows lets us change it.
+    if read().is_ok_and(|now| now == want) {
         return Ok(());
     }
     set(on, &exe)
@@ -156,6 +180,18 @@ pub fn apply(on: bool) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows_sys::Win32::System::Registry::KEY_ENUMERATE_SUB_KEYS;
+
+    #[test]
+    fn a_missing_value_is_not_the_same_as_an_unreadable_one() {
+        // A key every profile has, only read: the user's startup is not touched.
+        let key = open_key("Software", KEY_QUERY_VALUE).unwrap();
+        let none = value(&key, "SnLauncher-test-no-such-value").unwrap();
+        assert_eq!(none, None);
+        // A key opened without the right to read values.
+        let blind = open_key("Software", KEY_ENUMERATE_SUB_KEYS).unwrap();
+        assert!(value(&blind, "SnLauncher-test-no-such-value").is_err());
+    }
 
     #[test]
     fn the_command_starts_the_exe_in_the_tray() {

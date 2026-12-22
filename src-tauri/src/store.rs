@@ -93,10 +93,7 @@ impl Store {
         }
         let key = build_key(meta);
         let dir = builds_root.join(&key);
-        let _lock = FileLock::acquire(
-            &lock_path(&self.app_dir, &format!("build-{key}")),
-            Duration::from_secs(120),
-        )?;
+        let _lock = FileLock::acquire(&build_lock(&self.app_dir, &key), Duration::from_secs(120))?;
 
         let intact = dir.join(DONE).is_file()
             && artifacts.iter().all(|a| {
@@ -107,6 +104,7 @@ impl Store {
                     == Some(a.sha1.as_str())
             });
         if intact {
+            crate::cleanup::mark_used(&dir.join(DONE));
             return Ok(dir);
         }
 
@@ -146,6 +144,11 @@ impl Store {
     }
 }
 
+/// The lock held while the build `key` is made, checked or deleted.
+pub fn build_lock(app_dir: &Path, key: &str) -> PathBuf {
+    lock_path(app_dir, &format!("build-{key}"))
+}
+
 /// Copies to a path that must not exist yet, so a copy never writes through an existing hard
 /// link into the store or into Lunar's own file.
 fn copy_new(from: &Path, to: &Path) -> Result<()> {
@@ -158,7 +161,7 @@ fn copy_new(from: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 
-const DONE: &str = ".snl-complete";
+pub const DONE: &str = ".snl-complete";
 
 /// First 16 hex digits of the SHA-1 over every artifact's name and checksum.
 pub fn build_key(meta: &LaunchMeta) -> String {

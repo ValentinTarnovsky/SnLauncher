@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import { Plus, Trash2, X } from "lucide-react";
 import type { AppView, PresetDraft, PresetSlot, PresetView, UiError } from "../lib/api";
-import { formatRamMb, loaderLabel } from "../lib/format";
+import { formatRamMb } from "../lib/format";
 import { useStore } from "../store";
+import { isListed, VersionSelect } from "./VersionSelect";
 import { Button, Field, inputClass, Modal } from "./ui";
 
 const MAX_SLOTS = 12;
@@ -58,6 +59,7 @@ export function PresetDialog({
   // Also a client of a slot removed earlier that is still open.
   const anyOpen = preset ? view.instances.some((i) => i.preset === preset.id && i.clients.length > 0) : false;
   const totalRam = draft.slots.reduce((sum, s) => sum + s.ram_mb, 0);
+  const unlisted = [...new Set(draft.slots.map((s) => s.version).filter((v) => !isListed(view.versions, v)))];
   const tooMuch = totalRam > view.total_ram_mb;
   const setSlot = (k: number, p: Partial<PresetSlot>) =>
     setDraft((d) => ({ ...d, slots: d.slots.map((s, i) => (i === k ? { ...s, ...p } : s)) }));
@@ -81,7 +83,7 @@ export function PresetDialog({
   };
   const dropped = preset ? preset.slots.filter((s) => !draft.slots.some((d) => d.key === s.key)).length : 0;
   const submit = (confirmed = false) => {
-    if (confirmDelete || gone) return;
+    if (confirmDelete || gone || unlisted.length > 0) return;
     if (dropped > 0 && !confirmed) {
       setConfirmDrop(true);
       return;
@@ -145,7 +147,11 @@ export function PresetDialog({
             <Button variant="ghost" size="sm" onClick={onClose} disabled={busy}>
               Cancelar
             </Button>
-            <Button size="sm" onClick={() => submit()} disabled={busy || gone || !draft.name.trim() || draft.slots.length === 0}>
+            <Button
+              size="sm"
+              onClick={() => submit()}
+              disabled={busy || gone || unlisted.length > 0 || !draft.name.trim() || draft.slots.length === 0}
+            >
               {preset ? "Guardar" : "Crear"}
             </Button>
           </>
@@ -192,18 +198,12 @@ export function PresetDialog({
             <div key={s.key || `new-${k}`} className="flex items-center gap-2">
               <span className="w-4 shrink-0 text-right font-mono text-xs text-text-secondary">{k + 1}</span>
               <div className="min-w-0 flex-[1.2]">
-              <select
-                aria-label={`Versión del cliente ${k + 1}`}
-                className={inputClass}
+              <VersionSelect
+                label={`Versión del cliente ${k + 1}`}
+                versions={view.versions}
                 value={s.version}
-                onChange={(e) => setSlot(k, { version: e.target.value })}
-              >
-                {view.versions.map((v) => (
-                  <option key={v.id} value={v.id}>
-                    {v.id} ({loaderLabel(v.loader)})
-                  </option>
-                ))}
-              </select>
+                onChange={(version) => setSlot(k, { version })}
+              />
               </div>
               <div className="min-w-0 flex-1">
               <select
@@ -268,6 +268,11 @@ export function PresetDialog({
               Entre todos: {formatRamMb(totalRam)} de {formatRamMb(view.total_ram_mb)}
             </p>
           </div>
+          {unlisted.length > 0 && (
+            <p role="alert" className="text-xs text-state-critical">
+              Lunar ya no ofrece la {unlisted.join(" ni la ")}: elegí otra versión para esos clientes.
+            </p>
+          )}
           <p className="text-xs text-text-secondary">
             Cada cliente tiene su carpeta propia (opciones, servers, mods y cuenta), que se mantiene de una vez a la otra.
           </p>

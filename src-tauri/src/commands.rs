@@ -9,7 +9,7 @@ use crate::runner::Started;
 use crate::service::{CloseWait, Service, StopOutcome, throttled};
 use crate::settings::Settings;
 use serde::Serialize;
-use snl_protocol::{AppView, InstanceDraft, InstanceView, PresetDraft, PresetView};
+use snl_protocol::{AppView, ClientRef, InstanceDraft, InstanceView, PresetDraft, PresetView};
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter, State};
 
@@ -67,10 +67,11 @@ pub async fn update_instance(
     svc: Svc<'_>,
     id: String,
     uid: String,
+    rev: u64,
     draft: InstanceDraft,
 ) -> Res<InstanceView> {
     let s = svc.inner().clone();
-    blocking(move || Ok(s.update(&id, &uid, &draft)?)).await
+    blocking(move || Ok(s.update(&id, &uid, rev, &draft)?)).await
 }
 
 #[tauri::command]
@@ -104,11 +105,12 @@ struct FinishedEvent {
 
 /// Launches an instance for the UI or the CLI alike: progress and the end of the launch reach
 /// the window as events (so a launch started from `snl` shows on its card too), and `sink`
-/// gets every progress update unthrottled.
+/// gets every progress update unthrottled. `uid`: the instance the caller saw, when it saw one.
 pub(crate) async fn launch_with_events(
     app: &AppHandle,
     svc: Arc<Service>,
     id: String,
+    uid: Option<String>,
     server: Option<String>,
     sink: Option<Box<dyn Fn(Progress) + Send + Sync>>,
 ) -> Res<Started> {
@@ -128,7 +130,13 @@ pub(crate) async fn launch_with_events(
             },
         );
     });
+    svc.launch_began(&id, &attempt);
+    let (listed, seen, seen_attempt) = (svc.clone(), svc.clone(), attempt.clone());
     let on: OnProgress = Arc::new(move |p: Progress| {
+        // A download cut short can still report after the launch ended.
+        if !seen.launch_progress(&seen_attempt, p) {
+            return;
+        }
         if let Some(sink) = &sink {
             sink(p);
         }
@@ -139,11 +147,13 @@ pub(crate) async fn launch_with_events(
     // instead of tying up the async workers.
     let result = blocking(move || {
         tauri::async_runtime::block_on(async move {
-            svc.launch(&launch_id, server.as_deref(), on).await
+            svc.launch(&launch_id, uid.as_deref(), server.as_deref(), on)
+                .await
         })
         .map_err(UiError::from)
     })
     .await;
+    listed.launch_ended(&attempt);
     if let Ok(Started {
         cap_failed: Some(why),
         ..
@@ -167,24 +177,29 @@ pub(crate) async fn launch_with_events(
 }
 
 #[tauri::command]
-pub async fn launch_instance(app: AppHandle, svc: Svc<'_>, id: String) -> Res<Launched> {
-    let started = launch_with_events(&app, svc.inner().clone(), id, None, None).await?;
+pub async fn launch_instance(
+    app: AppHandle,
+    svc: Svc<'_>,
+    id: String,
+    uid: String,
+) -> Res<Launched> {
+    let started = launch_with_events(&app, svc.inner().clone(), id, Some(uid), None, None).await?;
     Ok(Launched {
         pid: started.pid,
         account: started.account,
     })
 }
 
-/// `pid`: the client the window meant; another one started since is never touched.
+/// `client`: the one the window meant; another one started since is never touched.
 #[tauri::command]
 pub async fn stop_instance(
     svc: Svc<'_>,
     id: String,
     force: bool,
-    pid: Option<u32>,
+    client: ClientRef,
 ) -> Res<StopOutcome> {
     let s = svc.inner().clone();
-    blocking(move || Ok(s.stop(&id, force, pid)?)).await
+    blocking(move || Ok(s.stop(&id, force, Some(client))?)).await
 }
 
 #[tauri::command]
@@ -255,7 +270,7 @@ pub async fn set_mod(svc: Svc<'_>, id: String, file: String, on: bool) -> Res<St
 
 /// Copies the dropped `.jar` files into the instance's mods.
 #[tauri::command]
-pub async fn add_mods(svc: Svc<'_>, id: String, paths: Vec<String>) -> Res<Vec<String>> {
+pub async fn add_mods(svc: Svc<'_>, id: String, paths: Vec<String>) -> Res<crate::mods::Added> {
     let s = svc.inner().clone();
     let files: Vec<std::path::PathBuf> = paths.into_iter().map(Into::into).collect();
     blocking(move || Ok(s.add_mods(&id, &files)?)).await
@@ -303,10 +318,30 @@ pub async fn check_update(app: AppHandle) -> Res<Option<UpdateInfo>> {
     }))
 }
 
+/// The update being installed now.
 #[derive(Debug, Clone, Serialize)]
-struct UpdateProgress {
+pub struct UpdateStatus {
+    version: String,
     done: u64,
     total: Option<u64>,
+}
+
+/// Kept here and not only sent as events: a window opened meanwhile asks for it.
+static UPDATE: std::sync::Mutex<Option<UpdateStatus>> = std::sync::Mutex::new(None);
+
+fn update_now() -> std::sync::MutexGuard<'static, Option<UpdateStatus>> {
+    UPDATE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[tauri::command]
+pub fn update_status() -> Option<UpdateStatus> {
+    update_now().clone()
+}
+
+/// Whether the installer put this copy here (see `installed_build`).
+#[tauri::command]
+pub fn installed_copy() -> bool {
+    installed_build()
 }
 
 /// Only a copy the installer put on disk updates itself: the update IS that installer, so a
@@ -337,8 +372,9 @@ async fn find_update(app: &AppHandle) -> Res<Option<tauri_plugin_updater::Update
 /// Downloads the update, checks its signature, runs the installer and restarts SnLauncher.
 /// Open Minecraft clients keep running (they are separate processes). `false` when there is
 /// nothing to install (the release was withdrawn since the check, or this is no installed copy).
+/// `version`: the one the window offers, shown until GitHub answers again.
 #[tauri::command]
-pub async fn install_update(app: AppHandle) -> Res<bool> {
+pub async fn install_update(app: AppHandle, version: String) -> Res<bool> {
     use std::sync::atomic::Ordering;
     if !installed_build() {
         return Ok(false);
@@ -354,20 +390,44 @@ pub async fn install_update(app: AppHandle) -> Res<bool> {
     struct Done;
     impl Drop for Done {
         fn drop(&mut self) {
+            update_now().take();
             UPDATING.store(false, Ordering::SeqCst);
         }
     }
     let _done = Done;
-    let Some(update) = find_update(&app).await? else {
+    *update_now() = Some(UpdateStatus {
+        version,
+        done: 0,
+        total: None,
+    });
+    let result = download_and_install(&app).await;
+    if let Ok(true) = result {
+        app.restart();
+    }
+    // For a window opened since: the one that asked may be gone.
+    update_now().take();
+    let _ = app.emit("update-ended", result.as_ref().err().cloned());
+    result
+}
+
+async fn download_and_install(app: &AppHandle) -> Res<bool> {
+    let Some(update) = find_update(app).await? else {
         return Ok(false);
     };
     let ui = app.clone();
-    let mut done = 0u64;
+    let mut status = UpdateStatus {
+        version: update.version.clone(),
+        done: 0,
+        total: None,
+    };
+    *update_now() = Some(status.clone());
     update
         .download_and_install(
             move |chunk, total| {
-                done += chunk as u64;
-                let _ = ui.emit("update-progress", UpdateProgress { done, total });
+                status.done += chunk as u64;
+                status.total = total;
+                *update_now() = Some(status.clone());
+                let _ = ui.emit("update-progress", status.clone());
             },
             || {},
         )
@@ -376,7 +436,7 @@ pub async fn install_update(app: AppHandle) -> Res<bool> {
             code: "error",
             message: format!("No pude instalar la actualización: {e}"),
         })?;
-    app.restart();
+    Ok(true)
 }
 
 #[tauri::command]
@@ -418,13 +478,16 @@ pub(crate) async fn restart_with_events(
     app: &AppHandle,
     svc: Arc<Service>,
     id: String,
+    uid: Option<String>,
     force: bool,
-    expected: Option<(u32, Option<u64>)>,
+    expected: Option<ClientRef>,
     sink: Option<Box<dyn Fn(Progress) + Send + Sync>>,
 ) -> Res<Restarted> {
     let s = svc.clone();
-    let close_id = id.clone();
-    let wait = blocking(move || Ok(s.close_and_wait(&close_id, force, expected)?)).await?;
+    let (close_id, close_uid) = (id.clone(), uid.clone());
+    let wait =
+        blocking(move || Ok(s.close_and_wait(&close_id, close_uid.as_deref(), force, expected)?))
+            .await?;
     let outcome = match wait {
         CloseWait::Closed => None,
         CloseWait::NeedsForce => Some("needs_force"),
@@ -437,7 +500,7 @@ pub(crate) async fn restart_with_events(
             account: None,
         });
     }
-    let started = launch_with_events(app, svc, id, None, sink).await?;
+    let started = launch_with_events(app, svc, id, uid, None, sink).await?;
     Ok(Restarted {
         outcome: "restarted",
         pid: Some(started.pid),
@@ -445,17 +508,18 @@ pub(crate) async fn restart_with_events(
     })
 }
 
-/// `pid`: the client the window meant; another one started since is never touched.
+/// `client`: the one the window meant; another one started since is never touched.
 #[tauri::command]
 pub async fn restart_instance(
     app: AppHandle,
     svc: Svc<'_>,
     id: String,
+    uid: String,
     force: bool,
-    pid: Option<u32>,
+    client: ClientRef,
 ) -> Res<Restarted> {
-    let expected = pid.map(|p| (p, None));
-    restart_with_events(&app, svc.inner().clone(), id, force, expected, None).await
+    let svc = svc.inner().clone();
+    restart_with_events(&app, svc, id, Some(uid), force, Some(client), None).await
 }
 
 #[tauri::command]
@@ -537,7 +601,7 @@ pub(crate) async fn run_preset_with_events(
         }
         let (app, svc, id2, st) = (app.clone(), svc.clone(), id.clone(), starting.clone());
         let task = tauri::async_runtime::spawn(async move {
-            let r = launch_with_events(&app, svc, id2.clone(), None, None).await;
+            let r = launch_with_events(&app, svc, id2.clone(), None, None, None).await;
             // A started client stays "starting" until the arranger sees it running, so it is
             // never missed between two looks at the processes.
             if r.is_err() {
@@ -630,7 +694,7 @@ pub async fn guard_alert(svc: Svc<'_>) -> Res<Option<guard::Alert>> {
 #[tauri::command]
 pub async fn guard_action(app: AppHandle, svc: Svc<'_>, id: u64, action: String) -> Res<()> {
     let s = svc.inner().clone();
-    let alert = s.guard.lock().unwrap_or_else(|e| e.into_inner()).answer(id);
+    let alert = s.guard().answer(id);
     // An answer to an older alert leaves the popup alone: it shows a newer one.
     let Some(alert) = alert else {
         return Ok(());
@@ -638,46 +702,38 @@ pub async fn guard_action(app: AppHandle, svc: Svc<'_>, id: u64, action: String)
     appwin::close_guard(&app);
     let now = std::time::Instant::now();
     match action.as_str() {
-        "snooze" => {
-            s.guard
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .quiet(&alert, guard::SNOOZE, now)
-        }
-        "ignore" => {
-            s.guard
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .quiet(&alert, guard::IGNORE, now)
-        }
+        "snooze" => s.guard().quiet(&alert, guard::SNOOZE, now),
+        "ignore" => s.guard().quiet(&alert, guard::IGNORE, now),
         "dismiss" => {}
         "restart" | "force" | "reopen" => {
             let force = action == "force";
             tauri::async_runtime::spawn(async move {
                 let id = alert.instance_id.clone();
+                // The instance the alert is about, never one that took its id since.
+                let uid = Some(alert.instance_uid.clone());
                 let result = if alert.kind == "capped" {
-                    launch_with_events(&app, s.clone(), id, None, None)
+                    launch_with_events(&app, s.clone(), id, uid, None, None)
                         .await
                         .map(|_| None)
                 } else {
-                    let expected = Some((alert.pid, Some(alert.created)));
-                    restart_with_events(&app, s.clone(), id, force, expected, None)
+                    let expected = Some(crate::service::client_ref(alert.pid, alert.created));
+                    restart_with_events(&app, s.clone(), id, uid, force, expected, None)
                         .await
                         .map(|r| (r.outcome == "needs_force").then_some(()))
                 };
                 match result {
                     Ok(Some(())) => {
-                        s.guard
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .raise(guard::Alert {
-                                kind: "needs_force",
-                                ..alert
-                            });
-                        appwin::open_guard(&app);
+                        let shown = s.guard().raise(guard::Alert {
+                            kind: "needs_force",
+                            ..alert
+                        });
+                        // Another alert is showing: this one opens the popup after it.
+                        if shown {
+                            appwin::open_guard(&app);
+                        }
                     }
                     Ok(None) => {}
-                    Err(e) => appwin::notify(&app, "No pude reiniciar el cliente", &e.message),
+                    Err(e) => appwin::notify(&app, "No pude abrir el cliente", &e.message),
                 }
             });
         }

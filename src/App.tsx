@@ -23,21 +23,22 @@ export default function App() {
   const [now, setNow] = useState(() => Date.now());
   const [dialog, setDialog] = useState<{ open: boolean; inst: InstanceView | null }>({ open: false, inst: null });
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [modsFor, setModsFor] = useState<string | null>(null);
+  const [modsFor, setModsFor] = useState<{ id: string; uid: string } | null>(null);
   const [presetDialog, setPresetDialog] = useState<{ open: boolean; preset: PresetView | null }>({
     open: false,
     preset: null,
   });
 
   useEffect(() => {
-    const { refresh, onProgress, onFinished } = useStore.getState();
-    void refresh();
+    const { refresh, poll, onProgress, onFinished } = useStore.getState();
     const unlisten = api.onLaunchProgress(onProgress);
     const unlistenFinished = api.onLaunchFinished(onFinished);
+    // Listening first: a launch that ends between the first read and the events is not missed.
+    void Promise.allSettled([unlisten, unlistenFinished]).then(refresh);
     const timer = window.setInterval(() => {
       if (document.visibilityState === "visible") {
         setNow(Date.now());
-        void refresh();
+        void poll();
       }
     }, POLL_MS);
     return () => {
@@ -59,6 +60,9 @@ export default function App() {
     : undefined;
   const editingPreset = presetDialog.preset ? (freshPreset ?? presetDialog.preset) : null;
   const presetGone = Boolean(presetDialog.preset && view && !freshPreset);
+  // Gone from the list: its dialog closes, and nothing stays locked behind it.
+  const modsInst = view?.instances.find((i) => i.id === modsFor?.id && i.uid === modsFor.uid) ?? null;
+  const dialogOpen = dialog.open || settingsOpen || modsInst !== null || presetDialog.open;
   // A preset's clients show under their preset, not as instances of their own.
   const own = view?.instances.filter((i) => !i.preset) ?? [];
 
@@ -77,78 +81,81 @@ export default function App() {
         view={view}
         onNew={() => setDialog({ open: true, inst: null })}
         onSettings={() => setSettingsOpen(true)}
-        locked={dialog.open || settingsOpen || modsFor !== null || presetDialog.open}
+        locked={dialogOpen}
       />
-      <UpdateBanner />
-      <main className="min-h-0 flex-1 overflow-y-auto px-6 py-5">
-        {loadError && (
-          <p role="alert" className="mb-4 text-sm text-state-critical">
-            {loadError}
-          </p>
-        )}
-        {view && !view.lunar.found && (
-          <div className="mb-4 rounded-card border border-state-critical/40 bg-state-critical/5 px-4 py-3 text-sm">
-            No encontré Lunar Client en esta PC. Instalalo y abrilo una vez: SnLauncher usa sus archivos para jugar.
-          </div>
-        )}
-        {view && own.length === 0 && (
-          <div className="mx-auto mt-20 flex max-w-sm flex-col items-center gap-3 text-center">
-            <p className="text-sm text-text-secondary">
-              No hay instancias. Una instancia es una forma de abrir una versión con su RAM, su cuenta y sus mods.
+      {/* Out of reach of Tab and screen readers behind a dialog; the window's bar stays. */}
+      <div inert={dialogOpen} className="flex min-h-0 flex-1 flex-col">
+        <UpdateBanner />
+        <main className="min-h-0 flex-1 overflow-y-auto px-6 py-5">
+          {loadError && (
+            <p role="alert" className="mb-4 text-sm text-state-critical">
+              {loadError}
             </p>
-            <Button onClick={() => setDialog({ open: true, inst: null })}>
-              <Plus size={16} />
-              Crear instancia
-            </Button>
-          </div>
-        )}
-        {view && own.length > 0 && (
-          <div className="grid grid-cols-[repeat(auto-fill,minmax(320px,1fr))] gap-4">
-            {own.map((inst) => (
-              <InstanceCard
-                key={inst.id}
-                inst={inst}
-                versions={view.versions}
-                lunarFound={view.lunar.found}
-                now={now}
-                onEdit={() => setDialog({ open: true, inst })}
-                onMods={() => setModsFor(inst.id)}
-              />
-            ))}
-          </div>
-        )}
-        {view && (
-          <section className="mt-8 flex flex-col gap-3" aria-label="Multi-apertura">
-            <div className="flex items-center justify-between gap-3">
-              <div>
-                <h2 className="text-sm font-semibold">Multi-apertura</h2>
-                <p className="text-xs text-text-secondary">
-                  Varios clientes de una, cada uno con su versión y su cuenta, acomodados en grilla.
-                </p>
-              </div>
-              <Button variant="ghost" size="sm" onClick={() => setPresetDialog({ open: true, preset: null })}>
-                <Plus size={15} />
-                Nuevo preset
+          )}
+          {view && !view.lunar.found && (
+            <div className="mb-4 rounded-card border border-state-critical/40 bg-state-critical/5 px-4 py-3 text-sm">
+              No encontré Lunar Client en esta PC. Instalalo y abrilo una vez: SnLauncher usa sus archivos para jugar.
+            </div>
+          )}
+          {view && own.length === 0 && (
+            <div className="mx-auto mt-20 flex max-w-sm flex-col items-center gap-3 text-center">
+              <p className="text-sm text-text-secondary">
+                No hay instancias. Una instancia es una forma de abrir una versión con su RAM, su cuenta y sus mods.
+              </p>
+              <Button onClick={() => setDialog({ open: true, inst: null })}>
+                <Plus size={16} />
+                Crear instancia
               </Button>
             </div>
-            {view.presets.length > 0 && (
-              <div className="grid grid-cols-[repeat(auto-fill,minmax(340px,1fr))] gap-4">
-                {view.presets.map((p) => (
-                  <PresetCard
-                    key={p.uid}
-                    preset={p}
-                    instances={view.instances}
-                    lunarFound={view.lunar.found}
-                    now={now}
-                    onEdit={() => setPresetDialog({ open: true, preset: p })}
-                  />
-                ))}
+          )}
+          {view && own.length > 0 && (
+            <div className="grid grid-cols-[repeat(auto-fill,minmax(320px,1fr))] gap-4">
+              {own.map((inst) => (
+                <InstanceCard
+                  key={inst.id}
+                  inst={inst}
+                  versions={view.versions}
+                  lunarFound={view.lunar.found}
+                  now={now}
+                  onEdit={() => setDialog({ open: true, inst })}
+                  onMods={() => setModsFor({ id: inst.id, uid: inst.uid })}
+                />
+              ))}
+            </div>
+          )}
+          {view && (
+            <section className="mt-8 flex flex-col gap-3" aria-label="Multi-apertura">
+              <div className="flex items-center justify-between gap-3">
+                <div>
+                  <h2 className="text-sm font-semibold">Multi-apertura</h2>
+                  <p className="text-xs text-text-secondary">
+                    Varios clientes de una, cada uno con su versión y su cuenta, acomodados en grilla.
+                  </p>
+                </div>
+                <Button variant="ghost" size="sm" onClick={() => setPresetDialog({ open: true, preset: null })}>
+                  <Plus size={15} />
+                  Nuevo preset
+                </Button>
               </div>
-            )}
-          </section>
-        )}
-        {view && <OfficialClients clients={view.official} versions={view.versions} now={now} />}
-      </main>
+              {view.presets.length > 0 && (
+                <div className="grid grid-cols-[repeat(auto-fill,minmax(340px,1fr))] gap-4">
+                  {view.presets.map((p) => (
+                    <PresetCard
+                      key={p.uid}
+                      preset={p}
+                      instances={view.instances}
+                      lunarFound={view.lunar.found}
+                      now={now}
+                      onEdit={() => setPresetDialog({ open: true, preset: p })}
+                    />
+                  ))}
+                </div>
+              )}
+            </section>
+          )}
+          {view && <OfficialClients clients={view.official} versions={view.versions} now={now} />}
+        </main>
+      </div>
       <SettingsDialog
         open={settingsOpen}
         onClose={() => {
@@ -165,7 +172,7 @@ export default function App() {
           onClose={() => setDialog({ open: false, inst: null })}
         />
       )}
-      <ModsDialog inst={view?.instances.find((i) => i.id === modsFor) ?? null} onClose={() => setModsFor(null)} />
+      <ModsDialog inst={modsInst} onClose={() => setModsFor(null)} />
       {view && (
         <PresetDialog
           open={presetDialog.open}

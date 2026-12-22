@@ -1,8 +1,10 @@
 import { useEffect, useRef, useState } from "react";
 import { Trash2 } from "lucide-react";
 import type { AppView, InstanceDraft, InstanceView, UiError } from "../lib/api";
-import { formatRamMb, loaderLabel } from "../lib/format";
+import { rebase } from "../lib/draft";
+import { formatRamMb } from "../lib/format";
 import { useStore } from "../store";
+import { isListed, VersionSelect } from "./VersionSelect";
 import { Button, Field, inputClass, Modal, Toggle } from "./ui";
 
 const MIN_RAM_MB = 1024;
@@ -66,25 +68,44 @@ export function InstanceDialog({
   const [busy, setBusy] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
 
+  /** The instance as this editor last read it, and whether it changed since the editor opened. */
+  const base = useRef<{ rev: number; draft: InstanceDraft } | null>(null);
+  const [changed, setChanged] = useState(false);
+
+  // Filled when the dialog opens. Later refreshes of `view` never wipe what is being typed: only
+  // a change made somewhere else (`snl ram`, say) moves the fields that were not touched.
+  const rev = inst?.rev ?? 0;
   useEffect(() => {
-    if (open) {
-      setDraft(draftOf(inst, view));
-      setError(null);
-      setConfirmDelete(false);
+    if (!open) {
+      base.current = null;
+      return;
     }
-    // Only when the dialog opens: later refreshes of `view` must not wipe what is being typed.
-  }, [open, inst?.id]);
+    const read = base.current;
+    if (read && read.rev === rev) return;
+    const now = draftOf(inst, view);
+    base.current = { rev, draft: now };
+    if (read) {
+      setDraft((d) => rebase(d, read.draft, now));
+      setChanged(true);
+      return;
+    }
+    setDraft(now);
+    setError(null);
+    setConfirmDelete(false);
+    setChanged(false);
+  }, [open, inst?.uid, rev]);
 
   const maxRam = maxRamOf(view);
   const running = (inst?.clients.length ?? 0) > 0;
   const set = (p: Partial<InstanceDraft>) => setDraft((d) => ({ ...d, ...p }));
   const sizeKey = `${draft.width}x${draft.height}`;
+  const listed = isListed(view.versions, draft.version);
   const knownSize = SIZES.some(([w, h]) => `${w}x${h}` === sizeKey);
 
   // Enter in a field submits the form too: one save at a time, never while deleting.
   const inFlight = useRef(false);
   const submit = async () => {
-    if (inFlight.current || confirmDelete || gone) return;
+    if (inFlight.current || confirmDelete || gone || !listed) return;
     inFlight.current = true;
     setBusy(true);
     setError(null);
@@ -96,7 +117,7 @@ export function InstanceDialog({
           account: draft.isolated ? draft.account : null,
           server: draft.server?.trim() || null,
         },
-        inst ? { id: inst.id, uid: inst.uid } : undefined,
+        inst ? { id: inst.id, uid: inst.uid, rev: base.current?.rev ?? inst.rev } : undefined,
       );
       onClose();
     } catch (e) {
@@ -163,7 +184,7 @@ export function InstanceDialog({
             <Button variant="ghost" size="sm" onClick={onClose} disabled={busy}>
               Cancelar
             </Button>
-            <Button size="sm" onClick={() => void submit()} disabled={busy || gone || !draft.name.trim()}>
+            <Button size="sm" onClick={() => void submit()} disabled={busy || gone || !listed || !draft.name.trim()}>
               {inst ? "Guardar" : "Crear"}
             </Button>
           </>
@@ -191,15 +212,9 @@ export function InstanceDialog({
           )}
         </Field>
 
-        <Field label="Versión">
+        <Field label="Versión" hint={listed ? undefined : `Lunar ya no ofrece la ${draft.version}: elegí otra versión.`}>
           {(id) => (
-            <select id={id} className={inputClass} value={draft.version} onChange={(e) => set({ version: e.target.value })}>
-              {view.versions.map((v) => (
-                <option key={v.id} value={v.id}>
-                  {v.id} ({loaderLabel(v.loader)})
-                </option>
-              ))}
-            </select>
+            <VersionSelect id={id} versions={view.versions} value={draft.version} onChange={(version) => set({ version })} />
           )}
         </Field>
 
@@ -300,6 +315,11 @@ export function InstanceDialog({
         {gone && (
           <p role="alert" className="text-xs text-state-critical">
             Esta instancia se borró desde otra ventana o desde la terminal.
+          </p>
+        )}
+        {changed && !gone && (
+          <p className="text-xs text-state-warn">
+            La instancia cambió mientras la editabas: lo que no tocaste ya muestra los valores nuevos.
           </p>
         )}
         {running && (

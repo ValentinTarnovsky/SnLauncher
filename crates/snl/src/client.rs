@@ -49,6 +49,20 @@ pub fn call(
     Err("SnLauncher cerró la conexión sin responder.".into())
 }
 
+/// `call` for at most `limit`: `None` when it did not answer in time (the call is abandoned).
+pub fn call_within(method: &str, params: Value, limit: Duration) -> Option<Result<Value, String>> {
+    let method = method.to_string();
+    within(limit, move || call(&method, params, |_| {}))
+}
+
+fn within<T: Send + 'static>(limit: Duration, f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(f());
+    });
+    rx.recv_timeout(limit).ok()
+}
+
 fn read_runtime(dir: &Path) -> Option<RuntimeFile> {
     let text = std::fs::read_to_string(dir.join(RUNTIME_FILE)).ok()?;
     serde_json::from_str(&text).ok()
@@ -174,4 +188,20 @@ fn spawn_detached(exe: &Path) -> std::io::Result<()> {
         CloseHandle(pi.hProcess);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_call_that_hangs_is_left_behind_at_its_limit() {
+        assert_eq!(within(Duration::from_secs(5), || 7), Some(7));
+        let start = Instant::now();
+        let slow = within(Duration::from_millis(50), || {
+            std::thread::sleep(Duration::from_secs(20));
+        });
+        assert!(slow.is_none());
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
 }

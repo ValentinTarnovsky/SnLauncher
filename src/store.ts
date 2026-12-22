@@ -3,12 +3,15 @@ import {
   api,
   asUiError,
   type AppView,
+  type ClientRef,
   type InstanceDraft,
   type LaunchFinished,
   type LaunchProgress,
   type PresetDraft,
+  type SlotStop,
   type UiError,
 } from "./lib/api";
+import { isClient } from "./lib/client";
 
 /** What a preset card is doing beyond its clients' own rows. */
 export interface PresetState {
@@ -26,10 +29,11 @@ export interface CardState {
   /** The client had no window to close, or Windows refused: only a forced close ends it. */
   noWindow?: boolean;
   /** The client a pending close or forced close is about. */
-  stopPid?: number;
+  stopping?: ClientRef;
   /** Windows refused the close request (keeps Forzar cierre on even with a window). */
   refused?: boolean;
-  /** Launch attempt started elsewhere (the `snl` CLI) that this card follows. */
+  /** Launch attempt started elsewhere (`snl`, the tray, a window closed since) that this card
+   * follows. */
   external?: string;
   /** A restart that did not close on its own: the card offers to force it. */
   restartNeedsForce?: boolean;
@@ -40,7 +44,10 @@ interface Store {
   loadError: string | null;
   cards: Record<string, CardState>;
   presets: Record<string, PresetState>;
+  /** Reads everything again; resolves once a read that began after this call is shown. */
   refresh: () => Promise<void>;
+  /** The periodic read: skipped while another one is on its way. */
+  poll: () => Promise<void>;
   runPreset: (id: string) => Promise<void>;
   stopPreset: (id: string, force: boolean) => Promise<void>;
   arrangePreset: (id: string) => Promise<void>;
@@ -48,11 +55,11 @@ interface Store {
   savePreset: (draft: PresetDraft, target?: { id: string; uid: string }) => Promise<void>;
   removePreset: (id: string, uid: string) => Promise<void>;
   clearPresetError: (id: string) => void;
-  launch: (id: string) => Promise<void>;
-  stop: (id: string, force: boolean, pid: number) => Promise<void>;
-  restart: (id: string, force: boolean, pid?: number) => Promise<void>;
+  launch: (id: string, uid: string) => Promise<void>;
+  stop: (id: string, force: boolean, client: ClientRef) => Promise<void>;
+  restart: (id: string, uid: string, force: boolean, client: ClientRef) => Promise<void>;
   /** Creates (no target) or edits an instance; throws the UiError for the dialog to show. */
-  save: (draft: InstanceDraft, target?: { id: string; uid: string }) => Promise<void>;
+  save: (draft: InstanceDraft, target?: { id: string; uid: string; rev: number }) => Promise<void>;
   remove: (id: string, uid: string) => Promise<void>;
   clearError: (id: string) => void;
   setError: (id: string, error: UiError) => void;
@@ -62,8 +69,12 @@ interface Store {
 
 const card = (s: Store, id: string): CardState => s.cards[id] ?? { phase: "idle" };
 
-/** Refreshes can overlap (the poll and the one after an action): only the newest applies. */
-let refreshSeq = 0;
+/** The read of everything on its way, and the one waiting for it to end. */
+let reading: Promise<void> | null = null;
+let next: Promise<void> | null = null;
+
+/** Launch attempts that ended: whatever still arrives about one is old news. */
+const ended = new Set<string>();
 
 export const useStore = create<Store>((set, get) => {
   const patch = (id: string, next: Partial<CardState> | null) =>
@@ -75,6 +86,46 @@ export const useStore = create<Store>((set, get) => {
     set((s) => ({
       presets: { ...s.presets, [id]: next === null ? {} : { ...(s.presets[id] ?? {}), ...next } },
     }));
+
+  const clientOf = (r: SlotStop): ClientRef | undefined =>
+    r.pid !== null && r.started_at !== null ? { pid: r.pid, started_at: r.started_at } : undefined;
+
+  const read = async () => {
+    // A followed launch missing from the answer is over only if it was followed before asking.
+    const followed = get().cards;
+    try {
+      const view = await api.appView();
+      // A client that closed ends its "stopping" phase; one that has (or no longer has) a
+      // window drops a stale "no window" mark.
+      const cards = { ...get().cards };
+      for (const inst of view.instances) {
+        const c = cards[inst.id];
+        if (!c) continue;
+        const client = inst.clients[0];
+        // Pending close state belongs to one client: gone or replaced, it ends.
+        if ((c.phase === "stopping" || c.noWindow) && !isClient(c.stopping, client)) {
+          cards[inst.id] = { phase: "idle", error: c.error };
+        } else if (c.noWindow && client?.window && !c.refused) {
+          cards[inst.id] = { ...c, noWindow: false };
+        } else if (
+          c.phase === "launching" &&
+          c.external &&
+          c.external === followed[inst.id]?.external &&
+          !view.launches.some((l) => l.attempt === c.external)
+        ) {
+          cards[inst.id] = { phase: "idle", error: c.error };
+        }
+      }
+      // A launch that was on its way before this window could hear of it.
+      for (const l of view.launches) {
+        if (ended.has(l.attempt) || (cards[l.instance_id] ?? { phase: "idle" }).phase !== "idle") continue;
+        cards[l.instance_id] = { phase: "launching", external: l.attempt, progress: l.stage ? l : undefined };
+      }
+      set({ view, loadError: null, cards });
+    } catch (e) {
+      set({ loadError: asUiError(e).message });
+    }
+  };
 
   return {
     view: null,
@@ -107,10 +158,10 @@ export const useStore = create<Store>((set, get) => {
         // the client that needs one.
         for (const r of await api.stopPreset(id, force)) {
           if (r.error) patch(r.instance, { error: { code: "error", message: r.error } });
-          else if (r.outcome === "closing" && r.pid !== null)
-            patch(r.instance, { phase: "stopping", stopAt: Date.now(), stopPid: r.pid, noWindow: false, refused: false });
-          else if ((r.outcome === "no_window" || r.outcome === "refused") && r.pid !== null)
-            patch(r.instance, { phase: "idle", noWindow: true, refused: r.outcome === "refused", stopPid: r.pid });
+          else if (r.outcome === "closing")
+            patch(r.instance, { phase: "stopping", stopAt: Date.now(), stopping: clientOf(r), noWindow: false, refused: false });
+          else if (r.outcome === "no_window" || r.outcome === "refused")
+            patch(r.instance, { phase: "idle", noWindow: true, refused: r.outcome === "refused", stopping: clientOf(r) });
         }
         patchPreset(id, { busy: undefined });
       } catch (e) {
@@ -157,35 +208,26 @@ export const useStore = create<Store>((set, get) => {
 
     clearPresetError: (id) => patchPreset(id, { error: undefined }),
 
-    refresh: async () => {
-      const seq = ++refreshSeq;
-      try {
-        const view = await api.appView();
-        if (seq !== refreshSeq) return;
-        // A client that closed ends its "stopping" phase; one that has (or no longer has) a
-        // window drops a stale "no window" mark.
-        const cards = { ...get().cards };
-        for (const inst of view.instances) {
-          const c = cards[inst.id];
-          if (!c) continue;
-          const client = inst.clients[0];
-          // Pending close state belongs to one client: gone or replaced, it ends.
-          if ((c.phase === "stopping" || c.noWindow) && (!client || client.pid !== c.stopPid)) {
-            cards[inst.id] = { phase: "idle", error: c.error };
-          } else if (c.noWindow && client?.window && !c.refused) {
-            cards[inst.id] = { ...c, noWindow: false };
-          }
-        }
-        set({ view, loadError: null, cards });
-      } catch (e) {
-        if (seq === refreshSeq) set({ loadError: asUiError(e).message });
+    // One read at a time: a PC where one takes longer than the poll still shows every answer.
+    refresh: () => {
+      if (!reading) {
+        reading = read().finally(() => (reading = null));
+        return reading;
       }
+      // The one on its way may have looked before the change: one more, shared by all who ask.
+      next ??= reading.then(() => {
+        next = null;
+        return get().refresh();
+      });
+      return next;
     },
 
-    launch: async (id) => {
+    poll: () => reading ?? get().refresh(),
+
+    launch: async (id, uid) => {
       patch(id, { phase: "launching", error: undefined, progress: undefined, noWindow: false });
       try {
-        await api.launchInstance(id);
+        await api.launchInstance(id, uid);
         patch(id, null);
       } catch (e) {
         patch(id, { phase: "idle", progress: undefined, error: asUiError(e) });
@@ -193,19 +235,19 @@ export const useStore = create<Store>((set, get) => {
       await get().refresh();
     },
 
-    stop: async (id, force, pid) => {
+    stop: async (id, force, client) => {
       try {
-        const outcome = await api.stopInstance(id, force, pid);
+        const outcome = await api.stopInstance(id, force, client);
         if (outcome === "closing") {
-          patch(id, { phase: "stopping", stopAt: Date.now(), stopPid: pid, noWindow: false, refused: false });
+          patch(id, { phase: "stopping", stopAt: Date.now(), stopping: client, noWindow: false, refused: false });
         } else if (outcome === "no_window") {
-          patch(id, { phase: "idle", noWindow: true, stopPid: pid });
+          patch(id, { phase: "idle", noWindow: true, refused: false, stopping: client });
         } else if (outcome === "refused") {
           patch(id, {
             phase: "idle",
             noWindow: true,
             refused: true,
-            stopPid: pid,
+            stopping: client,
             error: { code: "error", message: "Windows no dejó pedirle que se cierre. Usá Forzar cierre." },
           });
         } else patch(id, null);
@@ -215,15 +257,15 @@ export const useStore = create<Store>((set, get) => {
       await get().refresh();
     },
 
-    restart: async (id, force, pid) => {
+    restart: async (id, uid, force, client) => {
       patch(id, { phase: "restarting", error: undefined, restartNeedsForce: false, noWindow: false });
       try {
-        const r = await api.restartInstance(id, force, pid);
+        const r = await api.restartInstance(id, uid, force, client);
         patch(id, {
           phase: "idle",
           progress: undefined,
           restartNeedsForce: r.outcome === "needs_force",
-          stopPid: r.outcome === "needs_force" ? pid : undefined,
+          stopping: r.outcome === "needs_force" ? client : undefined,
         });
       } catch (e) {
         patch(id, { phase: "idle", progress: undefined, error: asUiError(e) });
@@ -233,9 +275,11 @@ export const useStore = create<Store>((set, get) => {
 
     save: async (draft, target) => {
       try {
-        if (target) await api.updateInstance(target.id, target.uid, draft);
+        if (target) await api.updateInstance(target.id, target.uid, target.rev, draft);
         else await api.createInstance(draft);
       } catch (e) {
+        // It may have failed because the instance changed: the editor needs to see how.
+        void get().refresh();
         throw asUiError(e);
       }
       await get().refresh();
@@ -262,6 +306,7 @@ export const useStore = create<Store>((set, get) => {
     // A launch started elsewhere (the `snl` CLI) shows its progress on the card too. Only its
     // own attempt drives the card: a second attempt the launcher rejects never touches it.
     onProgress: (p) => {
+      if (ended.has(p.attempt)) return;
       const c = card(get(), p.instance_id);
       // A new attempt also supersedes a close still pending from before (that client is gone:
       // the launcher only accepts a launch when the instance has no client).
@@ -278,6 +323,7 @@ export const useStore = create<Store>((set, get) => {
 
     // The window's own launches end when their call returns; this ends the external ones.
     onFinished: (f) => {
+      ended.add(f.attempt);
       const c = card(get(), f.instance_id);
       if (c.phase !== "launching" || c.external !== f.attempt) return;
       patch(f.instance_id, { phase: "idle", progress: undefined, external: undefined, error: f.error ?? undefined });

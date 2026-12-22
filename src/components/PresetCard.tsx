@@ -1,15 +1,11 @@
 import { LayoutGrid, Loader2, Play, Settings2, Square, X } from "lucide-react";
 import type { InstanceView, PresetView } from "../lib/api";
+import { clientState, pendingChanges, refOf } from "../lib/client";
 import { formatBytes, formatRamMb, progressLabel, slotsSummary } from "../lib/format";
 import { useStore, type CardState, type PresetState } from "../store";
 import { Button, IconButton, StatusDot } from "./ui";
 import { presetBlock } from "../lib/blocks";
 import { BlockIcon } from "./BlockIcon";
-
-/** A client this long without a window is not just starting any more. */
-const NO_WINDOW_AFTER_S = 90;
-/** Offer a forced close when a close has not worked after this long. */
-const FORCE_AFTER_MS = 20_000;
 
 /** A multi-open preset: its clients in slot order, and "Abrir todo" / "Cerrar todo". */
 export function PresetCard({
@@ -114,7 +110,7 @@ export function PresetCard({
             {state.busy === "running" || starting
               ? "Abriendo..."
               : slotsOpen > 0
-                ? "Abrir los que faltan"
+                ? "Abrir el resto"
                 : "Abrir todo"}
           </Button>
         )}
@@ -146,30 +142,20 @@ function SlotRow({
 }) {
   const { stop, clearError } = useStore.getState();
   const client = row.inst?.clients[0];
-  const version = client?.version ?? row.slot?.version ?? row.inst?.version ?? "";
-  const account = row.slot?.account ?? row.inst?.account ?? "cuenta propia";
-  const uptime = client ? now / 1000 - client.started_at : 0;
-  const stuck =
-    Boolean(client) &&
-    (row.card.noWindow ||
-      (!client?.window && uptime > NO_WINDOW_AFTER_S) ||
-      (row.card.phase === "stopping" && row.card.stopAt !== undefined && now - row.card.stopAt > FORCE_AFTER_MS));
+  // An open client shows what it started with; what an edit changed since goes below.
+  const version = client?.version || row.slot?.version || row.inst?.version || "";
+  const account = client?.account ?? row.slot?.account ?? row.inst?.account ?? "cuenta propia";
+  const ram = client?.xmx_mb ?? row.slot?.ram_mb ?? row.inst?.ram_mb ?? 0;
+  const pending = client && row.slot ? pendingChanges({ ...row.slot, isolated: true }, client) : [];
+  const state = client ? clientState(client, row.card, now) : null;
   let tone: "running" | "warn" | "critical" | "idle" = "idle";
   let status: string;
   if (row.card.phase === "launching" || row.card.phase === "restarting") {
     const p = row.card.progress;
     status = p ? progressLabel(p.stage, p.done, p.total) : "Preparando";
-  } else if (client) {
-    const stuck = !client.window && uptime > NO_WINDOW_AFTER_S;
-    tone = client.level === "critical" ? "critical" : client.level === "warn" || stuck ? "warn" : "running";
-    status =
-      row.card.phase === "stopping"
-        ? "Cerrando"
-        : !client.window
-          ? stuck
-            ? "Sin ventana"
-            : "Arrancando"
-          : formatBytes(client.private_bytes);
+  } else if (client && state) {
+    tone = state.tone;
+    status = state.label === "Abierto" ? formatBytes(client.private_bytes) : state.label;
   } else {
     status = "Cerrado";
   }
@@ -180,15 +166,15 @@ function SlotRow({
         <span className="w-4 shrink-0 text-right font-mono">{n ?? "-"}</span>
         <span className="font-mono text-text-primary">{version}</span>
         <span className="min-w-0 truncate">{account}</span>
-        <span className="shrink-0">· {formatRamMb(row.slot?.ram_mb ?? row.inst?.ram_mb ?? 0)}</span>
+        <span className="shrink-0">· {formatRamMb(ram)}</span>
         <span className="ml-auto shrink-0 truncate" aria-live="polite">
           {status}
         </span>
-        {client && stuck ? (
+        {client && state?.force ? (
           <button
             type="button"
             className="shrink-0 rounded-btn border border-border px-1.5 py-0.5 text-[11px] text-state-critical hover:bg-state-critical/10"
-            onClick={() => void stop(row.id, true, client.pid)}
+            onClick={() => void stop(row.id, true, refOf(client))}
           >
             Forzar
           </button>
@@ -198,13 +184,16 @@ function SlotRow({
             <IconButton
               label="Cerrar este cliente"
               className="h-6 w-6"
-              onClick={() => void stop(row.id, false, client.pid)}
+              onClick={() => void stop(row.id, false, refOf(client))}
             >
               <Square size={12} />
             </IconButton>
           )
         )}
       </div>
+      {pending.length > 0 && (
+        <p className="pl-8 text-[11px] text-text-secondary">La próxima vez: {pending.join(", ")}</p>
+      )}
       {row.card.error && (
         <p role="alert" className="flex items-start gap-1 pl-8 text-xs text-state-critical">
           <span className="flex-1">{row.card.error.message}</span>

@@ -64,16 +64,17 @@ pub struct Request<'a> {
     pub height: u32,
     /// Download progress, for the UI (stage label and counts).
     pub on_progress: OnProgress,
-    /// The instance's saved settings: once the instance is claimed this file must still exist,
-    /// so a launch never revives an instance deleted a moment before.
-    pub config: Option<&'a Path>,
+    /// The instance's settings file and its uid: once the instance is claimed the file must
+    /// still be that instance's, so a launch never revives one deleted a moment before nor
+    /// starts another one that took its id.
+    pub saved: Option<(&'a Path, &'a str)>,
     /// Hard cap on the client's commit, in MB (see `job`); `None` leaves it uncapped.
     pub memory_cap_mb: Option<u64>,
     /// Server to join on start.
     pub server: Option<&'a str>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Started {
     pub pid: u32,
     pub created: u64,
@@ -84,11 +85,19 @@ pub struct Started {
     pub account: String,
     /// Why the memory cap asked for could not be set (the client runs without it).
     pub cap_failed: Option<String>,
+    /// The job that caps it, for the guardian to watch from the first moment.
+    pub job: Option<std::sync::Arc<crate::job::Job>>,
 }
 
 /// One preparation at a time inside this process; files shared with other processes are
 /// guarded by the per-build and per-natives file locks.
 static PREPARE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Waits until no launch is preparing files, and keeps the next one waiting meanwhile. Only
+/// from a thread of its own, never from async code.
+pub fn no_preparations() -> tokio::sync::MutexGuard<'static, ()> {
+    PREPARE.blocking_lock()
+}
 
 /// Holds an instance until dropped: a lock file shared by every SnLauncher process (app, CLI,
 /// dev tools), kept outside the instance folder so removing the folder never fights it.
@@ -223,7 +232,6 @@ pub async fn launch(ctx: &Ctx, req: &Request<'_>) -> Result<Started> {
     // mixes two answers (loader, module, folder and assets all come from here).
     let entry =
         versions::lookup(req.version).ok_or_else(|| Error::UnknownVersion(req.version.into()))?;
-    let loader = entry.loader();
     if req.account.is_some() && !req.isolated {
         return Err(Error::Invalid(
             "Para elegir una cuenta la instancia tiene que tener carpeta propia; en las carpetas de Lunar el juego usa la cuenta activa de Lunar.".into(),
@@ -231,7 +239,9 @@ pub async fn launch(ctx: &Ctx, req: &Request<'_>) -> Result<Started> {
     }
     let inst_dir = ctx.instance_dir(instance_id)?;
     let _claim = Claim::take(&ctx.app_dir, instance_id, Some(&inst_dir))?;
-    if req.config.is_some_and(|f| !f.is_file()) {
+    if let Some((file, uid)) = req.saved
+        && crate::instances::uid_in(file).as_deref() != Some(uid)
+    {
         return Err(Error::UnknownInstance(instance_id.into()));
     }
     // This attempt owns the instance now: say so before any wait (another launch may hold the
@@ -254,6 +264,11 @@ pub async fn launch(ctx: &Ctx, req: &Request<'_>) -> Result<Started> {
         }
         None => None,
     };
+    // Nobody signed in: say so now, not after downloading hundreds of MB. Lunar's list counts
+    // for an instance with its own folder too: accounts signed out there are dropped here.
+    if !Accounts::read(&li.accounts_path()).is_ok_and(|a| !a.is_empty()) {
+        return Err(Error::NoAccount);
+    }
 
     let cache_dir = ctx.app_dir.join("cache");
     let major = if versions::valid_version(&entry.major) {
@@ -265,14 +280,20 @@ pub async fn launch(ctx: &Ctx, req: &Request<'_>) -> Result<Started> {
 
     let (meta, natives_dir, data_dir, build_dir, fabric_loader, asset_index) = {
         let _lock = PREPARE.lock().await;
-        let fetched = api::fetch(
+        let answer = api::fetch(
             &ctx.http,
             req.version,
             &entry.module,
             &installation_id,
             &cache_dir,
         )
-        .await?;
+        .await;
+        let (entry, fetched) = match answer {
+            Ok(f) => (entry, f),
+            Err(e @ Error::MetaUnavailable(_)) => last_that_ran(&entry, &cache_dir).ok_or(e)?,
+            Err(e) => return Err(e),
+        };
+        let loader = entry.loader();
         let build_dir = download::ensure_version(
             &ctx.http,
             li,
@@ -453,11 +474,14 @@ pub async fn launch(ctx: &Ctx, req: &Request<'_>) -> Result<Started> {
     };
     // Without the cap the client still runs and the guardian's warnings still apply, but the
     // caller is told, so nobody believes it is protected.
-    let cap_failed = req.memory_cap_mb.and_then(|cap_mb| {
-        crate::job::cap(&child, pid, created, cap_mb * 1024 * 1024)
-            .err()
-            .map(|e| e.to_string())
-    });
+    let capped = req
+        .memory_cap_mb
+        .map(|cap_mb| crate::job::cap(&child, pid, created, cap_mb * 1024 * 1024));
+    let (job, cap_failed) = match capped {
+        Some(Ok(job)) => (Some(std::sync::Arc::new(job)), None),
+        Some(Err(e)) => (None, Some(e.to_string())),
+        None => (None, None),
+    };
     // Backup record for when the process list cannot be read (see `Claim::take`).
     let record = serde_json::json!({ "pid": pid, "created": created }).to_string();
     if let Err(e) = download::write_atomic(&inst_dir.join(RUNNING_FILE), record.as_bytes()) {
@@ -471,7 +495,27 @@ pub async fn launch(ctx: &Ctx, req: &Request<'_>) -> Result<Started> {
         stdout_log,
         account: session.name,
         cap_failed,
+        job,
     })
+}
+
+/// Offline, and Lunar's list now names a module for this version that never ran here: the other
+/// module's last answer still has all its files on disk, so the game can start with that one.
+fn last_that_ran(
+    entry: &versions::Entry,
+    cache_dir: &Path,
+) -> Option<(versions::Entry, api::Fetched)> {
+    let found = versions::MODULES
+        .iter()
+        .filter(|m| **m != entry.module)
+        .find_map(|m| api::cached(&entry.id, m, cache_dir))?;
+    let entry = versions::Entry {
+        module: found.module.clone(),
+        // The list's index goes with its own module; this one's was saved when it ran.
+        assets: None,
+        ..entry.clone()
+    };
+    Some((entry, found))
 }
 
 /// A local TCP port nobody listens on: bound, read, released.
@@ -562,10 +606,7 @@ async fn api_fabric_loader(
         return Err(missing());
     };
     let hash = crate::paths::check_hex(hash)?.to_lowercase();
-    let file = ctx
-        .app_dir
-        .join("cache")
-        .join(format!("modpack-{}.mrpack", &hash[..16.min(hash.len())]));
+    let file = ctx.app_dir.join("cache").join(modpack_file(&hash));
     let cached_ok = std::fs::read(&file)
         .ok()
         .is_some_and(|b| download::sha256_hex(&b) == hash);
@@ -589,6 +630,12 @@ async fn api_fabric_loader(
         download::write_atomic(&file, &bytes)?;
     }
     install::loader_from_mrpack(&file, version)?.ok_or_else(missing)
+}
+
+/// The name a base modpack is saved under, from its SHA-256.
+pub fn modpack_file(hash: &str) -> String {
+    let hash = hash.to_lowercase();
+    format!("modpack-{}.mrpack", hash.get(..16).unwrap_or(&hash))
 }
 
 /// Copies the `.mrpack` in `dir` whose SHA-256 is `hash` to `dest`; `false` when none matches.
@@ -633,6 +680,32 @@ mod tests {
             &d.path().join("none.mrpack")
         ));
         assert!(!copy_matching_pack(&d.path().join("missing"), &want, &dest));
+    }
+
+    #[test]
+    fn offline_the_module_that_ran_last_stands_in_for_a_new_default() {
+        let d = tempfile::tempdir().unwrap();
+        let entry = versions::Entry {
+            id: "1.20.4".into(),
+            major: "1.20".into(),
+            module: "fabric".into(),
+            assets: Some(versions::AssetsRef {
+                id: "12".into(),
+                url: "https://piston-meta.mojang.com/x".into(),
+                sha1: "aa".into(),
+            }),
+        };
+        assert!(last_that_ran(&entry, d.path()).is_none(), "never ran here");
+        std::fs::write(
+            d.path().join("launch-1.20.4-lunar.json"),
+            api::tests::SAMPLE,
+        )
+        .unwrap();
+        let (old, fetched) = last_that_ran(&entry, d.path()).unwrap();
+        assert_eq!((old.module.as_str(), old.assets.as_ref()), ("lunar", None));
+        assert_eq!(old.loader(), Loader::OptiFine);
+        assert_eq!(old.major, "1.20");
+        assert!(!fetched.live);
     }
 
     #[test]

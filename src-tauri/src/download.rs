@@ -77,6 +77,11 @@ impl HashCache {
         Some(sha)
     }
 
+    /// Forgets the files that are gone.
+    pub fn prune(&mut self) {
+        self.entries.retain(|file, _| Path::new(file).exists());
+    }
+
     /// Records the SHA-1 of a file with the stamp it had when we verified it.
     pub fn record_stamped(&mut self, file: &Path, sha1: &str, (len, mtime): (u64, u128)) {
         self.entries
@@ -146,9 +151,33 @@ pub async fn ensure_version(
     online: bool,
     on: &OnProgress,
 ) -> Result<PathBuf> {
-    let cache_dir = app_dir.join("cache");
-    let cache_file = cache_dir.join("sha1-cache.json");
+    let cache_file = hash_cache_file(app_dir);
     let mut cache = HashCache::load(&cache_file);
+    let done = update_version(http, li, meta, raw_meta, app_dir, online, on, &mut cache).await;
+    // Saved however it went: a failure near the end never costs hashing everything again.
+    let saved = cache.save(&cache_file);
+    let build_dir = done?;
+    saved?;
+    Ok(build_dir)
+}
+
+/// The SHA-1 cache of the app folder.
+pub fn hash_cache_file(app_dir: &Path) -> PathBuf {
+    app_dir.join("cache").join("sha1-cache.json")
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn update_version(
+    http: &reqwest::Client,
+    li: &LunarInstall,
+    meta: &LaunchMeta,
+    raw_meta: &serde_json::Value,
+    app_dir: &Path,
+    online: bool,
+    on: &OnProgress,
+    cache: &mut HashCache,
+) -> Result<PathBuf> {
+    let cache_dir = app_dir.join("cache");
 
     // 1. Artifacts (class path, natives, external files) into the content-addressed store:
     // linked from Lunar's own folder when it already has the right file, else downloaded.
@@ -170,7 +199,7 @@ pub async fn ensure_version(
             total,
         });
         let existing = join_under(&mv, &a.name)?;
-        if store.adopt(&mut cache, &existing, &a.sha1)? {
+        if store.adopt(cache, &existing, &a.sha1)? {
             continue;
         }
         wanted.push(Wanted {
@@ -186,14 +215,14 @@ pub async fn ensure_version(
     });
     fetch_all(
         http,
-        &mut cache,
+        cache,
         wanted,
         "Actualizando archivos del juego",
         on,
-        None,
+        Effort::All,
     )
     .await?;
-    let build_dir = store.build_dir(&mut cache, &app_dir.join("builds"), meta)?;
+    let build_dir = store.build_dir(cache, &app_dir.join("builds"), meta)?;
 
     // 2. Java.
     let java = li.java(meta)?;
@@ -280,11 +309,11 @@ pub async fn ensure_version(
         let wanted = to_wanted(&assets, entries)?;
         fetch_all(
             http,
-            &mut cache,
+            cache,
             wanted,
             "Actualizando la interfaz",
             on,
-            None,
+            Effort::All,
         )
         .await?;
     }
@@ -299,15 +328,15 @@ pub async fn ensure_version(
                     let wanted = to_wanted(&li.textures_dir(), entries)?;
                     fetch_all(
                         http,
-                        &mut cache,
+                        cache,
                         wanted,
                         "Actualizando texturas",
                         on,
-                        Some(deadline),
+                        Effort::Best { until: deadline },
                     )
                     .await
                 }
-                None => Ok(()),
+                None => Ok(0),
             }
         };
         match tokio::time::timeout(TEXTURES_BUDGET, work).await {
@@ -317,15 +346,14 @@ pub async fn ensure_version(
     } else {
         Err(Error::Invalid("Sin conexión.".into()))
     };
-    if textures.is_err() {
-        on(Progress {
-            stage: "Texturas sin actualizar (se usan las que ya hay)",
-            done: 0,
-            total: 0,
-        });
+    if textures.is_ok_and(|skipped| skipped == 0) {
+        return Ok(build_dir);
     }
-
-    cache.save(&cache_file)?;
+    on(Progress {
+        stage: "Texturas sin actualizar (se usan las que ya hay)",
+        done: 0,
+        total: 0,
+    });
     Ok(build_dir)
 }
 
@@ -365,6 +393,10 @@ const UI_MARKER: &str = ".snl-ui-complete";
 
 /// Longest a launch waits for cosmetic textures; what is not done by then is fetched next time.
 const TEXTURES_BUDGET: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Longest a launch waits for sounds and languages, a few hundred MB the first time a version
+/// runs; the rest comes with the next launch.
+const ASSETS_BUDGET: std::time::Duration = std::time::Duration::from_secs(300);
 
 /// `true` when our marker is there and every file it lists has its recorded SHA-1.
 fn ui_marked_complete(dir: &Path) -> bool {
@@ -461,22 +493,16 @@ async fn indexed(
     ) else {
         return Ok(None);
     };
-    let want_sha = raw
-        .pointer(&format!("/{key}/indexSha1"))
-        .and_then(|v| v.as_str())
-        .map(str::to_lowercase);
+    let want_sha = index_sha(raw, key);
     let valid = |t: &str| {
         want_sha
             .as_deref()
             .is_none_or(|w| sha1_bytes(t.as_bytes()) == w)
     };
-    // One saved copy per expected checksum (or per URL when there is none), so a newer index
-    // published at the same URL never replaces the copy an older build still expects.
-    let url_key = match want_sha.as_deref() {
-        Some(w) if w.len() >= 16 => w[..16].to_string(),
-        _ => sha1_bytes(index_url.as_bytes())[..16].to_string(),
+    let Some(file) = index_file(raw, key, name) else {
+        return Ok(None);
     };
-    let saved = cache_dir.join(format!("{name}-{url_key}.txt"));
+    let saved = cache_dir.join(file);
     let text = match get_text(http, index_url).await {
         Ok(t) if valid(&t) => {
             write_atomic(&saved, t.as_bytes())?;
@@ -498,6 +524,31 @@ async fn indexed(
     Ok(Some((base.to_string(), parse_index(&text))))
 }
 
+fn index_sha(raw: &serde_json::Value, key: &str) -> Option<String> {
+    raw.pointer(&format!("/{key}/indexSha1"))
+        .and_then(|v| v.as_str())
+        .map(str::to_lowercase)
+}
+
+/// The name of the saved copy of an index: one per expected checksum (or per URL when there is
+/// none), so a newer index published at the same URL never replaces the copy an older build
+/// still expects.
+fn index_file(raw: &serde_json::Value, key: &str, name: &str) -> Option<String> {
+    let url = raw.pointer(&format!("/{key}/indexUrl"))?.as_str()?;
+    let sha = index_sha(raw, key)
+        .and_then(|s| s.get(..16).map(str::to_string))
+        .unwrap_or_else(|| sha1_bytes(url.as_bytes())[..16].to_string());
+    Some(format!("{name}-{sha}.txt"))
+}
+
+/// The saved indexes that starting `raw` (an API answer) offline needs.
+pub fn index_files(raw: &serde_json::Value) -> Vec<String> {
+    [("ui/assets", "ui-index"), ("textures", "textures-index")]
+        .iter()
+        .filter_map(|(key, name)| index_file(raw, key, name))
+        .collect()
+}
+
 fn to_wanted(dir: &Path, (base, entries): (String, Vec<(String, String)>)) -> Result<Vec<Wanted>> {
     entries
         .into_iter()
@@ -511,22 +562,38 @@ fn to_wanted(dir: &Path, (base, entries): (String, Vec<(String, String)>)) -> Re
         .collect()
 }
 
-/// Downloads every file of `wanted` that is missing or different. With a `deadline`, checking
-/// the files on disk (which hashes them when the cache does not know them) stops there too,
-/// and yields now and then so a surrounding timeout can fire.
+/// How much a stage insists on its files.
+#[derive(Debug, Clone, Copy)]
+enum Effort {
+    /// The game needs every one: the first that fails ends the stage.
+    All,
+    /// The game plays without them: the ones that fail are skipped, and what is not here by
+    /// `until` is left for the next launch.
+    Best { until: std::time::Instant },
+}
+
+/// Failed connections in a row that say the network is down. Twice as many once a server has
+/// answered: a hiccup is not worth giving the rest up.
+const GIVE_UP: usize = 12;
+
+/// Downloads every file of `wanted` that is missing or different, and returns how many were
+/// left out (none with `Effort::All`). Checking the files on disk (which hashes the ones the
+/// cache does not know) counts against the time of `Effort::Best` too, and yields now and then
+/// so a surrounding timeout can fire.
 async fn fetch_all(
     http: &reqwest::Client,
     cache: &mut HashCache,
     wanted: Vec<Wanted>,
     stage: &'static str,
     on: &OnProgress,
-    deadline: Option<std::time::Instant>,
-) -> Result<()> {
+    effort: Effort,
+) -> Result<usize> {
+    let count = wanted.len();
     let mut todo: Vec<Wanted> = Vec::new();
     for (i, w) in wanted.into_iter().enumerate() {
-        if let Some(d) = deadline {
-            if std::time::Instant::now() >= d {
-                return Err(Error::Invalid(format!("{stage}: tiempo agotado.")));
+        if let Effort::Best { until } = effort {
+            if std::time::Instant::now() >= until {
+                return Ok(todo.len() + count - i);
             }
             if i % 64 == 63 {
                 tokio::task::yield_now().await;
@@ -538,7 +605,7 @@ async fn fetch_all(
     }
     let total = todo.len();
     if total == 0 {
-        return Ok(());
+        return Ok(0);
     }
     on(Progress {
         stage,
@@ -566,30 +633,58 @@ async fn fetch_all(
             r
         });
     }
+    let (mut fetched, mut unreachable, mut answered) = (0usize, 0usize, false);
     let mut first_err = None;
-    while let Some(r) = set.join_next().await {
-        let had_error = first_err.is_some();
-        match r {
-            Ok(Ok((path, sha1, Some(st)))) => cache.record_stamped(&path, &sha1, st),
-            Ok(Ok(_)) => {}
-            Ok(Err(e)) => first_err = first_err.or(Some(e)),
-            Err(e) if e.is_cancelled() => {}
-            Err(e) => {
-                first_err =
-                    first_err.or(Some(Error::Invalid(format!("Descarga interrumpida: {e}"))))
+    loop {
+        let next = match effort {
+            Effort::All => set.join_next().await,
+            Effort::Best { until } => {
+                match tokio::time::timeout_at(until.into(), set.join_next()).await {
+                    Ok(next) => next,
+                    // Out of time. What is on disk already stays.
+                    Err(_) => break,
+                }
             }
+        };
+        let Some(r) = next else { break };
+        let err = match r {
+            Ok(Ok((path, sha1, st))) => {
+                fetched += 1;
+                (answered, unreachable) = (true, 0);
+                if let Some(st) = st {
+                    cache.record_stamped(&path, &sha1, st);
+                }
+                continue;
+            }
+            Err(e) if e.is_cancelled() => continue,
+            Ok(Err(e)) => e,
+            Err(e) => Error::Invalid(format!("Descarga interrumpida: {e}")),
+        };
+        // A missing or damaged file, or one the disk refused, says nothing about the others.
+        if matches!(&err, Error::Http(e) if e.status().is_none()) {
+            unreachable += 1;
+        } else {
+            (answered, unreachable) = (true, 0);
         }
-        // The stage fails anyway: waiting for the rest (each up to the connect timeout when the
-        // network is down) would only delay the error. Files already written stay. Abort once,
-        // at the first failure; the loop then only drains the cancelled tasks.
-        if !had_error && first_err.is_some() {
-            set.abort_all();
+        let give_up = if answered { 2 * GIVE_UP } else { GIVE_UP };
+        match effort {
+            // The stage fails anyway: waiting for the rest (each up to the connect timeout
+            // when the network is down) would only delay the error. Files already written
+            // stay. Abort once, at the first failure; the loop then only drains the
+            // cancelled tasks.
+            Effort::All if first_err.is_none() => {
+                first_err = Some(err);
+                set.abort_all();
+            }
+            Effort::All => {}
+            Effort::Best { .. } if unreachable >= give_up => break,
+            Effort::Best { .. } => {}
         }
     }
-    if let Some(e) = first_err {
-        return Err(e);
+    match first_err {
+        Some(e) => Err(e),
+        None => Ok(total - fetched),
     }
-    Ok(())
 }
 
 /// Downloads, verifies and writes one file; returns the path, SHA-1 and the file's stamp taken
@@ -681,22 +776,22 @@ pub async fn ensure_assets(
     };
     let wanted = missing_objects(&li.assets_dir().join("objects"), &text)?;
     if !wanted.is_empty() {
-        let cache_file = app_dir.join("cache").join("sha1-cache.json");
+        let cache_file = hash_cache_file(app_dir);
         let mut cache = HashCache::load(&cache_file);
-        let r = fetch_all(
-            http,
-            &mut cache,
-            wanted,
-            "Bajando sonidos e idiomas",
-            on,
-            None,
-        )
-        .await;
+        // Missing sounds or languages never keep the game from starting: one that cannot be
+        // had is skipped, and the next start tries again.
+        let effort = Effort::Best {
+            until: std::time::Instant::now() + ASSETS_BUDGET,
+        };
+        let stage = "Bajando sonidos e idiomas";
+        let left_out = fetch_all(http, &mut cache, wanted, stage, on, effort).await;
         cache.save(&cache_file)?;
-        // Missing sounds or languages never keep the game from starting (offline, say): it
-        // plays without them and the next online start fills them in.
-        if let Err(e) = r {
-            eprintln!("assets for {version} incomplete: {e}");
+        if left_out? > 0 {
+            on(Progress {
+                stage: "Faltan algunos sonidos o idiomas (se bajan la próxima vez)",
+                done: 0,
+                total: 0,
+            });
         }
     }
     Ok(index.id.clone())
@@ -744,25 +839,43 @@ fn file_label(p: &Path) -> String {
         .unwrap_or_default()
 }
 
+/// Times a download is tried before it counts as failed.
+const TRIES: u32 = 3;
+
 async fn get_bytes(http: &reqwest::Client, url: &str) -> Result<Vec<u8>> {
-    Ok(http
-        .get(url)
-        .send()
-        .await?
-        .error_for_status()?
-        .bytes()
-        .await?
-        .to_vec())
+    let mut wait = std::time::Duration::from_millis(400);
+    let mut tried = 0;
+    loop {
+        let e = match get_once(http, url).await {
+            Ok(bytes) => return Ok(bytes),
+            Err(e) => e,
+        };
+        tried += 1;
+        // With no connection at all once more is enough: offline should not feel slow.
+        let tries = if e.is_connect() { 2 } else { TRIES };
+        if tried >= tries || !worth_retrying(&e) {
+            return Err(e.into());
+        }
+        tokio::time::sleep(wait).await;
+        wait *= 3;
+    }
+}
+
+async fn get_once(http: &reqwest::Client, url: &str) -> reqwest::Result<Vec<u8>> {
+    let answer = http.get(url).send().await?.error_for_status()?;
+    Ok(answer.bytes().await?.to_vec())
+}
+
+/// A cut or slow connection and a busy server may go well a moment later; any other answer
+/// (404, 403) will be the same.
+fn worth_retrying(e: &reqwest::Error) -> bool {
+    e.status()
+        .is_none_or(|s| s.is_server_error() || s.as_u16() == 429 || s.as_u16() == 408)
 }
 
 async fn get_text(http: &reqwest::Client, url: &str) -> Result<String> {
-    Ok(http
-        .get(url)
-        .send()
-        .await?
-        .error_for_status()?
-        .text()
-        .await?)
+    let bytes = get_bytes(http, url).await?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 pub fn sha256_hex(b: &[u8]) -> String {
@@ -1021,6 +1134,172 @@ mod tests {
             "https://piston-meta.mojang.com/v1/packages/x/29.json"
         ));
         assert!(!assets_host_ok("https://evil.example/29.json"));
+    }
+
+    /// A server on this PC: `/ok/..` answers its own path, `/gone/..` 404, `/busy/..` 503 the
+    /// first time, `/slow/..` never. Returns its address and what it was asked for.
+    fn server() -> (String, Arc<Mutex<Vec<String>>>) {
+        use std::io::{BufRead, BufReader};
+        let l = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let log = asked.clone();
+        std::thread::spawn(move || {
+            for conn in l.incoming().flatten() {
+                let log = log.clone();
+                std::thread::spawn(move || {
+                    let mut r = BufReader::new(conn.try_clone().unwrap());
+                    let mut line = String::new();
+                    r.read_line(&mut line).unwrap();
+                    let path = line.split(' ').nth(1).unwrap_or("").to_string();
+                    let mut h = String::new();
+                    while r.read_line(&mut h).is_ok_and(|n| n > 2) {
+                        h.clear();
+                    }
+                    let before = {
+                        let mut log = log.lock().unwrap();
+                        log.push(path.clone());
+                        log.iter().filter(|p| **p == path).count() - 1
+                    };
+                    if path.starts_with("/slow/") {
+                        std::thread::sleep(std::time::Duration::from_secs(30));
+                    }
+                    let status = if path.starts_with("/gone/") {
+                        "404 Not Found"
+                    } else if path.starts_with("/busy/") && before == 0 {
+                        "503 Service Unavailable"
+                    } else {
+                        "200 OK"
+                    };
+                    let mut c = conn;
+                    let _ = write!(
+                        c,
+                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{path}",
+                        path.len()
+                    );
+                });
+            }
+        });
+        (base, asked)
+    }
+
+    fn from_server(dir: &Path, base: &str, path: &str) -> Wanted {
+        Wanted {
+            path: dir.join(path.replace('/', "_")),
+            sha1: sha1_bytes(path.as_bytes()),
+            url: format!("{base}{path}"),
+        }
+    }
+
+    fn quiet() -> OnProgress {
+        Arc::new(|_| {})
+    }
+
+    #[tokio::test]
+    async fn what_the_game_can_do_without_is_skipped_and_the_rest_arrives() {
+        let (base, asked) = server();
+        let d = tempfile::tempdir().unwrap();
+        let mut paths: Vec<String> = (0..20).map(|n| format!("/ok/{n}")).collect();
+        paths.insert(0, "/gone/1".into());
+        paths.insert(9, "/busy/1".into());
+        let wanted = || -> Vec<Wanted> {
+            paths
+                .iter()
+                .map(|p| from_server(d.path(), &base, p))
+                .collect()
+        };
+        let http = reqwest::Client::new();
+        let mut cache = HashCache::default();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let best = Effort::Best { until };
+        let left = fetch_all(&http, &mut cache, wanted(), "x", &quiet(), best).await;
+        assert_eq!(left.unwrap(), 1, "only the one the server does not have");
+        assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 21);
+        let times = |p: &str| asked.lock().unwrap().iter().filter(|x| *x == p).count();
+        assert_eq!(times("/busy/1"), 2, "a busy server is asked again");
+        assert_eq!(times("/gone/1"), 1, "a missing file is not");
+
+        // The files the game needs: one missing ends the stage.
+        let r = fetch_all(&http, &mut cache, wanted(), "x", &quiet(), Effort::All).await;
+        assert!(r.is_err());
+    }
+
+    #[tokio::test]
+    async fn files_the_server_lacks_never_stop_the_others() {
+        let (base, _) = server();
+        let d = tempfile::tempdir().unwrap();
+        let wanted: Vec<Wanted> = (0..60)
+            .map(|n| format!("/gone/{n}"))
+            .chain(["/ok/1".to_string(), "/ok/2".to_string()])
+            .map(|p| from_server(d.path(), &base, &p))
+            .collect();
+        let best = Effort::Best {
+            until: std::time::Instant::now() + std::time::Duration::from_secs(20),
+        };
+        let http = reqwest::Client::new();
+        let mut cache = HashCache::default();
+        let left = fetch_all(&http, &mut cache, wanted, "x", &quiet(), best).await;
+        assert_eq!(left.unwrap(), 60);
+    }
+
+    #[tokio::test]
+    async fn optional_files_never_hold_a_launch_past_their_time() {
+        let (base, _) = server();
+        let d = tempfile::tempdir().unwrap();
+        let wanted = ["/ok/1", "/slow/1", "/slow/2"]
+            .map(|p| from_server(d.path(), &base, p))
+            .to_vec();
+        let start = std::time::Instant::now();
+        let best = Effort::Best {
+            until: start + std::time::Duration::from_secs(1),
+        };
+        let http = reqwest::Client::new();
+        let left = fetch_all(
+            &http,
+            &mut HashCache::default(),
+            wanted,
+            "x",
+            &quiet(),
+            best,
+        )
+        .await;
+        assert_eq!(left.unwrap(), 2);
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn with_no_network_optional_files_give_up_soon() {
+        // A port nobody listens on.
+        let port = {
+            let l = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let d = tempfile::tempdir().unwrap();
+        let base = format!("http://127.0.0.1:{port}");
+        // One arrives first: the network went down after it.
+        let (up, _) = server();
+        let wanted: Vec<Wanted> = std::iter::once(from_server(d.path(), &up, "/ok/first"))
+            .chain((0..3000).map(|n| from_server(d.path(), &base, &format!("/ok/{n}"))))
+            .collect();
+        let start = std::time::Instant::now();
+        let best = Effort::Best {
+            until: start + std::time::Duration::from_secs(60),
+        };
+        let http = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_millis(300))
+            .build()
+            .unwrap();
+        let left = fetch_all(
+            &http,
+            &mut HashCache::default(),
+            wanted,
+            "x",
+            &quiet(),
+            best,
+        )
+        .await;
+        assert_eq!(left.unwrap(), 3000);
+        assert!(start.elapsed() < std::time::Duration::from_secs(20));
     }
 
     #[test]
