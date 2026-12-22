@@ -626,6 +626,7 @@ mod tests {
             created: 1000 + u64::from(pid),
             version: Some("1.21.11".into()),
             xmx_mb: Some(xmx),
+            ..Running::default()
         }
     }
 

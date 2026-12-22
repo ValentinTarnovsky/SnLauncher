@@ -42,6 +42,9 @@ pub struct Instance {
     /// Random, never reused (empty in files from before it existed).
     #[serde(default)]
     pub uid: String,
+    /// Goes up with every change (see `update`).
+    #[serde(default)]
+    pub rev: u64,
     pub id: String,
     pub name: String,
     pub version: String,
@@ -272,6 +275,7 @@ pub fn create(app_dir: &Path, d: &InstanceDraft, total_ram_mb: u64) -> Result<In
     let id = reserve_id(app_dir, &slug(&d.name))?;
     let mut inst = Instance {
         uid: new_uid(),
+        rev: 0,
         id: id.clone(),
         name: String::new(),
         version: String::new(),
@@ -315,11 +319,13 @@ fn get_same(app_dir: &Path, id: &str, uid: &str) -> Result<Instance> {
 }
 
 /// Changes take effect on the next launch; a running client keeps what it started with.
-/// `uid` must still match: an editor left open never overwrites a newer instance.
+/// `uid` must still match, and so must `rev`: an editor left open never overwrites a newer
+/// instance, nor a change made since it read this one.
 pub fn update(
     app_dir: &Path,
     id: &str,
     uid: &str,
+    rev: u64,
     d: &InstanceDraft,
     total_ram_mb: u64,
 ) -> Result<Instance> {
@@ -327,9 +333,16 @@ pub fn update(
     let _w = write_lock(app_dir)?;
     let mut inst = get_same(app_dir, id, uid)?;
     refuse_managed(&inst)?;
+    if inst.rev != rev {
+        return Err(Error::Invalid(
+            "La instancia cambió mientras la editabas. Revisá los valores y guardá de nuevo."
+                .into(),
+        ));
+    }
     if inst.uid.is_empty() {
         inst.uid = new_uid();
     }
+    inst.rev += 1;
     apply(&mut inst, d);
     save(app_dir, &inst)?;
     Ok(inst)
@@ -405,6 +418,7 @@ pub fn upsert_managed(
         }
         Err(_) => Instance {
             uid: new_uid(),
+            rev: 0,
             id: check_id(id)?.to_string(),
             name: String::new(),
             version: String::new(),
@@ -421,6 +435,7 @@ pub fn upsert_managed(
     if inst.uid.is_empty() {
         inst.uid = new_uid();
     }
+    inst.rev += 1;
     apply(&mut inst, d);
     save(app_dir, &inst)?;
     Ok(inst)
@@ -444,6 +459,7 @@ pub fn set_ram(app_dir: &Path, id: &str, ram_mb: u32, total_ram_mb: u64) -> Resu
     };
     validate(&draft, total_ram_mb)?;
     inst.ram_mb = ram_mb;
+    inst.rev += 1;
     save(app_dir, &inst)?;
     Ok(inst)
 }
@@ -486,6 +502,7 @@ pub fn ensure_default(app_dir: &Path, total_ram_mb: u64) -> Result<()> {
         app_dir,
         &Instance {
             uid: new_uid(),
+            rev: 0,
             id: DEFAULT_ID.into(),
             name: DEFAULT_NAME.into(),
             version: DEFAULT_VERSION.into(),
@@ -546,8 +563,8 @@ mod tests {
         iso.isolated = true;
         iso.account = Some("Alpha_1".into());
         iso.ram_mb = 2048;
-        assert!(update(d.path(), "test", "stale", &iso, 16384).is_err());
-        let a2 = update(d.path(), "test", &a.uid, &iso, 16384).unwrap();
+        assert!(update(d.path(), "test", "stale", a.rev, &iso, 16384).is_err());
+        let a2 = update(d.path(), "test", &a.uid, a.rev, &iso, 16384).unwrap();
         assert_eq!(a2.id, "test");
         assert_eq!(a2.account.as_deref(), Some("Alpha_1"));
         assert_eq!(get(d.path(), "test").unwrap(), a2);
@@ -555,7 +572,29 @@ mod tests {
 
         // An account only sticks to isolated instances.
         iso.isolated = false;
-        assert!(update(d.path(), "test", &a.uid, &iso, 16384).is_err());
+        assert!(update(d.path(), "test", &a.uid, a2.rev, &iso, 16384).is_err());
+    }
+
+    #[test]
+    fn an_editor_never_undoes_a_change_it_did_not_see() {
+        let d = tempfile::tempdir().unwrap();
+        let seen = create(d.path(), &draft("Test"), 16384).unwrap();
+        let ram = set_ram(d.path(), "test", 2048, 16384).unwrap();
+        let mut late = draft("Renamed");
+        assert!(update(d.path(), "test", &seen.uid, seen.rev, &late, 16384).is_err());
+        assert_eq!(get(d.path(), "test").unwrap(), ram, "nothing was written");
+        late.ram_mb = ram.ram_mb;
+        let saved = update(d.path(), "test", &seen.uid, ram.rev, &late, 16384).unwrap();
+        assert_eq!((saved.name.as_str(), saved.ram_mb), ("Renamed", 2048));
+        assert!(saved.rev > ram.rev);
+
+        // A file from before revisions counts as revision 0.
+        let file = config_file(d.path(), "test").unwrap();
+        let text = std::fs::read_to_string(&file).unwrap();
+        let old = text.replace(&format!("\"rev\": {},", saved.rev), "");
+        assert_ne!(old, text);
+        std::fs::write(&file, old).unwrap();
+        assert!(update(d.path(), "test", &seen.uid, 0, &late, 16384).is_ok());
     }
 
     #[test]

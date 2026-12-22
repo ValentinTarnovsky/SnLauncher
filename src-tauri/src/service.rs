@@ -16,8 +16,8 @@ use crate::settings::{self, Settings};
 use crate::window;
 use serde::Serialize;
 use snl_protocol::{
-    AppView, ClientView, InstanceDraft, InstanceView, LunarView, MemoryView, PresetDraft,
-    PresetView,
+    AppView, ClientRef, ClientView, InstanceDraft, InstanceView, LaunchView, LunarView, MemoryView,
+    PresetDraft, PresetView,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -32,6 +32,8 @@ pub struct Service {
     guard: Mutex<guard::State>,
     /// Each open client's commit in MB, one sample per tick, for the RAM graphs.
     history: Mutex<HashMap<(u32, u64), VecDeque<u32>>>,
+    /// Launches on their way now.
+    launches: Mutex<Vec<LaunchView>>,
 }
 
 /// Samples kept per client: 5 minutes at one every 5 s.
@@ -70,6 +72,7 @@ pub struct SlotStop {
     pub instance: String,
     /// The client asked, when one was open.
     pub pid: Option<u32>,
+    pub started_at: Option<u64>,
     pub outcome: Option<StopOutcome>,
     pub error: Option<String>,
 }
@@ -107,6 +110,7 @@ impl Service {
             settings: Mutex::new(settings),
             guard: Mutex::new(guard::State::default()),
             history: Mutex::new(HashMap::new()),
+            launches: Mutex::new(Vec::new()),
         }
     }
 
@@ -156,6 +160,9 @@ impl Service {
     }
 
     pub fn snapshot(&self) -> AppView {
+        // Before the processes: a launch that ends in between still shows as one, never as an
+        // instance that is neither starting nor open.
+        let launches = self.launches().clone();
         let (running, official) = procs::clients(&self.app_dir);
         let windows = if running.is_empty() && official.is_empty() {
             HashSet::new()
@@ -182,7 +189,7 @@ impl Service {
             .into_iter()
             .map(|i| {
                 let created = running.get(&i.id).map(|r| r.created).unwrap_or(0);
-                let mut v = view(i, &running, &windows);
+                let mut v = view(i, &running, &windows, &self.app_dir);
                 for c in &mut v.clients {
                     finish(c, created);
                 }
@@ -192,13 +199,14 @@ impl Service {
         let official = official
             .iter()
             .map(|r| {
-                let mut c = client_view(r, "", "Lunar Client", "", &windows);
+                let mut c = client_view(r, "", "Lunar Client", "", None, &windows);
                 finish(&mut c, r.created);
                 c
             })
             .collect();
         AppView {
             official,
+            launches,
             lunar: self.lunar_view(),
             versions: versions::views(),
             instances,
@@ -231,13 +239,20 @@ impl Service {
 
     pub fn create(&self, draft: &InstanceDraft) -> Result<InstanceView> {
         let inst = instances::create(&self.app_dir, draft, self.total_ram_mb)?;
-        Ok(view(inst, &HashMap::new(), &HashSet::new()))
+        Ok(closed_view(inst))
     }
 
-    /// `uid`: the instance the editor opened; a newer one with the same id is never changed.
-    pub fn update(&self, id: &str, uid: &str, draft: &InstanceDraft) -> Result<InstanceView> {
-        let inst = instances::update(&self.app_dir, id, uid, draft, self.total_ram_mb)?;
-        Ok(view(inst, &HashMap::new(), &HashSet::new()))
+    /// `uid` and `rev`: the instance as the editor read it; a newer one with the same id, or one
+    /// changed since, is never overwritten.
+    pub fn update(
+        &self,
+        id: &str,
+        uid: &str,
+        rev: u64,
+        draft: &InstanceDraft,
+    ) -> Result<InstanceView> {
+        let inst = instances::update(&self.app_dir, id, uid, rev, draft, self.total_ram_mb)?;
+        Ok(closed_view(inst))
     }
 
     pub fn delete(&self, id: &str, uid: &str) -> Result<()> {
@@ -315,20 +330,18 @@ impl Service {
         Ok(presets::managed(&self.app_dir, &p.id)
             .into_iter()
             .map(|i| {
-                let pid = runner::running_client(&self.app_dir, &i.id).map(|(pid, _)| pid);
-                match self.stop(&i.id, force, pid) {
-                    Ok(outcome) => SlotStop {
-                        instance: i.id,
-                        pid,
-                        outcome: Some(outcome),
-                        error: None,
-                    },
-                    Err(e) => SlotStop {
-                        instance: i.id,
-                        pid,
-                        outcome: None,
-                        error: Some(e.to_string()),
-                    },
+                let client =
+                    runner::running_client(&self.app_dir, &i.id).map(|(pid, c)| client_ref(pid, c));
+                let (outcome, error) = match self.stop(&i.id, force, client) {
+                    Ok(outcome) => (Some(outcome), None),
+                    Err(e) => (None, Some(e.to_string())),
+                };
+                SlotStop {
+                    instance: i.id,
+                    pid: client.map(|c| c.pid),
+                    started_at: client.map(|c| c.started_at),
+                    outcome,
+                    error,
                 }
             })
             .collect())
@@ -471,7 +484,7 @@ impl Service {
     /// Sets the instance's RAM (MB); applies on its next start.
     pub fn set_ram(&self, id: &str, ram_mb: u32) -> Result<InstanceView> {
         let inst = instances::set_ram(&self.app_dir, id, ram_mb, self.total_ram_mb)?;
-        Ok(view(inst, &HashMap::new(), &HashSet::new()))
+        Ok(closed_view(inst))
     }
 
     /// A copy of the instance's game output with tokens hidden (`logs/stdout-view.log`, the
@@ -483,12 +496,13 @@ impl Service {
                 "Todav\u{ed}a no hay log: se crea la primera vez que la abr\u{ed}s.".into(),
             )
         })?;
-        let (lines, _) = last_lines(f, usize::MAX, 4 * 1024 * 1024)?;
+        let (lines, end) = last_lines(f, usize::MAX, 4 * 1024 * 1024)?;
         let mut text = String::new();
         for l in lines {
             text.push_str(&snl_protocol::redact(&l));
             text.push_str("\r\n");
         }
+        text.push_str(&open_line(std::fs::File::open(&file)?, end)?);
         let view = file.with_file_name("stdout-view.log");
         crate::download::write_atomic(&view, text.as_bytes())?;
         Ok(view)
@@ -503,6 +517,33 @@ impl Service {
             .join(&inst.id)
             .join("logs")
             .join("stdout.log"))
+    }
+
+    fn launches(&self) -> std::sync::MutexGuard<'_, Vec<LaunchView>> {
+        self.launches.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Lists the launch `attempt` until `launch_ended`, so a window that opens meanwhile shows it.
+    pub fn launch_began(&self, instance_id: &str, attempt: &str) {
+        self.launches().push(LaunchView {
+            instance_id: instance_id.into(),
+            attempt: attempt.into(),
+            ..LaunchView::default()
+        });
+    }
+
+    /// Notes how far `attempt` is. `false` once it ended: a late report means nothing any more.
+    pub fn launch_progress(&self, attempt: &str, p: Progress) -> bool {
+        let mut list = self.launches();
+        let Some(l) = list.iter_mut().find(|l| l.attempt == attempt) else {
+            return false;
+        };
+        (l.stage, l.done, l.total) = (p.stage.into(), p.done, p.total);
+        true
+    }
+
+    pub fn launch_ended(&self, attempt: &str) {
+        self.launches().retain(|l| l.attempt != attempt);
     }
 
     /// Every 5 s: one look at the processes gives the windows their titles back, a sample of
@@ -628,6 +669,7 @@ impl Service {
                 created: started.created,
                 version: Some(inst.version),
                 xmx_mb: Some(inst.ram_mb),
+                ..procs::Running::default()
             };
             let named = guard::Named {
                 uid: inst.uid,
@@ -640,13 +682,13 @@ impl Service {
     }
 
     /// Closes the instance's client like its X button does, or by force.
-    /// `expected_pid`: the client the caller saw; when another one runs now it is left alone.
-    pub fn stop(&self, id: &str, force: bool, expected_pid: Option<u32>) -> Result<StopOutcome> {
+    /// `expected`: the client the caller saw; when another one runs now it is left alone.
+    pub fn stop(&self, id: &str, force: bool, expected: Option<ClientRef>) -> Result<StopOutcome> {
         crate::paths::check_id(id)?;
         let Some((pid, created)) = runner::running_client(&self.app_dir, id) else {
             return Ok(StopOutcome::NotRunning);
         };
-        if expected_pid.is_some_and(|p| p != pid) {
+        if expected.is_some_and(|e| e != client_ref(pid, created)) {
             return Ok(StopOutcome::NotRunning);
         }
         self.guard()
@@ -669,21 +711,19 @@ impl Service {
 
     /// Closes the instance's client for a restart and waits until it is gone: asks it to close
     /// and gives Minecraft up to 30 s to save; with `force`, ends whatever is still running.
-    /// `expected`: the client the caller meant (pid, and its start time when known); when
-    /// another one runs now it is left alone. Blocking.
+    /// `expected`: the client the caller meant; when another one runs now it is left alone.
+    /// Blocking.
     pub fn close_and_wait(
         &self,
         id: &str,
         force: bool,
-        expected: Option<(u32, Option<u64>)>,
+        expected: Option<ClientRef>,
     ) -> Result<CloseWait> {
         crate::paths::check_id(id)?;
         let Some((pid, created)) = runner::running_client(&self.app_dir, id) else {
             return Ok(CloseWait::Closed);
         };
-        if let Some((want_pid, want_created)) = expected
-            && (want_pid != pid || want_created.is_some_and(|c| c != created))
-        {
+        if expected.is_some_and(|e| e != client_ref(pid, created)) {
             return Ok(CloseWait::Replaced);
         }
         let gone = |limit: std::time::Duration| {
@@ -829,6 +869,14 @@ fn now_unix() -> u64 {
         .unwrap_or(0)
 }
 
+/// How the UI and `snl` name the process `pid` started at `created`.
+pub fn client_ref(pid: u32, created: u64) -> ClientRef {
+    ClientRef {
+        pid,
+        started_at: procs::filetime_to_unix(created),
+    }
+}
+
 /// A running client as the UI and `snl` see it. `version` is what it runs, which an edit of
 /// its instance made since does not change (`fallback` when its command line has none).
 fn client_view(
@@ -836,6 +884,7 @@ fn client_view(
     instance_id: &str,
     instance_name: &str,
     fallback: &str,
+    isolated: Option<bool>,
     windows: &HashSet<u32>,
 ) -> ClientView {
     ClientView {
@@ -848,22 +897,41 @@ fn client_view(
         window: windows.contains(&r.pid),
         level: Level::Ok.as_str().into(),
         xmx_mb: r.xmx_mb,
+        account: r.account.clone(),
+        isolated,
         ram_history: Vec::new(),
     }
+}
+
+/// An instance just written, without looking for its client.
+fn closed_view(inst: Instance) -> InstanceView {
+    view(inst, &HashMap::new(), &HashSet::new(), Path::new(""))
 }
 
 fn view(
     inst: Instance,
     running: &HashMap<String, procs::Running>,
     windows: &HashSet<u32>,
+    app_dir: &Path,
 ) -> InstanceView {
+    // An instance with its own folder runs in `instances/<id>/data`.
+    let own = app_dir.join("instances").join(&inst.id);
+    let own = own.to_string_lossy().to_lowercase();
     let clients = running
         .get(&inst.id)
-        .map(|r| client_view(r, &inst.id, &inst.name, &inst.version, windows))
+        .map(|r| {
+            let isolated = r
+                .data_dir
+                .as_ref()
+                .map(|d| Path::new(&d.to_lowercase()).starts_with(&own));
+            let name = &inst.name;
+            client_view(r, &inst.id, name, &inst.version, isolated, windows)
+        })
         .into_iter()
         .collect();
     InstanceView {
         uid: inst.uid,
+        rev: inst.rev,
         id: inst.id,
         name: inst.name,
         version: inst.version,
@@ -946,6 +1014,33 @@ fn last_lines(mut f: std::fs::File, n: usize, max: u64) -> Result<(Vec<String>, 
     ))
 }
 
+/// What comes after the last whole line, right after which `end` is: a crash message often has
+/// no newline. Empty when `end` is not the start of a line.
+fn open_line(mut f: std::fs::File, end: u64) -> Result<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    f.seek(SeekFrom::Start(end.saturating_sub(1)))?;
+    let mut buf = Vec::new();
+    f.take(64 * 1024).read_to_end(&mut buf)?;
+    let rest = match end {
+        0 => &buf[..],
+        _ => buf.strip_prefix(b"\n").unwrap_or_default(),
+    };
+    // Whole lines written since `end` was read may come first.
+    let rest: Vec<String> = String::from_utf8_lossy(rest)
+        .split('\n')
+        .map(|l| snl_protocol::redact(l.trim_end_matches('\r')))
+        .collect();
+    let mut rest = rest.join("\r\n");
+    // A token the game is still writing is not recognizable as one yet.
+    if let Some(at) = rest.rfind("eyJ")
+        && !rest[at..].contains(char::is_whitespace)
+    {
+        rest.truncate(at);
+        rest.push_str("<redacted>");
+    }
+    Ok(rest)
+}
+
 fn total_ram_mb() -> u64 {
     use sysinfo::{MemoryRefreshKind, RefreshKind, System};
     System::new_with_specifics(
@@ -1008,6 +1103,73 @@ mod tests {
         assert_eq!(last_lines(open(), 10, 7).unwrap().0, Vec::<String>::new());
         std::fs::write(&f, "").unwrap();
         assert_eq!(last_lines(open(), 5, 100).unwrap(), (Vec::new(), 0));
+    }
+
+    #[test]
+    fn the_shown_log_has_the_line_the_game_died_writing() {
+        let d = tempfile::tempdir().unwrap();
+        let s = Service::new(d.path().to_path_buf());
+        let file = s.log_file(instances::DEFAULT_ID).unwrap();
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let shown = |raw: &str| {
+            std::fs::write(&file, raw).unwrap();
+            std::fs::read_to_string(s.log_view(instances::DEFAULT_ID).unwrap()).unwrap()
+        };
+        assert_eq!(shown("one\ntwo\n"), "one\r\ntwo\r\n");
+        assert_eq!(shown("one\r\nout of memory"), "one\r\nout of memory");
+        assert_eq!(shown("only this"), "only this");
+        assert_eq!(shown(""), "");
+        // Half a token is still a secret.
+        assert_eq!(shown("one\nusing eyJhbGciOiJ"), "one\r\nusing <redacted>");
+        assert_eq!(shown("--accessToken abc"), "--accessToken <redacted>");
+    }
+
+    #[test]
+    fn a_launch_is_listed_until_it_ends_and_late_progress_is_ignored() {
+        let d = tempfile::tempdir().unwrap();
+        let s = Service::new(d.path().to_path_buf());
+        s.launch_began("principal", "a1");
+        assert_eq!(s.snapshot().launches[0].stage, "");
+        let p = Progress {
+            stage: "Bajando",
+            done: 3,
+            total: 9,
+        };
+        assert!(s.launch_progress("a1", p));
+        let l = &s.snapshot().launches[0];
+        assert_eq!(
+            (l.instance_id.as_str(), l.done, l.total),
+            ("principal", 3, 9)
+        );
+        s.launch_ended("a1");
+        assert!(!s.launch_progress("a1", p));
+        assert!(s.snapshot().launches.is_empty());
+    }
+
+    #[test]
+    fn a_client_shows_what_it_started_with() {
+        let d = tempfile::tempdir().unwrap();
+        let s = Service::new(d.path().to_path_buf());
+        let inst = instances::list(s.app_dir()).remove(0);
+        let with = |dir: PathBuf| {
+            let r = procs::Running {
+                pid: 1,
+                created: 1,
+                account: Some("Alpha_1".into()),
+                data_dir: Some(dir.to_string_lossy().to_uppercase()),
+                ..procs::Running::default()
+            };
+            let running = HashMap::from([(inst.id.clone(), r)]);
+            view(inst.clone(), &running, &HashSet::new(), s.app_dir())
+                .clients
+                .remove(0)
+        };
+        let own = with(s.app_dir().join("instances").join(&inst.id).join("data"));
+        assert_eq!(own.isolated, Some(true));
+        assert_eq!(own.account.as_deref(), Some("Alpha_1"));
+        assert_eq!(own.version, inst.version, "unknown: the saved one");
+        let lunar = with(PathBuf::from(r"C:\Users\x\.lunarclient"));
+        assert_eq!(lunar.isolated, Some(false));
     }
 
     #[test]

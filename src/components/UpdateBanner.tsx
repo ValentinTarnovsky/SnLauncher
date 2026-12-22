@@ -1,6 +1,6 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Download, Loader2 } from "lucide-react";
-import { api, asUiError } from "../lib/api";
+import { api, asUiError, type UpdateStatus } from "../lib/api";
 import { Button } from "./ui";
 
 /** How often a running window looks for a new version. */
@@ -12,37 +12,63 @@ export function UpdateBanner() {
   const [state, setState] = useState<"idle" | "installing">("idle");
   const [pct, setPct] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
+  /** An update is running: a check that answers meanwhile changes nothing. */
+  const running = useRef(false);
+
+  const end = (error: string | null) => {
+    running.current = false;
+    setState("idle");
+    setPct(null);
+    setError(error);
+    // Nothing to install after all: the release is gone, so is the banner.
+    if (error === null) setVersion(null);
+  };
 
   useEffect(() => {
+    // Also an update that a window closed since asked for: it goes on in the background.
+    const follow = (p: UpdateStatus) => {
+      running.current = true;
+      setVersion(p.version);
+      setState("installing");
+      setError(null);
+      setPct(p.total ? Math.round((p.done / p.total) * 100) : null);
+    };
     const check = () =>
       void api
         .checkUpdate()
-        .then((u) => setVersion(u?.version ?? null))
+        .then((u) => {
+          if (!running.current) setVersion(u?.version ?? null);
+        })
         // Offline or GitHub down: try again later, nothing to show.
         .catch(() => undefined);
+    const un = api.onUpdateProgress(follow);
+    const unEnded = api.onUpdateEnded((e) => {
+      if (running.current) end(e?.message ?? null);
+    });
+    void Promise.allSettled([un, unEnded])
+      .then(api.updateStatus)
+      .then((p) => p && follow(p))
+      .catch(() => undefined);
     check();
     const timer = window.setInterval(check, CHECK_EVERY_MS);
-    const un = api.onUpdateProgress((p) => setPct(p.total ? Math.round((p.done / p.total) * 100) : null));
     return () => {
       window.clearInterval(timer);
       void un.then((f) => f());
+      void unEnded.then((f) => f());
     };
   }, []);
 
   if (!version) return null;
 
   const install = async () => {
+    running.current = true;
     setState("installing");
     setError(null);
     try {
-      // On success SnLauncher restarts; `false` means the release is gone, so is the banner.
-      if (!(await api.installUpdate())) {
-        setVersion(null);
-        setState("idle");
-      }
+      // On success SnLauncher restarts and this never answers.
+      if (!(await api.installUpdate())) end(null);
     } catch (e) {
-      setError(asUiError(e).message);
-      setState("idle");
+      end(asUiError(e).message);
     }
   };
 

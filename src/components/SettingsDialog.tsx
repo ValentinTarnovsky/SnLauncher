@@ -1,14 +1,14 @@
 import { useEffect, useRef, useState } from "react";
 import { api, asUiError, type Settings, type SkillStatus, type SkillTarget, type UiError } from "../lib/api";
+import { guardForm, readGuard, type GuardForm } from "../lib/guard";
 import { Button, Field, inputClass, Modal, Toggle } from "./ui";
-
-/** GB with one decimal, as typed in the fields. */
-const toGb = (mb: number) => String(Math.round((mb / 1024) * 10) / 10).replace(".", ",");
-const fromGb = (s: string) => Math.round(Number(s.replace(",", ".")) * 1024);
 
 export function SettingsDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
   const [s, setS] = useState<Settings | null>(null);
-  const [gb, setGb] = useState({ warn: "", critical: "", cap: "" });
+  /** As loaded: a number nobody touches keeps its exact value. */
+  const [saved, setSaved] = useState<Settings | null>(null);
+  const [form, setForm] = useState<GuardForm | null>(null);
+  const [installed, setInstalled] = useState(true);
   const [error, setError] = useState<UiError | null>(null);
   const [saving, setSaving] = useState(false);
   const inFlight = useRef(false);
@@ -20,29 +20,26 @@ export function SettingsDialog({ open, onClose }: { open: boolean; onClose: () =
       .getSettings()
       .then((v) => {
         setS(v);
-        setGb({ warn: toGb(v.guard.warn_over_mb), critical: toGb(v.guard.critical_over_mb), cap: toGb(v.guard.cap_over_mb) });
+        setSaved(v);
+        setForm(guardForm(v.guard));
       })
       .catch((e) => setError(asUiError(e)));
+    api
+      .installedCopy()
+      .then(setInstalled)
+      .catch(() => undefined);
   }, [open]);
 
   const guard = s?.guard;
   const setGuard = (p: Partial<Settings["guard"]>) => setS((v) => (v ? { ...v, guard: { ...v.guard, ...p } } : v));
 
   const save = async () => {
-    if (!s || inFlight.current) return;
+    if (!s || !saved || !form || inFlight.current) return;
     inFlight.current = true;
     setSaving(true);
     setError(null);
     try {
-      await api.saveSettings({
-        ...s,
-        guard: {
-          ...s.guard,
-          warn_over_mb: fromGb(gb.warn),
-          critical_over_mb: fromGb(gb.critical),
-          cap_over_mb: fromGb(gb.cap),
-        },
-      });
+      await api.saveSettings({ ...s, guard: readGuard(saved.guard, s.guard, form) });
       onClose();
     } catch (e) {
       setError(asUiError(e));
@@ -71,7 +68,7 @@ export function SettingsDialog({ open, onClose }: { open: boolean; onClose: () =
         </>
       }
     >
-      {s && guard ? (
+      {s && guard && form ? (
         <div className="flex flex-col gap-4">
           <h3 className="text-xs font-semibold uppercase tracking-wide text-text-secondary">Guardián de RAM</h3>
           <Toggle
@@ -88,17 +85,17 @@ export function SettingsDialog({ open, onClose }: { open: boolean; onClose: () =
               <div className="grid grid-cols-3 gap-3">
                 <Field label="Aviso">
                   {(id) => (
-                    <input id={id} className={inputClass} inputMode="decimal" value={gb.warn} onChange={(e) => setGb({ ...gb, warn: e.target.value })} />
+                    <input id={id} className={inputClass} inputMode="decimal" value={form.warn} onChange={(e) => setForm({ ...form, warn: e.target.value })} />
                   )}
                 </Field>
                 <Field label="Crítico">
                   {(id) => (
-                    <input id={id} className={inputClass} inputMode="decimal" value={gb.critical} onChange={(e) => setGb({ ...gb, critical: e.target.value })} />
+                    <input id={id} className={inputClass} inputMode="decimal" value={form.critical} onChange={(e) => setForm({ ...form, critical: e.target.value })} />
                   )}
                 </Field>
                 <Field label="Tope">
                   {(id) => (
-                    <input id={id} className={inputClass} inputMode="decimal" value={gb.cap} onChange={(e) => setGb({ ...gb, cap: e.target.value })} disabled={!guard.cap_enabled} />
+                    <input id={id} className={inputClass} inputMode="decimal" value={form.cap} onChange={(e) => setForm({ ...form, cap: e.target.value })} disabled={!guard.cap_enabled} />
                   )}
                 </Field>
               </div>
@@ -111,17 +108,17 @@ export function SettingsDialog({ open, onClose }: { open: boolean; onClose: () =
               <div className="grid grid-cols-3 gap-3">
                 <Field label="PC: aviso (%)">
                   {(id) => (
-                    <input id={id} className={inputClass} type="number" min={50} max={99} value={guard.system_warn_pct} onChange={(e) => setGuard({ system_warn_pct: Number(e.target.value) })} />
+                    <input id={id} className={inputClass} inputMode="numeric" value={form.systemWarn} onChange={(e) => setForm({ ...form, systemWarn: e.target.value })} />
                   )}
                 </Field>
                 <Field label="PC: crítico (%)">
                   {(id) => (
-                    <input id={id} className={inputClass} type="number" min={50} max={99} value={guard.system_critical_pct} onChange={(e) => setGuard({ system_critical_pct: Number(e.target.value) })} />
+                    <input id={id} className={inputClass} inputMode="numeric" value={form.systemCritical} onChange={(e) => setForm({ ...form, systemCritical: e.target.value })} />
                   )}
                 </Field>
                 <Field label="Recordar tras (h)">
                   {(id) => (
-                    <input id={id} className={inputClass} type="number" min={0} max={720} value={guard.reminder_hours} onChange={(e) => setGuard({ reminder_hours: Number(e.target.value) })} />
+                    <input id={id} className={inputClass} inputMode="numeric" value={form.reminder} onChange={(e) => setForm({ ...form, reminder: e.target.value })} />
                   )}
                 </Field>
               </div>
@@ -141,7 +138,12 @@ export function SettingsDialog({ open, onClose }: { open: boolean; onClose: () =
             checked={s.start_with_windows}
             onChange={(start_with_windows) => setS({ ...s, start_with_windows })}
             label="Arrancar con Windows"
-            description="Abre SnLauncher en la bandeja al iniciar sesión, así el guardián vigila desde el principio."
+            disabled={!installed}
+            description={
+              installed
+                ? "Abre SnLauncher en la bandeja al iniciar sesión, así el guardián vigila desde el principio."
+                : "Solo lo maneja la versión instalada: esta copia portable no cambia lo que arranca con Windows."
+            }
           />
           <AgentSkills open={open} />
         </div>

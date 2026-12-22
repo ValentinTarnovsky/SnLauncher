@@ -1,14 +1,12 @@
 import { useRef, useState } from "react";
 import { Square } from "lucide-react";
 import { api, asUiError, type ClientView, type UiError, type VersionView } from "../lib/api";
+import { FORCE_AFTER_MS } from "../lib/client";
 import { formatBytes, formatUptime } from "../lib/format";
 import { useStore } from "../store";
 import { Button, Sparkline, StatusDot } from "./ui";
 import { blockFor } from "../lib/blocks";
 import { BlockIcon } from "./BlockIcon";
-
-/** Offer a forced close when a close has not worked after this long. */
-const FORCE_AFTER_MS = 20_000;
 
 /** Lunar clients the official launcher opened: SnLauncher shows their RAM and can close them. */
 export function OfficialClients({
@@ -31,7 +29,7 @@ export function OfficialClients({
       </div>
       <div className="grid grid-cols-[repeat(auto-fill,minmax(320px,1fr))] gap-4">
         {clients.map((c) => (
-          <OfficialCard key={c.pid} client={c} now={now} loader={versions.find((v) => v.id === c.version)?.loader} />
+          <OfficialCard key={`${c.pid}-${c.started_at}`} client={c} now={now} loader={versions.find((v) => v.id === c.version)?.loader} />
         ))}
       </div>
     </section>
@@ -41,7 +39,8 @@ export function OfficialClients({
 function OfficialCard({ client, now, loader }: { client: ClientView; now: number; loader?: string }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<UiError | null>(null);
-  const [needsForce, setNeedsForce] = useState(false);
+  /** The last close found no window to ask, or Windows refused it. */
+  const [unclosable, setUnclosable] = useState<"no_window" | "refused" | null>(null);
   /** When a close request was accepted: a client still open long after needs a forced close. */
   const asked = useRef<number | null>(null);
   const tone = client.level === "critical" ? "critical" : client.level === "warn" ? "warn" : "running";
@@ -52,7 +51,7 @@ function OfficialCard({ client, now, loader }: { client: ClientView; now: number
     setError(null);
     try {
       const outcome = await api.stopOfficial(client.pid, client.started_at, force);
-      setNeedsForce(outcome === "no_window" || outcome === "refused");
+      setUnclosable(outcome === "no_window" || outcome === "refused" ? outcome : null);
       if (outcome === "closing") asked.current = Date.now();
     } catch (e) {
       setError(asUiError(e));
@@ -61,6 +60,12 @@ function OfficialCard({ client, now, loader }: { client: ClientView; now: number
       void useStore.getState().refresh();
     }
   };
+
+  // Its window showed up since: closing it the normal way works now.
+  const force =
+    unclosable === "refused" ||
+    (unclosable === "no_window" && !client.window) ||
+    (asked.current !== null && now - asked.current > FORCE_AFTER_MS);
 
   return (
     <article className="flex flex-col gap-3 rounded-card border border-border bg-card/70 p-4 backdrop-blur-md">
@@ -96,7 +101,7 @@ function OfficialCard({ client, now, loader }: { client: ClientView; now: number
           <Square size={16} />
           Cerrar
         </Button>
-        {(needsForce || (asked.current !== null && now - asked.current > FORCE_AFTER_MS)) && (
+        {force && (
           <Button variant="danger" disabled={busy} onClick={() => void close(true)}>
             Forzar cierre
           </Button>

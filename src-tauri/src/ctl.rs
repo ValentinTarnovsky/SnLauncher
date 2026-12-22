@@ -535,6 +535,7 @@ mod tests {
     fn names_must_be_unambiguous() {
         let inst = |id: &str, name: &str| crate::instances::Instance {
             uid: format!("uid-{id}"),
+            rev: 0,
             id: id.into(),
             name: name.into(),
             version: "1.21.11".into(),

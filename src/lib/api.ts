@@ -19,8 +19,17 @@ export interface ClientView {
   /** The RAM guardian's level for this client. */
   level: Level;
   xmx_mb: number | null;
+  /** What it started with; edits of its instance made since apply on the next start. */
+  account: string | null;
+  isolated: boolean | null;
   /** Commit in MB every 5 s, oldest first, up to 5 minutes. */
   ram_history: number[];
+}
+
+/** Which client is meant: a process id alone can come back in another process. */
+export interface ClientRef {
+  pid: number;
+  started_at: number;
 }
 
 export type Level = "ok" | "warn" | "critical";
@@ -66,6 +75,8 @@ export type GuardAnswer = "restart" | "force" | "reopen" | "snooze" | "ignore" |
 export interface InstanceView {
   /** Never reused: an instance created later with the same id has another uid. */
   uid: string;
+  /** Goes up with every change, wherever it was made. */
+  rev: number;
   id: string;
   name: string;
   version: string;
@@ -111,6 +122,15 @@ export interface SlotRun {
   error: UiError | null;
 }
 
+/** What closing one client of a preset did (`pid` and `started_at` when one was open). */
+export interface SlotStop {
+  instance: string;
+  pid: number | null;
+  started_at: number | null;
+  outcome: StopOutcome | null;
+  error: string | null;
+}
+
 export interface AccountView {
   local_id: string;
   name: string;
@@ -134,6 +154,8 @@ export interface AppView {
   presets: PresetView[];
   /** Lunar clients the official launcher started (`instance_id` empty): shown and closable. */
   official: ClientView[];
+  /** Launches on their way now, whoever asked for them (`stage` empty until the first step). */
+  launches: LaunchProgress[];
 }
 
 export interface ModView {
@@ -186,6 +208,12 @@ export interface UiError {
   message: string;
 }
 
+export interface UpdateStatus {
+  version: string;
+  done: number;
+  total: number | null;
+}
+
 export type StopOutcome = "closing" | "no_window" | "refused" | "killed" | "not_running";
 
 export interface LaunchProgress {
@@ -211,22 +239,23 @@ export function asUiError(e: unknown): UiError {
 export const api = {
   appView: () => invoke<AppView>("app_view"),
   createInstance: (draft: InstanceDraft) => invoke<InstanceView>("create_instance", { draft }),
-  updateInstance: (id: string, uid: string, draft: InstanceDraft) =>
-    invoke<InstanceView>("update_instance", { id, uid, draft }),
+  /** `rev`: the revision edited; refused when the instance changed since. */
+  updateInstance: (id: string, uid: string, rev: number, draft: InstanceDraft) =>
+    invoke<InstanceView>("update_instance", { id, uid, rev, draft }),
   deleteInstance: (id: string, uid: string) => invoke<void>("delete_instance", { id, uid }),
   /** `uid`: the instance shown; another one that took its id since is never started. */
   launchInstance: (id: string, uid: string) =>
     invoke<{ pid: number; account: string }>("launch_instance", { id, uid }),
-  /** `pid`: the client meant; a different one running now is left alone. */
-  stopInstance: (id: string, force: boolean, pid: number | null) =>
-    invoke<StopOutcome>("stop_instance", { id, force, pid }),
+  /** `client`: the one meant; a different one running now is left alone. */
+  stopInstance: (id: string, force: boolean, client: ClientRef) =>
+    invoke<StopOutcome>("stop_instance", { id, force, client }),
   openOfficialLauncher: () => invoke<void>("open_official_launcher"),
   openInstanceFolder: (id: string) => invoke<void>("open_instance_folder", { id }),
-  /** `pid`: the client meant; another one started since is left alone ("replaced"). */
-  restartInstance: (id: string, uid: string, force: boolean, pid?: number) =>
+  /** `client`: the one meant; another one started since is left alone ("replaced"). */
+  restartInstance: (id: string, uid: string, force: boolean, client: ClientRef) =>
     invoke<{ outcome: "restarted" | "needs_force" | "replaced"; pid: number | null; account: string | null }>(
       "restart_instance",
-      { id, uid, force, pid: pid ?? null },
+      { id, uid, force, client },
     ),
   createPreset: (draft: PresetDraft) => invoke<PresetView>("create_preset", { draft }),
   updatePreset: (id: string, uid: string, draft: PresetDraft) =>
@@ -236,10 +265,7 @@ export const api = {
   runPreset: (id: string) =>
     invoke<{ preset: string; name: string; slots: SlotRun[] }>("run_preset", { id }),
   stopPreset: (id: string, force: boolean) =>
-    invoke<{ instance: string; pid: number | null; outcome: StopOutcome | null; error: string | null }[]>(
-      "stop_preset",
-      { id, force },
-    ),
+    invoke<SlotStop[]>("stop_preset", { id, force }),
   arrangePreset: (id: string) => invoke<number>("arrange_preset", { id }),
   openLog: (id: string) => invoke<void>("open_log", { id }),
   listMods: (id: string) => invoke<ModsView>("list_mods", { id }),
@@ -255,11 +281,18 @@ export const api = {
   setSkill: (target: SkillTarget, on: boolean) => invoke<SkillStatus["state"]>("set_skill", { target, on }),
   /** A newer signed version on GitHub, or null (always null in a development build). */
   checkUpdate: () => invoke<{ version: string; notes: string | null } | null>("check_update"),
-  /** Downloads, installs and restarts SnLauncher. */
-  /** `false`: nothing to install any more (the release was withdrawn since the check). */
+  /** The update being installed now, also one a window closed since asked for; or null. */
+  updateStatus: () => invoke<UpdateStatus | null>("update_status"),
+  /** Downloads, installs and restarts SnLauncher. `false`: nothing to install any more (the
+   * release was withdrawn since the check). */
   installUpdate: () => invoke<boolean>("install_update"),
-  onUpdateProgress: (cb: (p: { done: number; total: number | null }) => void): Promise<UnlistenFn> =>
-    listen<{ done: number; total: number | null }>("update-progress", (e) => cb(e.payload)),
+  onUpdateProgress: (cb: (p: UpdateStatus) => void): Promise<UnlistenFn> =>
+    listen<UpdateStatus>("update-progress", (e) => cb(e.payload)),
+  /** An update ended without a restart: why, or null when there was nothing to install. */
+  onUpdateEnded: (cb: (error: UiError | null) => void): Promise<UnlistenFn> =>
+    listen<UiError | null>("update-ended", (e) => cb(e.payload)),
+  /** Whether the installer put this copy here: a portable one never touches Windows' startup. */
+  installedCopy: () => invoke<boolean>("installed_copy"),
   getSettings: () => invoke<Settings>("get_settings"),
   saveSettings: (settings: Settings) => invoke<Settings>("save_settings", { settings }),
   guardAlert: () => invoke<GuardAlert | null>("guard_alert"),

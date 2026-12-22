@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { AlertTriangle } from "lucide-react";
 import logo from "../assets/logo-256.png";
-import { api, type GuardAlert, type GuardAnswer } from "../lib/api";
+import { api, asUiError, type GuardAlert, type GuardAnswer } from "../lib/api";
 import { formatBytes, formatRamMb } from "../lib/format";
 import { Button } from "./ui";
 import { WindowControls } from "./WindowControls";
@@ -11,6 +11,7 @@ import { WindowControls } from "./WindowControls";
 export function GuardPopup() {
   const [alert, setAlert] = useState<GuardAlert | null>(null);
   const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     const load = () =>
@@ -26,8 +27,11 @@ export function GuardPopup() {
   const answer = async (a: GuardAnswer) => {
     if (!alert || busy) return;
     setBusy(true);
+    setError(null);
     try {
       await api.guardAction(alert.id, a);
+    } catch (e) {
+      setError(asUiError(e).message);
     } finally {
       setBusy(false);
     }
@@ -78,6 +82,11 @@ export function GuardPopup() {
               {title}
             </h1>
             <p className="text-sm leading-relaxed text-text-secondary">{body}</p>
+            {error && (
+              <p role="alert" className="text-xs text-state-critical">
+                {error}
+              </p>
+            )}
           </div>
         </div>
         <div className="mt-auto flex flex-wrap justify-end gap-2">

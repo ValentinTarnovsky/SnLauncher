@@ -79,6 +79,9 @@ pub struct VersionView {
 pub struct InstanceView {
     /// Never reused: tells an instance apart from a later one that got the same id.
     pub uid: String,
+    /// Goes up with every change, so an editor notices one made meanwhile somewhere else.
+    #[serde(default)]
+    pub rev: u64,
     pub id: String,
     pub name: String,
     pub version: String,
@@ -165,6 +168,29 @@ pub struct AppView {
     /// never restarted.
     #[serde(default)]
     pub official: Vec<ClientView>,
+    /// Launches on their way now, whoever asked for them.
+    #[serde(default)]
+    pub launches: Vec<LaunchView>,
+}
+
+/// A launch that has not started its client yet.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaunchView {
+    pub instance_id: String,
+    /// One id per attempt, the same its progress events carry.
+    pub attempt: String,
+    /// What it is doing; empty until its first step.
+    pub stage: String,
+    pub done: usize,
+    pub total: usize,
+}
+
+/// Which client is meant: its process id and start time, as `ClientView` gives them. The id
+/// alone can come back later in another process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientRef {
+    pub pid: u32,
+    pub started_at: u64,
 }
 
 /// How full the PC's memory is: committed bytes against the commit limit (RAM + page file),
@@ -250,6 +276,13 @@ pub struct ClientView {
     pub level: String,
     /// Its `-Xmx` in MB, when known.
     pub xmx_mb: Option<u32>,
+    /// The account it started with. Like the version, the RAM and `isolated`, an edit of the
+    /// instance made since does not change it.
+    #[serde(default)]
+    pub account: Option<String>,
+    /// It runs in the instance's own folder (`true`) or in Lunar's; `None` when unknown.
+    #[serde(default)]
+    pub isolated: Option<bool>,
     /// Its commit in MB every 5 s, oldest first, up to the last 5 minutes.
     #[serde(default)]
     pub ram_history: Vec<u32>,

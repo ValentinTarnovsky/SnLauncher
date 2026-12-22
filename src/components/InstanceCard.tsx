@@ -1,15 +1,11 @@
 import { FileText, FolderOpen, Loader2, Play, Puzzle, RotateCcw, Settings2, Square, X } from "lucide-react";
 import { api, asUiError, type ClientView, type InstanceView, type VersionView } from "../lib/api";
+import { clientState, pendingChanges, refOf, type ClientState } from "../lib/client";
 import { formatBytes, formatRamMb, formatUptime, loaderLabel, progressLabel } from "../lib/format";
 import { useStore, type CardState } from "../store";
 import { Button, IconButton, Sparkline, StatusDot } from "./ui";
 import { blockFor } from "../lib/blocks";
 import { BlockIcon } from "./BlockIcon";
-
-/** A client this long without a window is not just starting any more. */
-const NO_WINDOW_AFTER_S = 90;
-/** Offer a forced close when Cerrar has not worked after this long. */
-const FORCE_AFTER_MS = 20_000;
 
 export function InstanceCard({
   inst,
@@ -29,22 +25,21 @@ export function InstanceCard({
   const state: CardState = useStore((s) => s.cards[inst.id]) ?? { phase: "idle" };
   const { launch, stop, restart, clearError, setError } = useStore.getState();
   const client = inst.clients[0];
-  const running = Boolean(client);
-  // A running client shows what it runs: an edit made since applies on the next launch.
-  const shownVersion = client?.version ?? inst.version;
+  const status = client ? clientState(client, state, now) : null;
+  // A running client shows what it started with: an edit made since applies on the next launch.
+  const shownVersion = client?.version || inst.version;
+  const shownRam = client?.xmx_mb ?? inst.ram_mb;
+  const isolated = client?.isolated ?? inst.isolated;
+  const pending = client ? pendingChanges(inst, client) : [];
   const loader = versions.find((v) => v.id === shownVersion)?.loader ?? "";
-  const uptime = client ? now / 1000 - client.started_at : 0;
-  const stuck =
-    running &&
-    (state.noWindow ||
-      (!client.window && uptime > NO_WINDOW_AFTER_S) ||
-      (state.phase === "stopping" && state.stopAt !== undefined && now - state.stopAt > FORCE_AFTER_MS));
 
-  const account = !inst.isolated
-    ? "Cuenta activa de Lunar"
-    : inst.account
-      ? `Cuenta: ${inst.account}`
-      : "Cuenta propia (la última que usó)";
+  const account = client?.account
+    ? `Cuenta: ${client.account}`
+    : !inst.isolated
+      ? "Cuenta activa de Lunar"
+      : inst.account
+        ? `Cuenta: ${inst.account}`
+        : "Cuenta propia (la última que usó)";
 
   return (
     <article className="flex flex-col gap-3 rounded-card border border-border bg-card/70 p-4 backdrop-blur-md">
@@ -55,7 +50,7 @@ export function InstanceCard({
             {inst.name}
           </h3>
           <p className="mt-0.5 text-xs text-text-secondary">
-            <span className="font-mono">{shownVersion}</span> · {loaderLabel(loader)} · {formatRamMb(inst.ram_mb)}
+            <span className="font-mono">{shownVersion}</span> · {loader ? loaderLabel(loader) : "no disponible"} · {formatRamMb(shownRam)}
           </p>
         </div>
         <div className="flex shrink-0">
@@ -84,12 +79,15 @@ export function InstanceCard({
 
       <div className="flex flex-wrap items-center gap-1.5 text-xs text-text-secondary">
         <span>{account}</span>
-        {inst.isolated && (
+        {isolated && (
           <span className="rounded-full border border-border px-2 py-0.5 text-[11px]">Carpeta propia</span>
         )}
       </div>
+      {pending.length > 0 && (
+        <p className="text-xs text-text-secondary">La próxima vez que la abras: {pending.join(", ")}.</p>
+      )}
 
-      <Status state={state} client={client} uptime={uptime} stuck={Boolean(stuck)} />
+      <Status state={state} client={client} status={status} />
 
       {state.error && (
         <div
@@ -119,10 +117,10 @@ export function InstanceCard({
         </div>
       )}
 
-      {state.restartNeedsForce && running && (
+      {state.restartNeedsForce && client && (
         <div className="flex items-center gap-2 rounded-btn border border-state-warn/40 bg-state-warn/5 p-2.5">
           <p className="flex-1 text-xs text-text-primary">No se cerró solo para reiniciarse.</p>
-          <Button size="sm" variant="danger" onClick={() => void restart(inst.id, inst.uid, true, state.stopPid ?? client?.pid)}>
+          <Button size="sm" variant="danger" onClick={() => void restart(inst.id, inst.uid, true, state.stopping ?? refOf(client))}>
             Forzar y reiniciar
           </Button>
         </div>
@@ -134,26 +132,26 @@ export function InstanceCard({
             <Loader2 size={16} className="animate-spin" />
             {state.phase === "restarting" ? "Reiniciando..." : "Preparando..."}
           </Button>
-        ) : running ? (
+        ) : client && status ? (
           <>
             <Button
               variant="ghost"
               className="flex-1"
-              disabled={state.phase === "stopping" && !stuck}
-              onClick={() => client && void stop(inst.id, false, client.pid)}
+              disabled={state.phase === "stopping" && !status.force}
+              onClick={() => void stop(inst.id, false, refOf(client))}
             >
               {state.phase === "stopping" ? <Loader2 size={16} className="animate-spin" /> : <Square size={16} />}
               {state.phase === "stopping" ? "Cerrando..." : "Cerrar"}
             </Button>
-            {stuck ? (
-              <Button variant="danger" onClick={() => client && void stop(inst.id, true, client.pid)}>
+            {status.force ? (
+              <Button variant="danger" onClick={() => void stop(inst.id, true, refOf(client))}>
                 Forzar cierre
               </Button>
             ) : (
               <Button
                 variant="ghost"
                 disabled={state.phase === "stopping"}
-                onClick={() => client && void restart(inst.id, inst.uid, false, client.pid)}
+                onClick={() => void restart(inst.id, inst.uid, false, refOf(client))}
               >
                 <RotateCcw size={16} />
                 Reiniciar
@@ -174,13 +172,11 @@ export function InstanceCard({
 function Status({
   state,
   client,
-  uptime,
-  stuck,
+  status,
 }: {
   state: CardState;
   client: ClientView | undefined;
-  uptime: number;
-  stuck: boolean;
+  status: ClientState | null;
 }) {
   if (state.phase === "launching" || state.phase === "restarting") {
     const p = state.progress;
@@ -203,11 +199,9 @@ function Status({
       </div>
     );
   }
-  if (client) {
-    // A window that does not close is unresponsive; no window at all is "sin ventana".
-    const label = !client.window && stuck ? "Sin ventana" : stuck ? "No responde" : "Abierto";
+  if (client && status) {
+    const { label, tone, uptime } = status;
     const ram = client.level === "critical" ? "RAM crítica" : client.level === "warn" ? "RAM alta" : null;
-    const tone = client.level === "critical" ? "critical" : client.level === "warn" || stuck ? "warn" : "running";
     return (
       <p className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-text-secondary">
         <StatusDot tone={tone} />
@@ -218,10 +212,7 @@ function Status({
         </span>
         <span>· {formatUptime(uptime)}</span>
         <span className="ml-auto" title="RAM de los últimos minutos">
-          <Sparkline
-            values={client.ram_history}
-            tone={tone === "critical" ? "critical" : tone === "warn" ? "warn" : "running"}
-          />
+          <Sparkline values={client.ram_history} tone={tone} />
         </span>
       </p>
     );

@@ -177,7 +177,7 @@ pub enum Scan {
 }
 
 /// A client found by its instance marker.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Running {
     pub pid: u32,
     pub created: u64,
@@ -185,6 +185,10 @@ pub struct Running {
     pub version: Option<String>,
     /// Its `-Xmx`, in MB.
     pub xmx_mb: Option<u32>,
+    /// The `--username` it was started with.
+    pub account: Option<String>,
+    /// Its `-Dlunar.dataDir`: the instance's own folder, or Lunar's.
+    pub data_dir: Option<String>,
 }
 
 /// `-Xmx4096m`, `-Xmx4g`, `-Xmx4G` -> MB.
@@ -275,13 +279,24 @@ fn snapshot(app_dir: &std::path::Path) -> Option<Snapshot> {
             continue;
         }
         let pid = p.pid().as_u32();
-        let version = p
-            .cmd()
-            .windows(2)
-            .find(|w| w[0].to_str() == Some("--version"))
-            .and_then(|w| w[1].to_str())
-            .map(str::to_string);
-        let xmx_mb = p.cmd().iter().find_map(|a| parse_xmx(a.to_str()?));
+        let value = |key: &str| {
+            p.cmd()
+                .windows(2)
+                .find(|w| w[0].to_str() == Some(key))
+                .and_then(|w| w[1].to_str())
+                .map(str::to_string)
+        };
+        let client = Running {
+            pid,
+            created: 0,
+            version: value("--version"),
+            xmx_mb: p.cmd().iter().find_map(|a| parse_xmx(a.to_str()?)),
+            account: value("--username"),
+            data_dir: p
+                .cmd()
+                .iter()
+                .find_map(|a| Some(a.to_str()?.strip_prefix("-Dlunar.dataDir=")?.to_string())),
+        };
         let Some(id) = p.cmd().iter().find_map(|a| {
             a.to_str()?
                 .strip_prefix(prefix.as_str())?
@@ -297,10 +312,8 @@ fn snapshot(app_dir: &std::path::Path) -> Option<Snapshot> {
                 && let Some(info) = query(pid)
             {
                 official.push(Running {
-                    pid,
                     created: info.created,
-                    version,
-                    xmx_mb,
+                    ..client
                 });
             }
             continue;
@@ -310,10 +323,8 @@ fn snapshot(app_dir: &std::path::Path) -> Option<Snapshot> {
                 found.insert(
                     id.to_string(),
                     Running {
-                        pid,
                         created: info.created,
-                        version,
-                        xmx_mb,
+                        ..client
                     },
                 );
             }
@@ -522,6 +533,12 @@ mod tests {
                         "snl-test-marker"
                     )
                 ),
+                "-Xmx2048m",
+                r"-Dlunar.dataDir=C:\snl-test-scope\data",
+                "--version",
+                "1.8.9",
+                "--username",
+                "Alpha_1",
             ])
             .spawn()
             .unwrap();
@@ -529,14 +546,23 @@ mod tests {
         let seen = (0..40).find_map(|_| {
             running_instances(std::path::Path::new(r"C:\snl-test-scope"))
                 .get("snl-test-marker")
-                .map(|r| (r.pid, r.created))
+                .cloned()
                 .or_else(|| {
                     std::thread::sleep(std::time::Duration::from_millis(50));
                     None
                 })
         });
-        let (found_pid, created) = seen.expect("marker seen");
-        assert_eq!(found_pid, pid);
+        let seen = seen.expect("marker seen");
+        let created = seen.created;
+        let started_with = Running {
+            pid,
+            created,
+            version: Some("1.8.9".into()),
+            xmx_mb: Some(2048),
+            account: Some("Alpha_1".into()),
+            data_dir: Some(r"C:\snl-test-scope\data".into()),
+        };
+        assert_eq!(seen, started_with);
         let here = std::path::Path::new(r"C:\snl-test-scope");
         assert_eq!(
             scan_instance(here, "snl-test-marker"),

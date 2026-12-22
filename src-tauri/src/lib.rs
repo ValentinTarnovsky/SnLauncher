@@ -153,6 +153,8 @@ pub fn run() {
             commands::open_mods_folder,
             commands::check_update,
             commands::install_update,
+            commands::update_status,
+            commands::installed_copy,
         ])
         .build(tauri::generate_context!())
         .expect("error while building SnLauncher");
@@ -230,7 +232,7 @@ pub fn uninstall_cli() {
     // Arrancar con Windows: only the value this installation wrote (the app puts it back on
     // its next start if it is only being updated).
     if let Ok(exe) = std::env::current_exe()
-        && autostart::read() == Some(autostart::command(&exe))
+        && autostart::read().ok().flatten() == Some(autostart::command(&exe))
     {
         let _ = autostart::set(false, &exe);
     }

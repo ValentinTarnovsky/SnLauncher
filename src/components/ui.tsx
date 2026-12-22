@@ -1,6 +1,6 @@
 // Small UI primitives in the SnAgentsOS look: Midnight tokens, gradient only on the primary
 // button, color only for state.
-import { useEffect, useId, type ButtonHTMLAttributes, type ReactNode } from "react";
+import { useEffect, useId, useRef, type ButtonHTMLAttributes, type ReactNode } from "react";
 import { X } from "lucide-react";
 import { cn } from "../lib/cn";
 
@@ -84,17 +84,35 @@ export function Modal({
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [open, onClose]);
+  // The keyboard starts inside and goes back to where it was. What is behind is `inert` (see
+  // App): a native modal <dialog> would block the window's own bar too.
+  const box = useRef<HTMLDivElement>(null);
+  const opener = useRef<Element | null>(null);
+  const wasOpen = useRef(false);
+  // Read while rendering: once this is on screen the focus has moved already.
+  if (open && !wasOpen.current) opener.current = document.activeElement;
+  wasOpen.current = open;
+  useEffect(() => {
+    if (!open) return;
+    if (!box.current?.contains(document.activeElement)) box.current?.focus();
+    return () => {
+      const back = opener.current;
+      if (back instanceof HTMLElement && back.isConnected) back.focus();
+    };
+  }, [open]);
   if (!open) return null;
   return (
     // Below the window's title bar (top-12): its drag and window buttons keep working.
     <div className="fixed inset-x-0 bottom-0 top-12 z-50 flex items-center justify-center p-6">
       <div className="absolute inset-0 bg-black/60" onClick={onClose} />
       <div
+        ref={box}
+        tabIndex={-1}
         role="dialog"
         aria-modal="true"
         aria-label={title}
         className={cn(
-          "relative z-10 flex max-h-[86vh] w-full flex-col overflow-hidden rounded-modal border border-border bg-card shadow-[0_20px_48px_-12px_rgba(0,0,0,0.6)]",
+          "outline-none relative z-10 flex max-h-[86vh] w-full flex-col overflow-hidden rounded-modal border border-border bg-card shadow-[0_20px_48px_-12px_rgba(0,0,0,0.6)]",
           wide ? "max-w-xl" : "max-w-md",
         )}
       >
@@ -137,19 +155,22 @@ export function Toggle({
   onChange,
   label,
   description,
+  disabled = false,
 }: {
   checked: boolean;
   onChange: (v: boolean) => void;
   label: string;
   description?: string;
+  disabled?: boolean;
 }) {
   return (
     <button
       type="button"
       role="switch"
       aria-checked={checked}
+      disabled={disabled}
       onClick={() => onChange(!checked)}
-      className="flex w-full items-start gap-3 rounded-btn text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-violet"
+      className="flex w-full items-start gap-3 rounded-btn text-left disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-violet"
     >
       <span
         className={cn(
