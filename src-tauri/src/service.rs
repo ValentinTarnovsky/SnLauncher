@@ -470,6 +470,15 @@ impl Service {
     /// replaced or moved to another version meanwhile is an error, never a change elsewhere.
     fn hold_mods_dir(&self, id: &str) -> Result<(Instance, PathBuf, crate::lock::FileLock)> {
         let (inst, dir) = self.mods_dir(id)?;
+        self.hold_same_mods_dir(id, &inst, dir)
+    }
+
+    fn hold_same_mods_dir(
+        &self,
+        id: &str,
+        inst: &Instance,
+        dir: PathBuf,
+    ) -> Result<(Instance, PathBuf, crate::lock::FileLock)> {
         let held = mods::lock(&self.app_dir, &dir)?;
         match self.mods_dir(id) {
             Ok((now, now_dir)) if now.uid == inst.uid && now_dir == dir => Ok((now, dir, held)),
@@ -1269,19 +1278,23 @@ mod tests {
         let old = s.create(&draft).unwrap();
         let jar = d.path().join("a.jar");
         std::fs::write(&jar, "x").unwrap();
-        let (_, dir) = s.mods_dir("test").unwrap();
-        let held = mods::lock(s.app_dir(), &dir).unwrap();
-        std::thread::scope(|t| {
-            let adding = t.spawn(|| s.add_mods("test", std::slice::from_ref(&jar)));
-            std::thread::sleep(std::time::Duration::from_secs(1));
-            instances::delete(s.app_dir(), "test", &old.uid, || {
-                runner::remove_instance(s.app_dir(), "test")
-            })
-            .unwrap();
-            s.create(&draft).unwrap();
-            drop(held);
-            assert!(adding.join().unwrap().is_err());
-        });
+        // Resolved, and then the wait for the folder: the instance changes in between.
+        let (inst, dir) = s.mods_dir("test").unwrap();
+        s.delete("test", &old.uid).unwrap();
+        let hold = || s.hold_same_mods_dir("test", &inst, dir.clone());
+        assert!(hold().is_err(), "deleted");
+        let new = s.create(&draft).unwrap();
+        assert!(hold().is_err(), "another one took its id");
+        let (inst, dir) = s.mods_dir("test").unwrap();
+        let other = InstanceDraft {
+            version: "1.21.4".into(),
+            ..draft
+        };
+        s.update("test", &new.uid, new.rev, &other).unwrap();
+        assert!(
+            s.hold_same_mods_dir("test", &inst, dir.clone()).is_err(),
+            "its version changed"
+        );
         assert!(!dir.join("a.jar").exists());
         assert_eq!(s.add_mods("test", &[jar]).unwrap().added, ["a.jar"]);
     }
