@@ -264,6 +264,13 @@ pub async fn launch(ctx: &Ctx, req: &Request<'_>) -> Result<Started> {
         }
         None => None,
     };
+    // Nobody signed in: say so now, not after downloading hundreds of MB. An instance with its
+    // own folder may still have the account it used last.
+    let has_accounts = |file: &Path| Accounts::read(file).is_ok_and(|a| !a.is_empty());
+    let own = inst_dir.join("data/settings/game/accounts.json");
+    if !has_accounts(&li.accounts_path()) && !(req.isolated && has_accounts(&own)) {
+        return Err(Error::NoAccount);
+    }
 
     let cache_dir = ctx.app_dir.join("cache");
     let major = if versions::valid_version(&entry.major) {

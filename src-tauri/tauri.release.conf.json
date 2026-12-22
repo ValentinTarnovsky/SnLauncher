@@ -4,6 +4,10 @@
     "externalBin": [
       "binaries/snl"
     ],
+    "resources": {
+      "../THIRD-PARTY-NOTICES.md": null,
+      "../target/notices/THIRD-PARTY-NOTICES.md": "THIRD-PARTY-NOTICES.md"
+    },
     "createUpdaterArtifacts": true
   }
 }

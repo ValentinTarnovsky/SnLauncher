@@ -89,6 +89,10 @@ impl Accounts {
         v
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.entries().next().is_none()
+    }
+
     /// Token expiry of `local_id`, when the account exists.
     pub fn expires_at(&self, local_id: &str) -> Option<String> {
         self.doc["accounts"]

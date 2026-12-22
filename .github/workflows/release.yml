@@ -1,8 +1,9 @@
 name: Release
 
 # Builds the Windows installer and the portable zip for a pushed tag and attaches them, each
-# with a .sha256 sidecar, to a DRAFT release. The release is published only after the
-# verify job finds exactly the expected assets; on any failure it stays a draft. Fix the cause
+# with a .sha256 sidecar, to a DRAFT release. The verify job checks that very draft (by its id)
+# and publishes it only when it holds exactly the expected assets; on any failure it stays a
+# draft. Fix the cause
 # and re-run with workflow_dispatch on the same tag, never with a new tag.
 on:
   push:
@@ -30,6 +31,8 @@ jobs:
     name: Windows build
     # Pinned like CI: a newer image is a deliberate bump, not a silent one.
     runs-on: windows-2022
+    outputs:
+      release_id: ${{ steps.draft.outputs.id }}
     defaults:
       run:
         # bash stops at the first failing command (PowerShell would carry on).
@@ -44,14 +47,13 @@ jobs:
       - name: Refuse a published release
         env:
           GH_TOKEN: ${{ github.token }}
-        # Fails closed: only a confirmed draft or a confirmed missing release lets the run go on.
+        # This lookup only knows published releases (a draft has no tag yet). Fails closed: only a
+        # confirmed "not found" lets the run go on.
         run: |
-          if out=$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json isDraft -q .isDraft 2>&1); then
-            if [ "$out" != "true" ]; then
-              echo "$TAG is already published; release a new version instead."
-              exit 1
-            fi
-          elif ! grep -qi "release not found" <<< "$out"; then
+          if out=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" 2>&1); then
+            echo "$TAG is already published; release a new version instead."
+            exit 1
+          elif ! grep -q "HTTP 404" <<< "$out"; then
             echo "Could not check the release for $TAG: $out"
             exit 1
           fi
@@ -98,6 +100,10 @@ jobs:
           mkdir -p src-tauri/binaries
           cp target/release/snl.exe src-tauri/binaries/snl-x86_64-pc-windows-msvc.exe
 
+      # The licenses of everything inside the programs: the installer and the zip carry them.
+      - name: Third-party notices
+        run: node scripts/third-party-notices.mjs target/notices/THIRD-PARTY-NOTICES.md
+
       # The updater artifacts (the installer's .sig) are signed with the release key; installed
       # copies only accept an update signed by it (public key in tauri.conf.json).
       - name: Build installer
@@ -114,7 +120,7 @@ jobs:
           cp "target/release/bundle/nsis/SnLauncher_${version}_x64-setup.exe.sig" out/
           cp target/release/snlauncher.exe out/portable/SnLauncher.exe
           cp target/release/snl.exe out/portable/snl.exe
-          cp LICENSE.md THIRD-PARTY-NOTICES.md out/portable/
+          cp LICENSE.md target/notices/THIRD-PARTY-NOTICES.md out/portable/
           (cd out/portable && 7z a -tzip "../SnLauncher-${version}-portable.zip" . > /dev/null)
           cd out
           for f in *.exe *.zip; do
@@ -127,6 +133,7 @@ jobs:
           cat latest.json
 
       - name: Attach artifacts to draft release
+        id: draft
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ env.TAG }}
@@ -151,35 +158,42 @@ jobs:
         with:
           ref: refs/tags/${{ env.TAG }}
 
+      # By id from here on: looking the tag up again could find (or make) another release than
+      # the one that was just built.
       - name: Verify release assets
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE: repos/${{ github.repository }}/releases/${{ needs.build.outputs.release_id }}
         run: |
           version=$(node -p "require('./package.json').version")
           for attempt in 1 2 3; do
-            gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets > "$RUNNER_TEMP/assets.json" \
-              && node scripts/check-release-assets.mjs "$RUNNER_TEMP/assets.json" "$TAG" "$version" && exit 0
+            gh api "$RELEASE" > "$RUNNER_TEMP/release.json" \
+              && node scripts/check-release-assets.mjs "$RUNNER_TEMP/release.json" "$TAG" "$version" && exit 0
             [ "$attempt" -lt 3 ] && sleep 15
           done
           exit 1
 
-      # Never an empty body: an empty one keeps the old body and a re-run would append twice.
+      # Our notes, then GitHub's list of changes.
       - name: Compose release notes
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          if [ -f "docs/release-notes/$TAG.md" ]; then
-            cp "docs/release-notes/$TAG.md" "$RUNNER_TEMP/notes.md"
-          fi
-          if [ ! -s "$RUNNER_TEMP/notes.md" ]; then
-            printf '\n' > "$RUNNER_TEMP/notes.md"
-          fi
+          {
+            if [ -f "docs/release-notes/$TAG.md" ]; then
+              cat "docs/release-notes/$TAG.md"
+              echo
+            fi
+            gh api "repos/$GITHUB_REPOSITORY/releases/generate-notes" -f tag_name="$TAG" --jq .body
+          } > "$RUNNER_TEMP/notes.md"
 
       - name: Publish release
-        uses: softprops/action-gh-release@v3
-        with:
-          tag_name: ${{ env.TAG }}
-          name: SnLauncher ${{ env.TAG }}
-          draft: false
-          prerelease: ${{ contains(env.TAG, '-') }}
-          body_path: ${{ runner.temp }}/notes.md
-          generate_release_notes: true
-          append_body: false
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE: repos/${{ github.repository }}/releases/${{ needs.build.outputs.release_id }}
+          PRERELEASE: ${{ contains(env.TAG, '-') }}
+        run: |
+          state=$(gh api --method PATCH "$RELEASE" \
+            -f tag_name="$TAG" -f name="SnLauncher $TAG" -F body=@"$RUNNER_TEMP/notes.md" \
+            -F draft=false -F prerelease="$PRERELEASE" --jq '"\(.tag_name) draft=\(.draft)"')
+          echo "$state"
+          [ "$state" = "$TAG draft=false" ]
