@@ -449,11 +449,22 @@ impl Service {
 
     pub fn set_mod(&self, id: &str, file: &str, on: bool) -> Result<String> {
         let (_, dir) = self.mods_dir(id)?;
+        let _l = mods::lock(&self.app_dir, &dir)?;
         mods::set_enabled(&dir, file, on)
     }
 
-    pub fn add_mods(&self, id: &str, files: &[PathBuf]) -> Result<Vec<String>> {
+    /// `set_mod` for a mod named by file, id or name: found and switched in the same folder,
+    /// whatever happens to the instance meanwhile.
+    pub fn set_named_mod(&self, id: &str, wanted: &str, on: bool) -> Result<String> {
+        let (inst, dir) = self.mods_dir(id)?;
+        let _l = mods::lock(&self.app_dir, &dir)?;
+        let file = mods::find(&mods::list(&dir, &inst.version)?, wanted)?;
+        mods::set_enabled(&dir, &file, on)
+    }
+
+    pub fn add_mods(&self, id: &str, files: &[PathBuf]) -> Result<mods::Added> {
         let (_, dir) = self.mods_dir(id)?;
+        let _l = mods::lock(&self.app_dir, &dir)?;
         mods::add(&dir, files)
     }
 

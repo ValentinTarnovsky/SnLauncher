@@ -22,7 +22,7 @@ Add `--json` to any command for one JSON value on stdout.
 | `snl arrange <preset>` | Puts the preset's open windows back in their grid. |
 | `snl mods <instance>` | The instance's Fabric mods (1.21 and later): on or off, name, version, file, and warnings (for another Minecraft version, repeated, missing a dependency, not a Fabric mod). An instance on Lunar's folders shows Lunar's own mods, shared with the official launcher. |
 | `snl mods <instance> on\|off <mod>` | Switches a mod by file name, mod id or name (renames `x.jar` to `x.jar.disabled`). Applies on the next start; fails while the client has the jar open. |
-| `snl mods <instance> add <file.jar>...` | Copies jars into the instance's mods; a jar with the same name is replaced. |
+| `snl mods <instance> add <file.jar>...` | Copies jars into the instance's mods; a jar with the same name is replaced. Each jar goes on its own: exit 1 when some could not be added, the others are in. |
 | `snl ram <instance> <size>` | Sets its RAM (`4096`, `4G`, `4,5G`); applies on the next start. |
 | `snl stop <instance>` | Asks the client to close like its window's X button: Minecraft saves and exits on its own within seconds. |
 | `snl stop <instance> --force` | Ends the process at once. Use it when `stop` reports no window (a client stuck while closing, common in 1.8.9) or when the client did not close after about 20 s. |
@@ -48,7 +48,7 @@ Add `--json` to any command for one JSON value on stdout.
 - `preset run`: `{preset, name, slots:[{instance_id, outcome: started|running|error, pid, account, error:{code, message}}]}`.
 - `preset stop`: `{clients:[{instance, pid, outcome, error}]}` with the `stop` outcomes (`outcome` null and `error` set when that client failed; the others still ran). `arrange`: `{preset, placed}`.
 - `wait`: `{instance, state: "ready", pid}`.
-- `mods`: `{dir, version, shared, mods:[{file, enabled, id, name, version, description, size, warnings}]}`; `mods on|off`: `{instance, file, enabled}`; `mods add`: `{instance, added}`; `ram`: `{instance, ram_mb}`.
+- `mods`: `{dir, version, shared, mods:[{file, enabled, id, name, version, description, size, warnings}]}`; `mods on|off`: `{instance, file, enabled}`; `mods add`: `{instance, added:[file], failed:[{file, error}]}`; `ram`: `{instance, ram_mb}`.
 
 ## RAM guardian
 

@@ -287,17 +287,7 @@ fn main() -> ExitCode {
                 },
                 result["file"].as_str().unwrap_or(""),
             ),
-            "mods" => println!(
-                "Agregados: {}. Se cargan la próxima vez que abras la instancia.",
-                result["added"]
-                    .as_array()
-                    .map(|a| a
-                        .iter()
-                        .filter_map(|x| x.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", "))
-                    .unwrap_or_default()
-            ),
+            "mods" => output::mods_added(&result),
             "ram" => println!(
                 "{} queda con {} (se aplica la próxima vez que la abras).",
                 result["instance"].as_str().unwrap_or(""),
@@ -311,6 +301,9 @@ fn main() -> ExitCode {
             .as_array()
             .is_some_and(|s| s.iter().any(|x| x["outcome"] == "error"))
     {
+        return ExitCode::FAILURE;
+    }
+    if method == "mods_add" && result["failed"].as_array().is_some_and(|f| !f.is_empty()) {
         return ExitCode::FAILURE;
     }
     if method == "preset_stop"

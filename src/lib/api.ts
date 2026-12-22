@@ -244,7 +244,9 @@ export const api = {
   openLog: (id: string) => invoke<void>("open_log", { id }),
   listMods: (id: string) => invoke<ModsView>("list_mods", { id }),
   setMod: (id: string, file: string, on: boolean) => invoke<string>("set_mod", { id, file, on }),
-  addMods: (id: string, paths: string[]) => invoke<string[]>("add_mods", { id, paths }),
+  /** Each jar goes on its own: one that fails never hides that the others are in. */
+  addMods: (id: string, paths: string[]) =>
+    invoke<{ added: string[]; failed: { file: string; error: string }[] }>("add_mods", { id, paths }),
   openModsFolder: (id: string) => invoke<void>("open_mods_folder", { id }),
   /** `pid` and `startedAt` as shown: another process is never touched. */
   stopOfficial: (pid: number, startedAt: number, force: boolean) =>

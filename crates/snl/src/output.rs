@@ -358,6 +358,25 @@ pub fn mods(v: &Value) {
     }
 }
 
+pub fn mods_added(v: &Value) {
+    let empty = Vec::new();
+    let added: Vec<&str> = v["added"]
+        .as_array()
+        .unwrap_or(&empty)
+        .iter()
+        .filter_map(|x| x.as_str())
+        .collect();
+    if !added.is_empty() {
+        println!(
+            "Agregados: {}. Se cargan la próxima vez que abras la instancia.",
+            added.join(", ")
+        );
+    }
+    for f in v["failed"].as_array().unwrap_or(&empty) {
+        eprintln!("{} no se agregó: {}", s(&f["file"]), s(&f["error"]));
+    }
+}
+
 pub fn versions(v: &Value) {
     let empty = Vec::new();
     let rows: Vec<Vec<String>> = v["versions"]

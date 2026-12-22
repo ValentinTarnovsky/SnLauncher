@@ -3,6 +3,7 @@
 //! renaming `x.jar` to `x.jar.disabled`, which Fabric skips.
 
 use crate::error::{Error, Result};
+use crate::lock::{FileLock, lock_path};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
@@ -273,58 +274,125 @@ pub fn set_enabled(dir: &Path, file: &str, on: bool) -> Result<String> {
     Ok(to_name)
 }
 
+/// A mod by file name (with or without `.jar`), mod id or name; ambiguous names are refused.
+pub fn find(list: &[ModView], wanted: &str) -> Result<String> {
+    // `x`, `x.jar` and `x.jar.disabled` (any case) all name the same mod, on or off.
+    let base = |f: &str| {
+        let l = f.trim().to_lowercase();
+        let l = l.strip_suffix(".disabled").unwrap_or(&l).to_string();
+        l.strip_suffix(".jar").unwrap_or(&l).to_string()
+    };
+    let w = base(wanted);
+    if let Some(m) = list.iter().find(|m| base(&m.file) == w) {
+        return Ok(m.file.clone());
+    }
+    let plain = wanted.trim().to_lowercase();
+    let hits: Vec<&ModView> = list
+        .iter()
+        .filter(|m| {
+            m.id.as_deref().is_some_and(|i| i.to_lowercase() == plain)
+                || m.name.as_deref().is_some_and(|n| n.to_lowercase() == plain)
+        })
+        .collect();
+    match hits.as_slice() {
+        [one] => Ok(one.file.clone()),
+        [] => Err(Error::Invalid(format!(
+            "No hay un mod {wanted} en esa instancia."
+        ))),
+        many => Err(Error::Invalid(format!(
+            "Hay varios mods {wanted}: usá el archivo ({}).",
+            many.iter()
+                .map(|m| m.file.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ))),
+    }
+}
+
+/// How an import went, jar by jar: one that fails never hides what the others did.
+#[derive(Debug, Default, Serialize, PartialEq, Eq)]
+pub struct Added {
+    /// Names of the jars copied.
+    pub added: Vec<String>,
+    pub failed: Vec<NotAdded>,
+}
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct NotAdded {
+    pub file: String,
+    pub error: String,
+}
+
 /// Copies jars into `dir` (the extension written as `.jar`). A jar with the same name is
 /// replaced (an update), and a switched-off copy of it goes only once the new one is in;
-/// anything that is not a `.jar` file is refused. Returns the names copied.
-pub fn add(dir: &Path, sources: &[PathBuf]) -> Result<Vec<String>> {
-    let mut checked = Vec::new();
-    for src in sources {
-        let name = src
-            .file_name()
-            .and_then(|n| n.to_str())
-            .and_then(|n| match split_name(n) {
-                Some((stem, false)) if !stem.is_empty() => Some(format!("{stem}.jar")),
-                _ => None,
-            })
-            .ok_or_else(|| Error::Invalid(format!("{} no es un mod (.jar).", src.display())))?;
-        if !src.is_file() {
-            return Err(Error::Invalid(format!(
-                "No encontr\u{e9} {}.",
-                src.display()
-            )));
-        }
-        checked.push((src, name));
-    }
+/// anything that is not a `.jar` file is refused.
+pub fn add(dir: &Path, sources: &[PathBuf]) -> Result<Added> {
     std::fs::create_dir_all(dir)?;
-    let in_use = |name: &str, e: std::io::Error| {
+    let mut out = Added::default();
+    for src in sources {
+        match add_one(dir, src) {
+            Ok(name) => out.added.push(name),
+            Err(e) => out.failed.push(NotAdded {
+                file: src
+                    .file_name()
+                    .unwrap_or(src.as_os_str())
+                    .to_string_lossy()
+                    .into_owned(),
+                error: e.to_string(),
+            }),
+        }
+    }
+    Ok(out)
+}
+
+fn add_one(dir: &Path, src: &Path) -> Result<String> {
+    let name = src
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|n| match split_name(n) {
+            Some((stem, false)) if !stem.is_empty() => Some(format!("{stem}.jar")),
+            _ => None,
+        })
+        .ok_or_else(|| Error::Invalid(format!("{} no es un mod (.jar).", src.display())))?;
+    if !src.is_file() {
+        return Err(Error::Invalid(format!("No encontré {}.", src.display())));
+    }
+    let in_use = |e: std::io::Error| {
         if e.raw_os_error() == Some(5) || e.raw_os_error() == Some(32) {
             Error::Invalid(format!(
-                "{name} est\u{e1} en uso: cerr\u{e1} el cliente para reemplazarlo."
+                "{name} está en uso: cerrá el cliente para reemplazarlo."
             ))
         } else {
             e.into()
         }
     };
-    let mut out = Vec::new();
-    for (src, name) in checked {
-        // Copied beside it under a name of its own first: a copy that fails halfway never
-        // replaces a good jar, and two imports never share a staging file.
-        let part = dir.join(format!(".{name}.{}.part", uuid::Uuid::new_v4().simple()));
-        if let Err(e) = std::fs::copy(src, &part) {
-            let _ = std::fs::remove_file(&part);
-            return Err(e.into());
-        }
-        if let Err(e) = std::fs::rename(&part, dir.join(&name)) {
-            let _ = std::fs::remove_file(&part);
-            return Err(in_use(&name, e));
-        }
-        let twin = dir.join(format!("{name}{DISABLED}"));
-        if twin.exists() {
-            std::fs::remove_file(&twin).map_err(|e| in_use(&name, e))?;
-        }
-        out.push(name);
+    // Copied beside it under a name of its own first: a copy that fails halfway never
+    // replaces a good jar, and two imports never share a staging file.
+    let part = dir.join(format!(".{name}.{}.part", uuid::Uuid::new_v4().simple()));
+    if let Err(e) = std::fs::copy(src, &part) {
+        let _ = std::fs::remove_file(&part);
+        return Err(e.into());
     }
-    Ok(out)
+    if let Err(e) = std::fs::rename(&part, dir.join(&name)) {
+        let _ = std::fs::remove_file(&part);
+        return Err(in_use(e));
+    }
+    let twin = dir.join(format!("{name}{DISABLED}"));
+    if twin.exists() {
+        std::fs::remove_file(&twin).map_err(in_use)?;
+    }
+    Ok(name)
+}
+
+/// Holds `dir` for one change: renames and imports go one at a time, also between instances
+/// that share Lunar's folder and between SnLauncher processes.
+pub fn lock(app_dir: &Path, dir: &Path) -> Result<FileLock> {
+    let key = dir.to_string_lossy().to_lowercase();
+    let key = sha1_smol::Sha1::from(key).digest().to_string();
+    FileLock::acquire(
+        &lock_path(app_dir, &format!("mods-{}", &key[..16])),
+        std::time::Duration::from_secs(30),
+    )
 }
 
 // Fabric version predicates ("1.21.11", ">=1.21.9 <1.22", "~1.21", "1.21.x", arrays of
@@ -421,7 +489,50 @@ fn predicate_text(value: &serde_json::Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mods_are_found_by_their_jar_name_on_or_off() {
+        let m = |file: &str, id: &str| ModView {
+            file: file.into(),
+            enabled: !file.ends_with(".disabled"),
+            id: Some(id.into()),
+            name: Some(id.to_uppercase()),
+            version: None,
+            description: None,
+            size: 0,
+            warnings: Vec::new(),
+        };
+        let list = [
+            m("example-1.0.jar.disabled", "example"),
+            m("Other.jar", "other"),
+        ];
+        for w in [
+            "example-1.0.jar",
+            "EXAMPLE-1.0.JAR",
+            "example-1.0",
+            "example-1.0.jar.disabled",
+            "example",
+        ] {
+            assert_eq!(find(&list, w).unwrap(), "example-1.0.jar.disabled", "{w}");
+        }
+        assert_eq!(find(&list, "other.jar").unwrap(), "Other.jar");
+        assert!(find(&list, "missing").is_err());
+    }
     use std::io::Write;
+
+    #[test]
+    fn changes_to_one_folder_wait_for_each_other() {
+        let app = tempfile::tempdir().unwrap();
+        let dir = app.path().join("Mods");
+        let held = lock(app.path(), &dir).unwrap();
+        let (root, same) = (app.path().to_path_buf(), app.path().join("mods"));
+        let waiting = std::thread::spawn(move || lock(&root, &same).is_ok());
+        lock(app.path(), &app.path().join("other")).expect("another folder is free");
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        assert!(!waiting.is_finished(), "same folder, whatever its case");
+        drop(held);
+        assert!(waiting.join().unwrap());
+    }
 
     fn jar(dir: &Path, file: &str, meta: Option<&str>) {
         let f = std::fs::File::create(dir.join(file)).unwrap();
@@ -581,12 +692,13 @@ mod tests {
             Some(r#"{"id":"old","name":"Old Mod","depends":{"minecraft":"1.21.x"}}"#),
         );
         std::fs::write(src.path().join("readme.md"), "x").unwrap();
-        assert!(add(&dir, &[src.path().join("readme.md")]).is_err());
         set_enabled(&dir, "old.jar", false).unwrap();
-        assert_eq!(
-            add(&dir, &[src.path().join("old.jar")]).unwrap(),
-            ["old.jar"]
-        );
+        // One that is no mod and one that is not there: the good one goes in all the same.
+        let batch = ["readme.md", "old.jar", "nope.jar"].map(|f| src.path().join(f));
+        let done = add(&dir, &batch).unwrap();
+        assert_eq!(done.added, ["old.jar"]);
+        let failed: Vec<&str> = done.failed.iter().map(|f| f.file.as_str()).collect();
+        assert_eq!(failed, ["readme.md", "nope.jar"]);
         let now = super::list(&dir, "1.21.11").unwrap();
         let old = now.iter().find(|m| m.id.as_deref() == Some("old")).unwrap();
         assert!(old.enabled && old.warnings.is_empty());
@@ -599,7 +711,7 @@ mod tests {
             Some(r#"{"id":"loud","name":"Loud"}"#),
         );
         assert_eq!(
-            add(&dir, &[src.path().join("Loud.JAR")]).unwrap(),
+            add(&dir, &[src.path().join("Loud.JAR")]).unwrap().added,
             ["Loud.jar"]
         );
         assert_eq!(

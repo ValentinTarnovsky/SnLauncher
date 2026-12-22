@@ -262,7 +262,7 @@ pub async fn set_mod(svc: Svc<'_>, id: String, file: String, on: bool) -> Res<St
 
 /// Copies the dropped `.jar` files into the instance's mods.
 #[tauri::command]
-pub async fn add_mods(svc: Svc<'_>, id: String, paths: Vec<String>) -> Res<Vec<String>> {
+pub async fn add_mods(svc: Svc<'_>, id: String, paths: Vec<String>) -> Res<crate::mods::Added> {
     let s = svc.inner().clone();
     let files: Vec<std::path::PathBuf> = paths.into_iter().map(Into::into).collect();
     blocking(move || Ok(s.add_mods(&id, &files)?)).await

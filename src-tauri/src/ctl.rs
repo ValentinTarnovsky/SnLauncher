@@ -317,9 +317,7 @@ fn mods_method(
                 .get("on")
                 .and_then(|v| v.as_bool())
                 .ok_or("Falta on.")?;
-            let list = svc.mods(id).map_err(e)?.mods;
-            let file = pick_mod(&list, &wanted)?;
-            let now = svc.set_mod(id, &file, on).map_err(e)?;
+            let now = svc.set_named_mod(id, &wanted, on).map_err(e)?;
             Ok(serde_json::json!({ "instance": id, "file": now, "enabled": on }))
         }
         "mods_add" => {
@@ -334,7 +332,11 @@ fn mods_method(
                 return Err("Pasá las rutas completas de los .jar.".into());
             }
             let added = svc.add_mods(id, &files).map_err(e)?;
-            Ok(serde_json::json!({ "instance": id, "added": added }))
+            Ok(serde_json::json!({
+                "instance": id,
+                "added": added.added,
+                "failed": added.failed,
+            }))
         }
         "ram" => {
             let mb = params
@@ -346,39 +348,6 @@ fn mods_method(
             Ok(serde_json::json!({ "instance": v.id, "ram_mb": v.ram_mb }))
         }
         _ => Err("Método desconocido.".into()),
-    }
-}
-
-/// A mod by file name (with or without `.jar`), mod id or name; ambiguous names are refused.
-fn pick_mod(list: &[crate::mods::ModView], wanted: &str) -> Result<String, String> {
-    // `x`, `x.jar` and `x.jar.disabled` (any case) all name the same mod, on or off.
-    let base = |f: &str| {
-        let l = f.trim().to_lowercase();
-        let l = l.strip_suffix(".disabled").unwrap_or(&l).to_string();
-        l.strip_suffix(".jar").unwrap_or(&l).to_string()
-    };
-    let w = base(wanted);
-    if let Some(m) = list.iter().find(|m| base(&m.file) == w) {
-        return Ok(m.file.clone());
-    }
-    let plain = wanted.trim().to_lowercase();
-    let hits: Vec<&crate::mods::ModView> = list
-        .iter()
-        .filter(|m| {
-            m.id.as_deref().is_some_and(|i| i.to_lowercase() == plain)
-                || m.name.as_deref().is_some_and(|n| n.to_lowercase() == plain)
-        })
-        .collect();
-    match hits.as_slice() {
-        [one] => Ok(one.file.clone()),
-        [] => Err(format!("No hay un mod {wanted} en esa instancia.")),
-        many => Err(format!(
-            "Hay varios mods {wanted}: usá el archivo ({}).",
-            many.iter()
-                .map(|m| m.file.as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
-        )),
     }
 }
 
@@ -561,39 +530,6 @@ fn current_user_sid() -> io::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn mods_are_found_by_their_jar_name_on_or_off() {
-        let m = |file: &str, id: &str| crate::mods::ModView {
-            file: file.into(),
-            enabled: !file.ends_with(".disabled"),
-            id: Some(id.into()),
-            name: Some(id.to_uppercase()),
-            version: None,
-            description: None,
-            size: 0,
-            warnings: Vec::new(),
-        };
-        let list = [
-            m("example-1.0.jar.disabled", "example"),
-            m("Other.jar", "other"),
-        ];
-        for w in [
-            "example-1.0.jar",
-            "EXAMPLE-1.0.JAR",
-            "example-1.0",
-            "example-1.0.jar.disabled",
-            "example",
-        ] {
-            assert_eq!(
-                pick_mod(&list, w).unwrap(),
-                "example-1.0.jar.disabled",
-                "{w}"
-            );
-        }
-        assert_eq!(pick_mod(&list, "other.jar").unwrap(), "Other.jar");
-        assert!(pick_mod(&list, "missing").is_err());
-    }
 
     #[test]
     fn names_must_be_unambiguous() {
