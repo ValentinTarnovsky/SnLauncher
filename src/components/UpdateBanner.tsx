@@ -14,6 +14,8 @@ export function UpdateBanner() {
   const [error, setError] = useState<string | null>(null);
   /** An update is running: a check that answers meanwhile changes nothing. */
   const running = useRef(false);
+  /** An event came: it is newer than the status asked for at the start. */
+  const heard = useRef(false);
 
   const end = (error: string | null) => {
     running.current = false;
@@ -41,13 +43,19 @@ export function UpdateBanner() {
         })
         // Offline or GitHub down: try again later, nothing to show.
         .catch(() => undefined);
-    const un = api.onUpdateProgress(follow);
+    const un = api.onUpdateProgress((p) => {
+      heard.current = true;
+      follow(p);
+    });
     const unEnded = api.onUpdateEnded((e) => {
-      if (running.current) end(e?.message ?? null);
+      heard.current = true;
+      end(e?.message ?? null);
     });
     void Promise.allSettled([un, unEnded])
       .then(api.updateStatus)
-      .then((p) => p && follow(p))
+      .then((p) => {
+        if (p && !heard.current) follow(p);
+      })
       .catch(() => undefined);
     check();
     const timer = window.setInterval(check, CHECK_EVERY_MS);

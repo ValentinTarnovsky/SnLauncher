@@ -44,8 +44,17 @@ impl Follower {
             let Some((f, id)) = now else {
                 return;
             };
-            // Another client started between the first lines and now.
+            // Another client started between the first lines and now: first what the last one
+            // still wrote after them.
             if self.from.is_some() && self.from != id {
+                let prev = File::open(self.path.with_file_name(snl_protocol::PREV_LOG));
+                if let Ok(old) = prev
+                    && snl_protocol::file_id(&old) == self.from
+                {
+                    self.file = Some((old, self.from.clone()));
+                    self.read(out);
+                    self.lines.finish(out);
+                }
                 self.pos = 0;
             }
             self.file = Some((f, id));
@@ -190,9 +199,22 @@ mod tests {
             ]
         );
 
-        // Replaced before the first look: the offset was another file's.
-        let mut late = Follower::new(path.clone(), 5, id);
-        assert_eq!(poll(&mut late)[0], "first line of a much longer log");
+        // Replaced before the first look: the offset is the previous file's.
+        let mut late = Follower::new(path.clone(), 5, id.clone());
+        assert_eq!(
+            poll(&mut late),
+            [
+                "old one",
+                "half done",
+                "last words",
+                "first line of a much longer log",
+                "second line"
+            ]
+        );
+        // And when that one is gone too, only the new one, whole.
+        std::fs::remove_file(d.path().join("stdout.prev.log")).unwrap();
+        let mut later = Follower::new(path.clone(), 5, id);
+        assert_eq!(poll(&mut later)[0], "first line of a much longer log");
         // Cut short in place.
         std::fs::write(&path, "again\n").unwrap();
         assert_eq!(poll(&mut late), ["again"]);

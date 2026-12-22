@@ -264,11 +264,9 @@ pub async fn launch(ctx: &Ctx, req: &Request<'_>) -> Result<Started> {
         }
         None => None,
     };
-    // Nobody signed in: say so now, not after downloading hundreds of MB. An instance with its
-    // own folder may still have the account it used last.
-    let has_accounts = |file: &Path| Accounts::read(file).is_ok_and(|a| !a.is_empty());
-    let own = inst_dir.join("data/settings/game/accounts.json");
-    if !has_accounts(&li.accounts_path()) && !(req.isolated && has_accounts(&own)) {
+    // Nobody signed in: say so now, not after downloading hundreds of MB. Lunar's list counts
+    // for an instance with its own folder too: accounts signed out there are dropped here.
+    if !Accounts::read(&li.accounts_path()).is_ok_and(|a| !a.is_empty()) {
         return Err(Error::NoAccount);
     }
 

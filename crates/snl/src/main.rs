@@ -148,7 +148,9 @@ fn wait(wanted: &str, timeout_s: u64, json_out: bool) -> ExitCode {
         if left.is_zero() {
             return timed_out(last_seen);
         }
-        std::thread::sleep(left.min(std::time::Duration::from_secs(1)));
+        // Half of what is left at most: there is always one more look before the deadline.
+        let pause = (left / 2).max(std::time::Duration::from_millis(50));
+        std::thread::sleep(pause.min(std::time::Duration::from_secs(1)));
     }
 }
 

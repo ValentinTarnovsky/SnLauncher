@@ -23,8 +23,7 @@ export default function App() {
   const [now, setNow] = useState(() => Date.now());
   const [dialog, setDialog] = useState<{ open: boolean; inst: InstanceView | null }>({ open: false, inst: null });
   const [settingsOpen, setSettingsOpen] = useState(false);
-  /** The uid of the instance whose mods are open. */
-  const [modsFor, setModsFor] = useState<string | null>(null);
+  const [modsFor, setModsFor] = useState<{ id: string; uid: string } | null>(null);
   const [presetDialog, setPresetDialog] = useState<{ open: boolean; preset: PresetView | null }>({
     open: false,
     preset: null,
@@ -62,7 +61,7 @@ export default function App() {
   const editingPreset = presetDialog.preset ? (freshPreset ?? presetDialog.preset) : null;
   const presetGone = Boolean(presetDialog.preset && view && !freshPreset);
   // Gone from the list: its dialog closes, and nothing stays locked behind it.
-  const modsInst = view?.instances.find((i) => i.uid === modsFor) ?? null;
+  const modsInst = view?.instances.find((i) => i.id === modsFor?.id && i.uid === modsFor.uid) ?? null;
   const dialogOpen = dialog.open || settingsOpen || modsInst !== null || presetDialog.open;
   // A preset's clients show under their preset, not as instances of their own.
   const own = view?.instances.filter((i) => !i.preset) ?? [];
@@ -119,7 +118,7 @@ export default function App() {
                   lunarFound={view.lunar.found}
                   now={now}
                   onEdit={() => setDialog({ open: true, inst })}
-                  onMods={() => setModsFor(inst.uid)}
+                  onMods={() => setModsFor({ id: inst.id, uid: inst.uid })}
                 />
               ))}
             </div>

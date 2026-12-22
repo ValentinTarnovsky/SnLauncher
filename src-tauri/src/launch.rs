@@ -17,8 +17,7 @@ pub const INSTANCE_PROPERTY: &str = "snlauncher.instance";
 /// Says which Fabric loader to start with; only Fabric clients carry it.
 pub const FABRIC_PROPERTY: &str = "-Dichor.fabricLoaderVersion=";
 
-/// The output of the client before the last one, next to `stdout.log`.
-pub const PREV_LOG: &str = "stdout.prev.log";
+pub use snl_protocol::PREV_LOG;
 
 /// Everything needed to build the command line, already resolved and checked.
 pub struct Inputs<'a> {
@@ -237,9 +236,14 @@ pub fn spawn(plan: &Plan, stdout_log: &Path) -> Result<std::process::Child> {
     const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
     const ACCESS_DENIED: i32 = 5;
     // The previous output stays one more round (it may say why that client crashed), and this
-    // one is always a new file, which is how `snl logs --follow` notices the new client.
-    let _ = std::fs::rename(stdout_log, stdout_log.with_file_name(PREV_LOG));
-    let log = std::fs::File::create(stdout_log)?;
+    // one is a new file, which is how `snl logs --follow` notices the new client. When a program
+    // holds either one, this client writes after the last one: nothing is lost.
+    let log = match std::fs::rename(stdout_log, stdout_log.with_file_name(PREV_LOG)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            std::fs::File::options().append(true).open(stdout_log)?
+        }
+        _ => std::fs::File::create(stdout_log)?,
+    };
     let start = |flags: u32| -> std::io::Result<std::process::Child> {
         Command::new(&plan.program)
             .args(&plan.args)
@@ -389,17 +393,32 @@ mod tests {
     fn a_new_client_writes_a_new_log_and_keeps_the_last_one() {
         let d = tempfile::tempdir().unwrap();
         let log = d.path().join("logs").join("stdout.log");
-        for word in ["first", "second"] {
+        let say = |word: &str| {
             let plan = Plan {
                 program: "cmd".into(),
                 args: vec!["/C".into(), "echo".into(), word.into()],
                 cwd: d.path().to_path_buf(),
             };
             spawn(&plan, &log).unwrap().wait().unwrap();
-        }
+        };
         let read = |p: &Path| std::fs::read_to_string(p).unwrap().trim().to_string();
-        assert_eq!(read(&log), "second");
-        assert_eq!(read(&log.with_file_name(PREV_LOG)), "first");
+        let prev = log.with_file_name(PREV_LOG);
+        say("first");
+        say("second");
+        assert_eq!((read(&log), read(&prev)), ("second".into(), "first".into()));
+
+        // The one before is held by a program that shares nothing: both logs keep all they had.
+        use std::os::windows::fs::OpenOptionsExt;
+        let held = std::fs::File::options()
+            .read(true)
+            .share_mode(0)
+            .open(&prev)
+            .unwrap();
+        say("third");
+        drop(held);
+        let both: Vec<String> = read(&log).lines().map(|l| l.trim().to_string()).collect();
+        assert_eq!(both, ["second", "third"]);
+        assert_eq!(read(&prev), "first");
     }
 
     #[test]

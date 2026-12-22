@@ -311,6 +311,9 @@ pub struct AccountView {
     pub expired: bool,
 }
 
+/// The output of an instance's client before the last one, next to `stdout.log`.
+pub const PREV_LOG: &str = "stdout.prev.log";
+
 /// What tells a file apart from another one that takes its path later: its volume and file
 /// index. Creation times do not (Windows gives a file made again under the same name the old
 /// one). `None` when Windows does not say.
